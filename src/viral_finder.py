@@ -13,7 +13,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from src.config import DEFAULT_GEMINI_MODEL, DEFAULT_MAX_DURATION, DEFAULT_MIN_DURATION
+from src.config import DEFAULT_GEMINI_MODEL, DEFAULT_MAX_DURATION, DEFAULT_MIN_DURATION, GEMINI_MODELS
 from src.downloader import HeatmapPeak, format_mmss
 
 logger = logging.getLogger(__name__)
@@ -208,14 +208,17 @@ def find_viral_clips(
     clip_count: int = 3,
     min_duration: int = DEFAULT_MIN_DURATION,
     max_duration: int = DEFAULT_MAX_DURATION,
-    max_retries: int = 4,
+    max_retries: int = 2,
     base_backoff_seconds: float = 4.0,
+    fallback_models: tuple[str, ...] | None = None,
     status_callback: Callable[[str], None] | None = None,
 ) -> list[ViralClip]:
     """
     Stage 2: Send transcript + heatmap peaks to Gemini and return validated ViralClip objects.
 
-    Implements exponential backoff with jitter for 429 RESOURCE_EXHAUSTED free-tier rate limits.
+    Implements exponential backoff with jitter for 429 RESOURCE_EXHAUSTED / 503 UNAVAILABLE
+    errors, and automatically falls back across the configured Gemini fallback models if the
+    primary model remains overloaded or rate-limited.
     """
     cleaned_key = api_key.strip()
     if not cleaned_key:
@@ -240,67 +243,86 @@ def find_viral_clips(
         temperature=0.3,
     )
 
+    # Build ordered model chain: selected model first, then remaining blueprint fallback models
+    fallbacks = fallback_models if fallback_models is not None else GEMINI_MODELS
+    model_chain: list[str] = [model] + [m for m in fallbacks if m != model]
+
     last_error: Exception | None = None
-    for attempt in range(max_retries + 1):
-        try:
-            logger.info("Requesting viral highlights from %s (attempt %d/%d)", model, attempt + 1, max_retries + 1)
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=config,
-            )
-
-            parsed: ViralHighlightsResponse | None = None
-            if getattr(response, "parsed", None) is not None:
-                if isinstance(response.parsed, ViralHighlightsResponse):
-                    parsed = response.parsed
-                else:
-                    parsed = ViralHighlightsResponse.model_validate(response.parsed)
-            elif getattr(response, "text", None):
-                parsed = ViralHighlightsResponse.model_validate_json(response.text)
-
-            if not parsed or not parsed.clips:
-                raise RuntimeError("Gemini returned an empty clip list.")
-
-            sanitized = _sanitize_clips(
-                clips=parsed.clips,
-                video_duration=duration_seconds,
-                clip_count=clip_count,
-                max_duration=max_duration,
-            )
-            if not sanitized:
-                raise RuntimeError("Gemini returned clips with invalid timestamps outside video duration.")
-
-            logger.info("Gemini selected %d valid viral clips.", len(sanitized))
-            return sanitized
-
-        except genai_errors.APIError as exc:
-            last_error = exc
-            if _is_rate_limit_or_transient(exc) and attempt < max_retries:
-                suggested = _extract_retry_after_seconds(exc)
-                delay = suggested if suggested is not None else base_backoff_seconds * (2**attempt)
-                delay = min(60.0, delay + random.uniform(0.25, 1.25))
-                msg = (
-                    f"Gemini API rate limit / transient error (attempt {attempt + 1}/{max_retries + 1}). "
-                    f"Retrying in {delay:.1f}s..."
+    for model_idx, current_model in enumerate(model_chain):
+        has_next_model = model_idx + 1 < len(model_chain)
+        for attempt in range(max_retries + 1):
+            try:
+                logger.info(
+                    "Requesting viral highlights from %s (attempt %d/%d)",
+                    current_model,
+                    attempt + 1,
+                    max_retries + 1,
                 )
-                logger.warning("%s (%s)", msg, exc)
-                if status_callback:
-                    status_callback(msg)
-                time.sleep(delay)
-                continue
-            raise RuntimeError(f"Gemini API error ({model}): {exc}") from exc
+                response = client.models.generate_content(
+                    model=current_model,
+                    contents=prompt,
+                    config=config,
+                )
 
-        except Exception as exc:
-            last_error = exc
-            if _is_rate_limit_or_transient(exc) and attempt < max_retries:
-                delay = min(60.0, base_backoff_seconds * (2**attempt) + random.uniform(0.25, 1.25))
-                msg = f"Temporary Gemini API issue. Retrying in {delay:.1f}s..."
-                logger.warning("%s (%s)", msg, exc)
-                if status_callback:
-                    status_callback(msg)
-                time.sleep(delay)
-                continue
-            raise
+                parsed: ViralHighlightsResponse | None = None
+                if getattr(response, "parsed", None) is not None:
+                    if isinstance(response.parsed, ViralHighlightsResponse):
+                        parsed = response.parsed
+                    else:
+                        parsed = ViralHighlightsResponse.model_validate(response.parsed)
+                elif getattr(response, "text", None):
+                    parsed = ViralHighlightsResponse.model_validate_json(response.text)
 
-    raise RuntimeError(f"Failed to get viral highlights after {max_retries + 1} attempts: {last_error}")
+                if not parsed or not parsed.clips:
+                    raise RuntimeError("Gemini returned an empty clip list.")
+
+                sanitized = _sanitize_clips(
+                    clips=parsed.clips,
+                    video_duration=duration_seconds,
+                    clip_count=clip_count,
+                    max_duration=max_duration,
+                )
+                if not sanitized:
+                    raise RuntimeError("Gemini returned clips with invalid timestamps outside video duration.")
+
+                if current_model != model and status_callback:
+                    status_callback(f"Succeeded with fallback model `{current_model}`.")
+                logger.info("Gemini (%s) selected %d valid viral clips.", current_model, len(sanitized))
+                return sanitized
+
+            except Exception as exc:
+                last_error = exc
+                is_transient = _is_rate_limit_or_transient(exc)
+
+                if is_transient and attempt < max_retries:
+                    suggested = _extract_retry_after_seconds(exc)
+                    delay = suggested if suggested is not None else base_backoff_seconds * (2**attempt)
+                    delay = min(30.0, delay + random.uniform(0.25, 1.25))
+                    msg = (
+                        f"`{current_model}` rate-limited / high demand "
+                        f"(attempt {attempt + 1}/{max_retries + 1}). Retrying in {delay:.1f}s..."
+                    )
+                    logger.warning("%s (%s)", msg, exc)
+                    if status_callback:
+                        status_callback(msg)
+                    time.sleep(delay)
+                    continue
+
+                if is_transient and has_next_model:
+                    next_model = model_chain[model_idx + 1]
+                    msg = (
+                        f"`{current_model}` is currently unavailable/rate-limited. "
+                        f"Automatically switching to fallback model `{next_model}`..."
+                    )
+                    logger.warning("%s (%s)", msg, exc)
+                    if status_callback:
+                        status_callback(msg)
+                    break
+
+                if isinstance(exc, genai_errors.APIError):
+                    raise RuntimeError(f"Gemini API error ({current_model}): {exc}") from exc
+                raise
+
+    raise RuntimeError(
+        f"Failed to get viral highlights across all Gemini models ({', '.join(model_chain)}): {last_error}"
+    )

@@ -139,6 +139,49 @@ def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.
     assert clips[1].end_seconds == 120.0  # clamped cleanly to video duration
 
 
+def test_viral_finder_auto_falls_back_on_503_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_response = SimpleNamespace(
+        parsed=viral_finder.ViralHighlightsResponse(
+            clips=[
+                viral_finder.ViralClip(
+                    clip_title="Fallback Success Clip",
+                    start_seconds=5.0,
+                    end_seconds=40.0,
+                    virality_score=8,
+                    reason="Great hook recovered via fallback model.",
+                )
+            ]
+        )
+    )
+
+    models_tried: list[str] = []
+
+    def fake_generate_content(**kwargs):
+        models_tried.append(kwargs["model"])
+        if kwargs["model"] == "gemini-3.8-flash":
+            raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+        return fake_response
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.side_effect = fake_generate_content
+    monkeypatch.setattr(viral_finder.time, "sleep", lambda _: None)
+
+    with patch.object(viral_finder.genai, "Client", return_value=fake_client):
+        clips = viral_finder.find_viral_clips(
+            api_key="test-key-123",
+            title="Test Video",
+            duration_seconds=120.0,
+            transcript_text="[00:05] Lightning steak cooking test!",
+            model="gemini-3.8-flash",
+            max_retries=1,
+            base_backoff_seconds=0.01,
+        )
+
+    assert models_tried == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-4-hydrogen"]
+    assert len(clips) == 1
+    assert clips[0].clip_title == "Fallback Success Clip"
+
+
 def test_ass_subtitle_generation_colors_and_active_highlight(tmp_path: Path) -> None:
     assert subtitles.hex_to_ass_color("#FFFF00") == "&H0000FFFF"
     assert subtitles.hex_to_ass_color("#FFFFFF") == "&H00FFFFFF"
