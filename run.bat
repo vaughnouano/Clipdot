@@ -75,7 +75,7 @@ echo.
 echo [2/2] Starting Clipdot at http://localhost:8501 ...
 echo Press Ctrl+C in this window to stop the app.
 echo.
-uv run streamlit run app.py --server.port 8501 --browser.gatherUsageStats false
+uv run streamlit run app.py --server.port 8501 --browser.gatherUsageStats false --server.showEmailPrompt false
 if errorlevel 1 (
     echo.
     echo [ERROR] Clipdot exited with an error.
