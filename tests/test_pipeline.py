@@ -1,0 +1,319 @@
+"""Unit & integration tests for Clipdot's 6-stage pipeline modules."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src import config, downloader, renderer, subtitles, transcriber, viral_finder
+
+
+def test_hardware_detection_returns_valid_capabilities() -> None:
+    hw = config.refresh_hardware_cache()
+    assert hw.ffmpeg_available is True
+    assert hw.ffmpeg_path is not None and Path(hw.ffmpeg_path).exists()
+    assert hw.video_encoder in ("h264_nvenc", "libx264")
+    assert hw.whisper_device in ("cuda", "cpu")
+    assert hw.whisper_compute_type == "int8"
+    assert hw.diagnostics
+
+
+def test_vtt_parser_deduplicates_rolling_youtube_captions(tmp_path: Path) -> None:
+    vtt_file = tmp_path / "sample.en.vtt"
+    vtt_file.write_text(
+        """WEBVTT
+Kind: captions
+Language: en
+
+00:00:01.000 --> 00:00:03.000
+Hello <00:00:01.500><c>everyone</c> welcome back
+
+00:00:03.000 --> 00:00:05.000
+Hello everyone welcome back
+to the <c>best</c> channel &amp; show
+
+00:00:05.000 --> 00:00:07.000
+to the best channel &amp; show
+today we test clips
+""",
+        encoding="utf-8",
+    )
+    segments = downloader.parse_subtitle_file(vtt_file)
+    assert segments
+    combined = downloader.format_transcript_blocks(segments)
+    assert "[00:01]" in combined
+    assert "Hello everyone welcome back" in combined
+    assert "best channel & show" in combined
+    assert "today we test clips" in combined
+    # Rolling repeats should not duplicate phrases
+    assert combined.count("Hello everyone welcome back") == 1
+    assert combined.count("best channel & show") == 1
+
+
+def test_heatmap_peak_selection_filters_and_spaces() -> None:
+    raw = [
+        {"start_time": 10.0, "end_time": 15.0, "value": 0.95},
+        {"start_time": 15.0, "end_time": 20.0, "value": 0.90},  # too close to 10s
+        {"start_time": 60.0, "end_time": 65.0, "value": 0.80},
+        {"start_time": 100.0, "end_time": 105.0, "value": 0.20},  # below threshold
+        {"start_time": 140.0, "end_time": 145.0, "value": 0.72},
+    ]
+    peaks = downloader.extract_top_heatmap_peaks(raw, max_peaks=5, min_gap_seconds=20.0)
+    assert [p.start_seconds for p in peaks] == [10.0, 60.0, 140.0]
+
+
+def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_response = SimpleNamespace(
+        parsed=viral_finder.ViralHighlightsResponse(
+            clips=[
+                viral_finder.ViralClip(
+                    clip_title="Crazy Twist Moment",
+                    start_seconds=12.0,
+                    end_seconds=50.0,
+                    virality_score=9,
+                    reason="Opens with a shocking hook and ends on a punchline.",
+                ),
+                viral_finder.ViralClip(
+                    clip_title="Duplicate Overlap",
+                    start_seconds=14.0,
+                    end_seconds=49.0,
+                    virality_score=6,
+                    reason="Overlaps heavily with clip 1 and should be filtered out.",
+                ),
+                viral_finder.ViralClip(
+                    clip_title="Second Great Story",
+                    start_seconds=90.0,
+                    end_seconds=150.0,  # exceeds duration=120 -> clamped to 120
+                    virality_score=8,
+                    reason="High-energy reveal that stands alone cleanly.",
+                ),
+            ]
+        )
+    )
+
+    calls = {"count": 0}
+
+    def fake_generate_content(**kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded, retry in 0.01s")
+        assert kwargs["model"] == config.DEFAULT_GEMINI_MODEL
+        assert kwargs["config"].response_mime_type == "application/json"
+        assert kwargs["config"].response_schema is viral_finder.ViralHighlightsResponse
+        return fake_response
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.side_effect = fake_generate_content
+
+    monkeypatch.setattr(viral_finder.time, "sleep", lambda _: None)
+    status_messages: list[str] = []
+
+    with patch.object(viral_finder.genai, "Client", return_value=fake_client):
+        clips = viral_finder.find_viral_clips(
+            api_key="test-key-123",
+            title="Test Video",
+            duration_seconds=120.0,
+            transcript_text="[00:12] Wait until you hear this twist!",
+            heatmap_peaks=[downloader.HeatmapPeak(12.0, 18.0, 0.92)],
+            clip_count=3,
+            base_backoff_seconds=0.01,
+            status_callback=status_messages.append,
+        )
+
+    assert calls["count"] == 2
+    assert len(status_messages) == 1
+    assert len(clips) == 2
+    assert clips[0].clip_title == "Crazy Twist Moment"
+    assert clips[1].end_seconds == 120.0  # clamped cleanly to video duration
+
+
+def test_ass_subtitle_generation_colors_and_active_highlight(tmp_path: Path) -> None:
+    assert subtitles.hex_to_ass_color("#FFFF00") == "&H0000FFFF"
+    assert subtitles.hex_to_ass_color("#FFFFFF") == "&H00FFFFFF"
+    assert subtitles.hex_to_ass_color("#00F0FF") == "&H00FFF000"
+
+    words = [
+        transcriber.WordTimestamp("Wait", 0.10, 0.40),
+        transcriber.WordTimestamp("what", 0.42, 0.70),
+        transcriber.WordTimestamp("happened?", 0.72, 1.15),
+        transcriber.WordTimestamp("No", 2.00, 2.25),
+        transcriber.WordTimestamp("way!", 2.28, 2.75),
+    ]
+    ass_path = subtitles.generate_ass_file(
+        words=words,
+        output_path=tmp_path / "captions.ass",
+        preset_name="TikTok Classic (Yellow Highlight)",
+    )
+    content = ass_path.read_text(encoding="utf-8")
+    assert "PlayResX: 1080" in content
+    assert "PlayResY: 1920" in content
+    assert "&H0000FFFF" in content  # bright yellow highlight
+    dialogue_lines = [line for line in content.splitlines() if line.startswith("Dialogue:")]
+    assert len(dialogue_lines) == 5  # one active-word event per word
+    assert "WAIT" in dialogue_lines[0]
+    assert "HAPPENED?" in dialogue_lines[2]
+
+
+def test_renderer_cut_and_vertical_burn_on_synthetic_video(tmp_path: Path) -> None:
+    """Verify Stage 3 cut + Stage 5 .ass + Stage 6 single-pass 9:16 crop & burn on Windows."""
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    # Create a 6-second 1280x720 16:9 test MP4 with tone audio
+    source_mp4 = tmp_path / "source_16x9.mp4"
+    import subprocess
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(source_mp4),
+        ],
+        check=True,
+    )
+
+    clip_dir = tmp_path / "clip_01"
+    raw_clip = renderer.cut_raw_clip(
+        source_video=source_mp4,
+        output_path=clip_dir / "raw_clip.mp4",
+        start_seconds=1.5,
+        end_seconds=4.5,
+    )
+    assert raw_clip.exists()
+    raw_info = renderer.probe_video(raw_clip)
+    assert 2.5 <= raw_info.duration <= 3.5
+
+    words = [
+        transcriber.WordTimestamp("Testing", 0.2, 0.8),
+        transcriber.WordTimestamp("vertical", 0.85, 1.5),
+        transcriber.WordTimestamp("captions!", 1.55, 2.3),
+    ]
+    ass_path = subtitles.generate_ass_file(words, clip_dir / "captions.ass")
+
+    final_mp4 = tmp_path / "output" / "final_short.mp4"
+    rendered_path, encoder_used = renderer.render_vertical_clip(
+        raw_clip_path=raw_clip,
+        output_path=final_mp4,
+        ass_path=ass_path,
+    )
+    assert rendered_path.exists()
+    assert rendered_path.stat().st_size > 10_000
+    assert encoder_used in ("h264_nvenc", "libx264")
+
+    final_info = renderer.probe_video(rendered_path)
+    assert final_info.width == 1080
+    assert final_info.height == 1920
+    assert 2.5 <= final_info.duration <= 3.5
+
+    # Verify runtime NVENC -> libx264 fallback never crashes even if NVENC is forced on incompatible driver
+    fallback_mp4 = tmp_path / "output" / "fallback_short.mp4"
+    fb_path, fb_encoder = renderer.render_vertical_clip(
+        raw_clip_path=raw_clip,
+        output_path=fallback_mp4,
+        ass_path=ass_path,
+        use_nvenc=True,
+    )
+    assert fb_path.exists()
+    assert fb_encoder in ("h264_nvenc", "libx264")
+
+
+def test_no_forbidden_libraries_imported() -> None:
+    """Guardrail: Strictly no moviepy or deprecated google-generativeai anywhere in src/ or app.py."""
+    root = Path(__file__).resolve().parent.parent
+    files = list((root / "src").glob("*.py")) + [root / "app.py"]
+    for py_file in files:
+        text = py_file.read_text(encoding="utf-8")
+        assert "moviepy" not in text.lower(), f"Forbidden moviepy reference in {py_file.name}"
+        assert "google.generativeai" not in text.lower(), f"Forbidden google-generativeai in {py_file.name}"
+        assert "google-generativeai" not in text.lower(), f"Forbidden google-generativeai in {py_file.name}"
+
+
+def test_api_key_env_persistence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    temp_env = tmp_path / ".env"
+    monkeypatch.setattr(config, "ENV_FILE", temp_env)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    assert config.load_api_key() == ""
+    config.save_api_key("AIzaTestKey12345")
+    assert temp_env.exists()
+    assert config.load_api_key() == "AIzaTestKey12345"
+
+    config.save_api_key("")
+    assert config.load_api_key() == ""
+
+
+def test_transcriber_cuda_runtime_error_falls_back_to_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    dummy_clip = tmp_path / "dummy.mp4"
+    dummy_clip.write_bytes(b"fake")
+
+    monkeypatch.setattr(transcriber, "_CUDA_RUNTIME_FAILED", False)
+    monkeypatch.setattr(transcriber, "_select_device_and_compute", lambda: ("cuda", "int8"))
+    monkeypatch.setattr(
+        transcriber,
+        "_decode_audio_ffmpeg",
+        lambda _path: np.zeros(16000, dtype=np.float32),
+    )
+
+    attempted_devices: list[str] = []
+
+    def fake_run(audio_array, model_size, device, compute_type, vad_filter=True):
+        attempted_devices.append(device)
+        if device == "cuda":
+            raise RuntimeError("Could not locate cudnn_ops64_9.dll")
+        return [transcriber.WordTimestamp("hello", 0.0, 0.5)]
+
+    monkeypatch.setattr(transcriber, "_run_word_transcription", fake_run)
+
+    words, actual_device = transcriber.transcribe_clip_words(dummy_clip, model_size="base")
+    assert attempted_devices == ["cuda", "cpu"]
+    assert actual_device == "cpu"
+    assert len(words) == 1 and words[0].word == "hello"
+    # Reset flag so subsequent tests stay clean
+    monkeypatch.setattr(transcriber, "_CUDA_RUNTIME_FAILED", False)
+
+
+def test_streamlit_app_renders_cleanly_with_apptest() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.run()
+    assert not at.exception, f"Streamlit app raised exception: {at.exception}"
+    # Verify sidebar controls from blueprint Phase 3 are present
+    assert len(at.sidebar.selectbox) >= 3  # Gemini model, Whisper model, Caption preset
+    assert len(at.sidebar.slider) >= 2  # Clip count, Duration range
+    assert len(at.text_input) >= 1  # YouTube URL input
+    assert len(at.button) >= 1  # Generate Viral Clips button
+
+    # Clicking Generate with an empty URL should display a friendly warning, not crash
+    at.button[0].click().run()
+    assert not at.exception
+    assert len(at.warning) >= 1
+
+

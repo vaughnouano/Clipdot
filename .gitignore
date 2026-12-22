@@ -1,0 +1,23 @@
+# Secrets & credentials
+.env
+cookies.txt
+
+# Generated media & ephemeral workspace
+temp/
+output/
+
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
