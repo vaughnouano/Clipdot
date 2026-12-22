@@ -65,6 +65,15 @@ def test_heatmap_peak_selection_filters_and_spaces() -> None:
     assert [p.start_seconds for p in peaks] == [10.0, 60.0, 140.0]
 
 
+def test_viral_finder_schema_compatible_with_google_genai() -> None:
+    """Verify ViralHighlightsResponse converts cleanly through google-genai's Schema validator."""
+    from google.genai import _transformers, types
+
+    schema = _transformers.t_schema(None, viral_finder.ViralHighlightsResponse)
+    assert isinstance(schema, types.Schema)
+    assert "clips" in (schema.properties or {})
+
+
 def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_response = SimpleNamespace(
         parsed=viral_finder.ViralHighlightsResponse(

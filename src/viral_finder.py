@@ -33,7 +33,7 @@ class ViralClip(BaseModel):
     )
     end_seconds: float = Field(
         ...,
-        gt=0.0,
+        ge=0.0,
         description="Exact end timestamp of the clip in total seconds (must be greater than start_seconds).",
     )
     virality_score: int = Field(

@@ -496,7 +496,7 @@ def main() -> None:
     if not hw.ffmpeg_available:
         st.error(FFMPEG_INSTALL_HINT)
 
-    url_col, btn_col = st.columns([4, 1], vertical_alignment="bottom")
+    url_col, btn_col = st.columns([3, 1.4], vertical_alignment="bottom")
     with url_col:
         youtube_url = st.text_input(
             "YouTube Video URL",
