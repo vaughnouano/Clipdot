@@ -61,7 +61,7 @@ if not exist ".env" (
 )
 
 REM 5. Sync Python environment and dependencies via uv
-echo [1/2] Syncing Python dependencies with uv...
+echo [1/3] Syncing Python dependencies with uv...
 uv sync
 if errorlevel 1 (
     echo.
@@ -70,12 +70,44 @@ if errorlevel 1 (
     exit /b 1
 )
 
-REM 6. Launch Streamlit app in browser
+REM 6. Build frontend production bundle if not yet built
+if not exist "frontend\dist\index.html" (
+    echo.
+    echo [2/3] Building Clipdot web UI (React + Tailwind + shadcn/ui)...
+    where npm >nul 2>&1
+    if errorlevel 1 (
+        echo [ERROR] Node.js / npm was not found on PATH to build the frontend.
+        echo Install Node.js LTS via: winget install OpenJS.NodeJS.LTS
+        pause
+        exit /b 1
+    )
+    pushd frontend
+    if not exist "node_modules" (
+        call npm install
+        if errorlevel 1 (
+            popd
+            pause
+            exit /b 1
+        )
+    )
+    call npm run build
+    if errorlevel 1 (
+        popd
+        pause
+        exit /b 1
+    )
+    popd
+) else (
+    echo [2/3] Frontend bundle ready.
+)
+
+REM 7. Launch Clipdot FastAPI + React UI and open default browser
 echo.
-echo [2/2] Starting Clipdot at http://localhost:8501 ...
+echo [3/3] Starting Clipdot at http://localhost:8501 ...
 echo Press Ctrl+C in this window to stop the app.
 echo.
-uv run streamlit run app.py --server.port 8501 --browser.gatherUsageStats false --server.showEmailPrompt false
+start "" cmd /c "timeout /t 2 /nobreak >nul & start http://localhost:8501"
+uv run python server.py
 if errorlevel 1 (
     echo.
     echo [ERROR] Clipdot exited with an error.

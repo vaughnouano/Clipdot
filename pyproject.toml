@@ -6,12 +6,15 @@ readme = "project_blueprint_local_ai_youtube_to_shorts_auto_clipper.md"
 requires-python = ">=3.11"
 dependencies = [
     "av>=11,<17",
+    "fastapi>=0.115.0",
     "faster-whisper>=1.1.0",
     "google-genai>=1.0.0",
     "numpy>=1.26.0",
     "pydantic>=2.9.0",
     "python-dotenv>=1.0.1",
+    "python-multipart>=0.0.18",
     "streamlit>=1.40.0",
+    "uvicorn>=0.32.0",
     "yt-dlp>=2025.1.15",
 ]
 

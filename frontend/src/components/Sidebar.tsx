@@ -1,0 +1,564 @@
+import React, { useRef, useState } from "react";
+import {
+  Activity,
+  Check,
+  Cookie,
+  Cpu,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
+  RefreshCw,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Progress } from "@/components/ui/progress";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
+import type { AppConfig, HardwareInfo, UsageStats } from "@/types";
+
+interface SidebarProps {
+  config: AppConfig;
+  hardware: HardwareInfo;
+  usage: UsageStats;
+  isRunning: boolean;
+  activeStage: number;
+  // Options state
+  clipCount: number;
+  onClipCountChange: (v: number) => void;
+  durationRange: [number, number];
+  onDurationRangeChange: (v: [number, number]) => void;
+  whisperModel: string;
+  onWhisperModelChange: (v: string) => void;
+  captionPreset: string;
+  onCaptionPresetChange: (v: string) => void;
+  autoCleanTemp: boolean;
+  onAutoCleanTempChange: (v: boolean) => void;
+  tempItemsCount: number;
+  onClearTemp: () => Promise<void>;
+  // Cookies
+  cookiesActive: boolean;
+  onUploadCookies: (file: File) => Promise<void>;
+  onDeleteCookies: () => Promise<void>;
+  // Gemini API
+  apiKeyConfigured: boolean;
+  apiKeyMasked: string;
+  geminiModel: string;
+  onGeminiModelChange: (v: string) => void;
+  onSaveApiKey: (key: string) => Promise<void>;
+  // Hardware
+  onRefreshHardware: () => Promise<void>;
+}
+
+export function Sidebar({
+  config,
+  hardware,
+  usage,
+  isRunning,
+  activeStage,
+  clipCount,
+  onClipCountChange,
+  durationRange,
+  onDurationRangeChange,
+  whisperModel,
+  onWhisperModelChange,
+  captionPreset,
+  onCaptionPresetChange,
+  autoCleanTemp,
+  onAutoCleanTempChange,
+  tempItemsCount,
+  onClearTemp,
+  cookiesActive,
+  onUploadCookies,
+  onDeleteCookies,
+  apiKeyConfigured,
+  apiKeyMasked,
+  geminiModel,
+  onGeminiModelChange,
+  onSaveApiKey,
+  onRefreshHardware,
+}: SidebarProps) {
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [savingKey, setSavingKey] = useState(false);
+  const [keySavedFlash, setKeySavedFlash] = useState(false);
+  const [refreshingHw, setRefreshingHw] = useState(false);
+  const [clearingTemp, setClearingTemp] = useState(false);
+  const cookieInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedPreset = config.caption_presets.find((p) => p.name === captionPreset);
+
+  // Usage bar shows live pipeline completion while running, or daily free-tier budget at rest
+  const quotaPct = Math.min(100, Math.round((usage.requests_today / Math.max(1, usage.daily_limit)) * 100));
+  const activeRunPct = Math.min(100, Math.round((activeStage / 6) * 100));
+  const barValue = isRunning ? Math.max(8, activeRunPct) : quotaPct;
+
+  async function handleSaveKey(e: React.FormEvent) {
+    e.preventDefault();
+    if (!apiKeyDraft.trim()) return;
+    setSavingKey(true);
+    try {
+      await onSaveApiKey(apiKeyDraft.trim());
+      setApiKeyDraft("");
+      setKeySavedFlash(true);
+      setTimeout(() => setKeySavedFlash(false), 2200);
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function handleClearKey() {
+    setSavingKey(true);
+    try {
+      await onSaveApiKey("");
+      setApiKeyDraft("");
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function handleRefreshHw() {
+    setRefreshingHw(true);
+    try {
+      await onRefreshHardware();
+    } finally {
+      setRefreshingHw(false);
+    }
+  }
+
+  async function handleClearTemp() {
+    setClearingTemp(true);
+    try {
+      await onClearTemp();
+    } finally {
+      setClearingTemp(false);
+    }
+  }
+
+  async function handleCookieFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await onUploadCookies(file);
+    e.target.value = "";
+  }
+
+  return (
+    <aside className="flex flex-col gap-3.5 w-full lg:w-[332px] xl:w-[348px] shrink-0">
+      {/* ================================================================
+          GROUP 1 (Sketch Top Nested Bento Container):
+          Outer warm-linen tray housing:
+          (a) AI usage progress bar
+          (b) Clip & Caption Options
+         ================================================================ */}
+      <div className="surface-tray rounded-[26px] p-2.5 flex flex-col gap-2.5">
+        {/* Nested Card A: AI Usage Progress Bar */}
+        <Card className="rounded-[18px] p-4">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <Badge variant="secondary" className="text-[10.5px]">
+              <Sparkles className="h-3 w-3 text-[#494949]/75" />
+              AI Usage
+            </Badge>
+            <span className="text-[10.5px] tabular-nums text-[#494949]/60">
+              {isRunning
+                ? `Stage ${activeStage}/6`
+                : `${usage.requests_today}/${usage.daily_limit} today`}
+            </span>
+          </div>
+
+          <Progress value={barValue} className="h-2" />
+
+          <div className="mt-2.5 flex items-center justify-between text-[10.5px] text-[#494949]/58 tabular-nums">
+            <span>{isRunning ? "Pipeline running..." : `${usage.clips_generated_today} clips today`}</span>
+            <span>{usage.total_clips_generated} total</span>
+          </div>
+        </Card>
+
+        {/* Nested Card B: Clip & Caption Options */}
+        <Card className="rounded-[18px] p-4 flex flex-col gap-4">
+          <div className="flex items-center justify-between">
+            <Badge variant="secondary" className="text-[10.5px]">
+              <SlidersHorizontal className="h-3 w-3 text-[#494949]/75" />
+              Clip &amp; Caption Options
+            </Badge>
+          </div>
+
+          {/* Clip count slider */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label>Clips to Generate</Label>
+              <span className="text-[11px] font-semibold tabular-nums text-[#494949]">
+                {String(clipCount).padStart(2, "0")} {clipCount === 1 ? "clip" : "clips"}
+              </span>
+            </div>
+            <Slider
+              min={config.min_clip_count}
+              max={config.max_clip_count}
+              step={1}
+              value={[clipCount]}
+              onValueChange={(vals) => onClipCountChange(vals[0])}
+              disabled={isRunning}
+            />
+          </div>
+
+          {/* Min/Max duration range slider */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label>Clip Duration</Label>
+              <span className="text-[11px] font-semibold tabular-nums text-[#494949]">
+                {durationRange[0]}s – {durationRange[1]}s
+              </span>
+            </div>
+            <Slider
+              min={15}
+              max={120}
+              step={5}
+              minStepsBetweenThumbs={1}
+              value={durationRange}
+              onValueChange={(vals) => {
+                if (vals.length === 2) {
+                  onDurationRangeChange([vals[0], vals[1]]);
+                }
+              }}
+              disabled={isRunning}
+            />
+          </div>
+
+          {/* Whisper model selector */}
+          <div className="space-y-1.5">
+            <Label>Whisper Model (Local)</Label>
+            <Select value={whisperModel} onValueChange={onWhisperModelChange} disabled={isRunning}>
+              <SelectTrigger>
+                <SelectValue placeholder="Select whisper model" />
+              </SelectTrigger>
+              <SelectContent>
+                {config.whisper_models.map((m) => (
+                  <SelectItem key={m} value={m}>
+                    {m === "base" ? "base · fastest (int8)" : "small · sharper timing (int8)"}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          {/* Caption style preset selector + live swatch */}
+          <div className="space-y-2">
+            <Label>Caption Style</Label>
+            <Select value={captionPreset} onValueChange={onCaptionPresetChange} disabled={isRunning}>
+              <SelectTrigger>
+                <SelectValue placeholder="Select caption style" />
+              </SelectTrigger>
+              <SelectContent>
+                {config.caption_presets.map((p) => (
+                  <SelectItem key={p.name} value={p.name}>
+                    {p.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            {selectedPreset && (
+              <div className="surface-well rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[10.5px] font-bold tracking-wide">
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-[#2d2c28] text-white text-[10px]"
+                    style={{ color: selectedPreset.highlight_color_hex }}
+                  >
+                    {selectedPreset.uppercase ? "VIRAL" : "Viral"}
+                  </span>
+                  <span className="text-[#494949]/75 text-[10px] font-medium">
+                    {selectedPreset.uppercase ? "HOOK READY" : "Hook ready"}
+                  </span>
+                </div>
+                <span
+                  className="h-3 w-3 rounded-full border border-[#494949]/25 shrink-0"
+                  style={{ backgroundColor: selectedPreset.highlight_color_hex }}
+                  title={`Highlight ${selectedPreset.highlight_color_hex}`}
+                />
+              </div>
+            )}
+          </div>
+
+          <Separator />
+
+          {/* Optional cookies.txt + temp cache controls */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] text-[#494949]/80">
+                <Cookie className="h-3.5 w-3.5 text-[#494949]/55" />
+                <span>YouTube cookies.txt</span>
+              </div>
+              <input
+                ref={cookieInputRef}
+                type="file"
+                accept=".txt"
+                className="hidden"
+                onChange={handleCookieFile}
+              />
+              {cookiesActive ? (
+                <div className="flex items-center gap-1.5">
+                  <Badge variant="outline" className="text-[10px] py-0 px-2">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-600" />
+                    Loaded
+                  </Badge>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-6 w-6"
+                    onClick={onDeleteCookies}
+                    title="Remove cookies.txt"
+                    disabled={isRunning}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-[10.5px]"
+                  onClick={() => cookieInputRef.current?.click()}
+                  disabled={isRunning}
+                >
+                  <Upload className="h-3 w-3" />
+                  Upload
+                </Button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="auto-clean-switch" className="cursor-pointer">
+                Auto-clean temp/
+              </Label>
+              <div className="flex items-center gap-2">
+                {tempItemsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearTemp}
+                    disabled={clearingTemp || isRunning}
+                    className="text-[10px] underline underline-offset-2 text-[#494949]/60 hover:text-[#494949] cursor-pointer"
+                  >
+                    clear ({tempItemsCount})
+                  </button>
+                )}
+                <Switch
+                  id="auto-clean-switch"
+                  checked={autoCleanTemp}
+                  onCheckedChange={onAutoCleanTempChange}
+                  disabled={isRunning}
+                />
+              </div>
+            </div>
+          </div>
+        </Card>
+      </div>
+
+      {/* ================================================================
+          GROUP 2 (Sketch Middle Standalone Card):
+          Gemini API (Free Tier) Configuration
+         ================================================================ */}
+      <Card className="p-4 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <Badge variant="secondary" className="text-[10.5px]">
+            <KeyRound className="h-3 w-3 text-[#494949]/75" />
+            Gemini API (Free Tier)
+          </Badge>
+          <span className="inline-flex items-center gap-1.5 text-[10.5px] text-[#494949]/65">
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                apiKeyConfigured ? "bg-emerald-600" : "bg-amber-600/80"
+              }`}
+            />
+            {keySavedFlash ? "Saved" : apiKeyConfigured ? "Ready" : "Missing"}
+          </span>
+        </div>
+
+        <form onSubmit={handleSaveKey} className="space-y-2">
+          <div className="relative flex items-center gap-1.5">
+            <div className="relative flex-1">
+              <Input
+                id="gemini-api-key"
+                name="gemini-api-key"
+                autoComplete="new-password"
+                type={showKey ? "text" : "password"}
+                value={apiKeyDraft}
+                onChange={(e) => setApiKeyDraft(e.target.value)}
+                placeholder={apiKeyConfigured ? apiKeyMasked : "Paste AIza... key"}
+                className="h-9 pr-8 text-[11px]"
+                disabled={savingKey}
+              />
+              <button
+                type="button"
+                onClick={() => setShowKey((s) => !s)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#494949]/45 hover:text-[#494949] cursor-pointer"
+                aria-label={showKey ? "Hide API key" : "Show API key"}
+              >
+                {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            <Button
+              type="submit"
+              size="sm"
+              className="h-9 px-3 shrink-0"
+              disabled={savingKey || !apiKeyDraft.trim()}
+            >
+              {keySavedFlash ? <Check className="h-3.5 w-3.5" /> : "Save"}
+            </Button>
+          </div>
+
+          <div className="flex items-center justify-between text-[10px] text-[#494949]/55">
+            <a
+              href="https://aistudio.google.com/apikey"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 hover:text-[#494949] transition-colors"
+            >
+              Get free key
+              <ExternalLink className="h-2.5 w-2.5" />
+            </a>
+            {apiKeyConfigured && (
+              <button
+                type="button"
+                onClick={handleClearKey}
+                className="hover:text-[#9F3A38] transition-colors cursor-pointer"
+              >
+                Remove key
+              </button>
+            )}
+          </div>
+        </form>
+
+        <div className="space-y-1.5">
+          <Label>Model (auto-fallback enabled)</Label>
+          <Select value={geminiModel} onValueChange={onGeminiModelChange} disabled={isRunning}>
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {config.gemini_models.map((m) => (
+                <SelectItem key={m} value={m}>
+                  {m}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </Card>
+
+      {/* ================================================================
+          GROUP 3 (Sketch Bottom Standalone Card):
+          Hardware Status
+         ================================================================ */}
+      <Card className="p-4 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <Badge variant="secondary" className="text-[10.5px]">
+            <Cpu className="h-3 w-3 text-[#494949]/75" />
+            Hardware Status
+          </Badge>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={handleRefreshHw}
+            disabled={refreshingHw}
+            title="Re-check hardware"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingHw ? "animate-spin" : ""}`} />
+          </Button>
+        </div>
+
+        <CardContent className="p-0 space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            <div className="surface-well rounded-xl px-2.5 py-2 flex flex-col gap-0.5">
+              <span className="text-[9.5px] uppercase tracking-wider text-[#494949]/50">Encoder</span>
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#494949]">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                    hardware.nvenc_available ? "bg-emerald-600" : "bg-[#494949]/55"
+                  }`}
+                />
+                {hardware.nvenc_available ? "NVENC" : "libx264"}
+              </span>
+            </div>
+
+            <div className="surface-well rounded-xl px-2.5 py-2 flex flex-col gap-0.5">
+              <span className="text-[9.5px] uppercase tracking-wider text-[#494949]/50">Whisper</span>
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#494949]">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                    hardware.whisper_device === "cuda" ? "bg-emerald-600" : "bg-[#494949]/55"
+                  }`}
+                />
+                {hardware.whisper_device === "cuda" ? "GPU CUDA" : "CPU int8"}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-[10.5px] text-[#494949]/65 pt-0.5">
+            <span className="truncate max-w-[195px]" title={hardware.gpu_name ?? "No NVIDIA GPU"}>
+              {hardware.gpu_name ?? "CPU-only host"}
+            </span>
+
+            <Dialog>
+              <DialogTrigger asChild>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#494949]/75 hover:text-[#494949] transition-colors cursor-pointer shrink-0"
+                >
+                  <Activity className="h-3 w-3" />
+                  Details
+                </button>
+              </DialogTrigger>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>Hardware Diagnostics</DialogTitle>
+                  <DialogDescription>
+                    Live FFmpeg, NVENC, and faster-whisper startup probes on this machine.
+                  </DialogDescription>
+                </DialogHeader>
+                <div className="surface-well rounded-xl p-3.5 space-y-1.5 max-h-72 overflow-y-auto">
+                  {hardware.diagnostics.map((line, idx) => (
+                    <p key={idx} className="text-[11px] leading-relaxed text-[#494949]/85 break-words">
+                      • {line}
+                    </p>
+                  ))}
+                </div>
+                <div className="flex justify-end">
+                  <Button type="button" variant="secondary" size="sm" onClick={handleRefreshHw}>
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingHw ? "animate-spin" : ""}`} />
+                    Re-check Hardware
+                  </Button>
+                </div>
+              </DialogContent>
+            </Dialog>
+          </div>
+        </CardContent>
+      </Card>
+    </aside>
+  );
+}

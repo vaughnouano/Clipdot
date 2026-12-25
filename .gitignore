@@ -1,6 +1,11 @@
 # Secrets & credentials
 .env
 cookies.txt
+.clipdot_usage.json
+
+# Frontend build artifacts & dependencies
+frontend/node_modules/
+frontend/dist/
 
 # Generated media & ephemeral workspace
 temp/
