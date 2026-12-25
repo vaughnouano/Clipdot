@@ -73,7 +73,7 @@ if errorlevel 1 (
 REM 6. Build frontend production bundle if not yet built
 if not exist "frontend\dist\index.html" (
     echo.
-    echo [2/3] Building Clipdot web UI (React + Tailwind + shadcn/ui)...
+    echo [2/3] Building Clipdot web UI...
     where npm >nul 2>&1
     if errorlevel 1 (
         echo [ERROR] Node.js / npm was not found on PATH to build the frontend.
