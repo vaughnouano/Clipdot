@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Clapperboard, FolderOpen, Sparkles } from "lucide-react";
+import { Clapperboard, FolderOpen, PanelLeftOpen, Sparkles, Trash2 } from "lucide-react";
 import { ClipCard } from "@/components/ClipCard";
+import { ClipdotLogo } from "@/components/ClipdotLogo";
+import { ClipEditorDialog, type ClipEditPayload } from "@/components/ClipEditorDialog";
 import { HeroWorkspace } from "@/components/HeroWorkspace";
 import { Sidebar } from "@/components/Sidebar";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import type {
   ActiveVideoMeta,
@@ -16,6 +19,7 @@ import type {
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
 
   // User controls
   const [url, setUrl] = useState("");
@@ -35,6 +39,10 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [liveClips, setLiveClips] = useState<RenderedClip[]>([]);
   const [selectedJobSlug, setSelectedJobSlug] = useState<string | null>(null);
+
+  // Clip editor modal & batch delete confirm
+  const [editingClip, setEditingClip] = useState<RenderedClip | null>(null);
+  const [confirmDeleteBatch, setConfirmDeleteBatch] = useState(false);
 
   const eventSourceRef = useRef<EventSource | null>(null);
 
@@ -112,6 +120,73 @@ export function App() {
     setBootstrap((prev) => (prev ? { ...prev, hardware: data.hardware } : prev));
   }
 
+  async function handleDeleteClip(clip: RenderedClip) {
+    const res = await fetch(
+      `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      setErrorMessage(err.detail || "Failed to delete clip.");
+      return;
+    }
+    const data = await res.json();
+    setBootstrap((prev) =>
+      prev
+        ? {
+            ...prev,
+            recent_jobs: data.recent_jobs,
+            usage: data.usage ?? prev.usage,
+          }
+        : prev
+    );
+  }
+
+  async function handleDeleteJobGroup(slug: string) {
+    const res = await fetch(`/api/jobs/${encodeURIComponent(slug)}`, { method: "DELETE" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      setErrorMessage(err.detail || "Failed to delete clip batch.");
+      return;
+    }
+    const data = await res.json();
+    setConfirmDeleteBatch(false);
+    setBootstrap((prev) =>
+      prev
+        ? {
+            ...prev,
+            recent_jobs: data.recent_jobs,
+            usage: data.usage ?? prev.usage,
+          }
+        : prev
+    );
+    setSelectedJobSlug(data.recent_jobs?.[0]?.video_slug ?? null);
+  }
+
+  async function handleSaveClipEdits(clip: RenderedClip, payload: ClipEditPayload) {
+    const res = await fetch(
+      `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to update clip (${res.status})`);
+    }
+    const data = await res.json();
+    setBootstrap((prev) =>
+      prev
+        ? {
+            ...prev,
+            recent_jobs: data.recent_jobs,
+          }
+        : prev
+    );
+  }
+
   async function handleGenerate() {
     if (!bootstrap) return;
     const cleaned = url.trim();
@@ -120,7 +195,7 @@ export function App() {
       return;
     }
     if (!bootstrap.api_key_configured) {
-      setErrorMessage("Please enter and save your free Gemini API key in the left sidebar first.");
+      setErrorMessage("Please enter and save your free Gemini API key in the sidebar first.");
       return;
     }
 
@@ -260,7 +335,8 @@ export function App() {
   if (!bootstrap) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
-        <div className="surface-glass rounded-2xl px-5 py-3 text-xs text-[#494949]/70">
+        <div className="surface-glass rounded-2xl px-5 py-3 text-xs text-[#494949]/70 flex items-center gap-2.5">
+          <ClipdotLogo className="h-4 w-4 text-[#494949]" />
           Loading Clipdot studio...
         </div>
       </div>
@@ -268,15 +344,16 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen w-full px-4 py-5 sm:px-6 lg:px-7 lg:py-6">
-      <div className="w-full flex flex-col lg:flex-row gap-6 lg:gap-8 items-start">
-        {/* LEFT SIDEBAR COLUMN (docked cleanly on left edge) */}
+    <div className="min-h-screen w-full flex flex-col lg:flex-row items-stretch">
+      {/* LEFT COLLAPSIBLE SIDEBAR (JetBrains Mono only here) */}
+      {sidebarOpen && (
         <Sidebar
           config={bootstrap.config}
           hardware={bootstrap.hardware}
           usage={bootstrap.usage}
           isRunning={isRunning}
           activeStage={activeStage}
+          onCloseSidebar={() => setSidebarOpen(false)}
           clipCount={clipCount}
           onClipCountChange={setClipCount}
           durationRange={durationRange}
@@ -299,120 +376,193 @@ export function App() {
           onSaveApiKey={handleSaveApiKey}
           onRefreshHardware={handleRefreshHardware}
         />
+      )}
 
-        {/* RIGHT MAIN WORKSPACE (centered cleanly between sidebar and right edge of screen) */}
-        <div className="flex-1 min-w-0 w-full flex justify-center">
-          <main className="w-full max-w-[1040px] flex flex-col gap-6">
-            {/* TOP HERO / URL INPUT & PIPELINE CARD */}
-            <HeroWorkspace
-              url={url}
-              onUrlChange={setUrl}
-              onGenerate={handleGenerate}
-              isRunning={isRunning}
-              activeStage={activeStage}
-              stageLabel={stageLabel}
-              activeMeta={activeMeta}
-              logs={logs}
-              errorMessage={errorMessage}
-              hardware={bootstrap.hardware}
-              apiKeyConfigured={bootstrap.api_key_configured}
-            />
+      {/* RIGHT MAIN WORKSPACE (Inter font, centered between sidebar and right screen edge) */}
+      <div className="flex-1 min-w-0 w-full px-5 py-5 sm:px-8 lg:px-10 lg:py-7 flex flex-col items-center">
+        {/* Compact floating expand-sidebar trigger when sidebar is collapsed */}
+        {!sidebarOpen && (
+          <div className="w-full max-w-[1040px] mb-4 flex items-center justify-start">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setSidebarOpen(true)}
+              className="rounded-xl gap-2 h-9 px-3 text-xs"
+            >
+              <PanelLeftOpen className="h-3.5 w-3.5" />
+              <ClipdotLogo className="h-4 w-4 text-[#494949]" />
+              <span>Open Sidebar</span>
+            </Button>
+          </div>
+        )}
 
-            {/* RECENT GENERATED CLIPS SECTION (Sketch bottom right) */}
-            <section className="flex flex-col gap-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 px-1">
-                <div className="flex items-center gap-2.5">
-                  <h2 className="text-sm font-semibold tracking-[-0.02em] text-[#494949]">
-                    Recent Generated Clips
-                  </h2>
-                  {displayedClips.length > 0 && (
-                    <Badge variant="secondary" className="text-[10px] tabular-nums">
-                      {displayedClips.length} {displayedClips.length === 1 ? "short" : "shorts"}
-                    </Badge>
-                  )}
-                </div>
+        <main className="w-full max-w-[1040px] flex flex-col gap-7">
+          {/* TOP HERO / URL INPUT & PIPELINE CARD */}
+          <HeroWorkspace
+            url={url}
+            onUrlChange={setUrl}
+            onGenerate={handleGenerate}
+            isRunning={isRunning}
+            activeStage={activeStage}
+            stageLabel={stageLabel}
+            activeMeta={activeMeta}
+            logs={logs}
+            errorMessage={errorMessage}
+            hardware={bootstrap.hardware}
+            apiKeyConfigured={bootstrap.api_key_configured}
+          />
 
-                {activeJobGroup && liveClips.length === 0 && (
-                  <span
-                    className="inline-flex items-center gap-1.5 text-[10.5px] text-[#494949]/55 min-w-0 max-w-[290px]"
-                    title={activeJobGroup.output_folder}
-                  >
-                    <FolderOpen className="h-3 w-3 shrink-0" />
-                    <span className="truncate">output/{activeJobGroup.video_slug}</span>
-                  </span>
+          {/* RECENT GENERATED CLIPS SECTION */}
+          <section className="flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-[15px] font-semibold tracking-[-0.02em] text-[#494949]">
+                  Recent Generated Clips
+                </h2>
+                {displayedClips.length > 0 && (
+                  <Badge variant="secondary" className="text-[11px] tabular-nums">
+                    {displayedClips.length} {displayedClips.length === 1 ? "short" : "shorts"}
+                  </Badge>
                 )}
               </div>
 
-              {/* Clean full-width hairline divider matching sketch */}
-              <Separator />
+              {activeJobGroup && liveClips.length === 0 && (
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className="inline-flex items-center gap-1.5 text-xs text-[#494949]/55 min-w-0 max-w-[260px]"
+                    title={activeJobGroup.output_folder}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">output/{activeJobGroup.video_slug}</span>
+                  </span>
 
-              {/* Job selector pills if user has multiple rendered videos in output/ */}
-              {recentJobs.length > 1 && liveClips.length === 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {recentJobs.map((job) => {
-                    const selected = job.video_slug === activeJobGroup?.video_slug;
-                    return (
-                      <button
-                        key={job.video_slug}
+                  {confirmDeleteBatch ? (
+                    <div className="flex items-center gap-1">
+                      <Button
                         type="button"
-                        onClick={() => setSelectedJobSlug(job.video_slug)}
-                        className={`rounded-full px-3 py-1 text-[10.5px] transition-all cursor-pointer truncate max-w-[240px] ${
-                          selected
-                            ? "bg-[#494949] text-[#FFFDF6] font-medium shadow-[0_1px_3px_rgba(45,42,35,0.2)]"
-                            : "micro-pill text-[#494949]/72 hover:text-[#494949]"
-                        }`}
+                        size="sm"
+                        variant="destructive"
+                        className="h-7 px-2.5 text-[11px] rounded-lg"
+                        onClick={() => handleDeleteJobGroup(activeJobGroup.video_slug)}
                       >
-                        {job.video_title}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Clips Bento Grid */}
-              {displayedClips.length > 0 ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                  {displayedClips.map((clip) => (
-                    <ClipCard key={`${clip.video_slug}_${clip.index}_${clip.filename}`} clip={clip} />
-                  ))}
-                </div>
-              ) : (
-                /* Sketch-faithful double-slot empty state so the layout feels complete at rest */
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 max-w-2xl">
-                  {[1, 2].map((slot) => (
-                    <div
-                      key={slot}
-                      className="surface-glass rounded-[24px] p-3 flex flex-col gap-3 opacity-85"
-                    >
-                      <div className="surface-tray rounded-[18px] aspect-[9/12] flex flex-col items-center justify-center p-6 text-center gap-2.5">
-                        <div className="h-10 w-10 rounded-2xl bg-[#FFFDF6]/80 border border-[#494949]/10 flex items-center justify-center shadow-[0_1px_3px_rgba(73,68,56,0.08)]">
-                          {slot === 1 ? (
-                            <Clapperboard className="h-4 w-4 text-[#494949]/55" />
-                          ) : (
-                            <Sparkles className="h-4 w-4 text-[#494949]/55" />
-                          )}
-                        </div>
-                        <p className="text-[11.5px] font-medium text-[#494949]/70">
-                          {slot === 1 ? "9:16 Vertical Preview" : "Animated .ass Captions"}
-                        </p>
-                        <p className="text-[10.5px] leading-relaxed text-[#494949]/48 max-w-[190px]">
-                          {slot === 1
-                            ? "Paste a YouTube link above to cut and crop viral moments locally."
-                            : "Generated shorts appear here with virality scores and instant MP4 download."}
-                        </p>
-                      </div>
-                      <div className="px-2 pb-1 flex items-center justify-between text-[10px] text-[#494949]/40">
-                        <span>#0{slot} · ready</span>
-                        <span>1080×1920</span>
-                      </div>
+                        Delete folder
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-[11px] rounded-lg"
+                        onClick={() => setConfirmDeleteBatch(false)}
+                      >
+                        Cancel
+                      </Button>
                     </div>
-                  ))}
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-[11px] text-[#494949]/55 hover:text-[#9F3A38]"
+                      onClick={() => setConfirmDeleteBatch(true)}
+                      disabled={isRunning}
+                      title="Delete all clips in this video group"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Clear group
+                    </Button>
+                  )}
                 </div>
               )}
-            </section>
-          </main>
-        </div>
+            </div>
+
+            <Separator />
+
+            {/* Job selector pills if user has multiple rendered videos in output/ */}
+            {recentJobs.length > 1 && liveClips.length === 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {recentJobs.map((job) => {
+                  const selected = job.video_slug === activeJobGroup?.video_slug;
+                  return (
+                    <button
+                      key={job.video_slug}
+                      type="button"
+                      onClick={() => {
+                        setSelectedJobSlug(job.video_slug);
+                        setConfirmDeleteBatch(false);
+                      }}
+                      className={`rounded-full px-3.5 py-1.5 text-xs transition-all cursor-pointer truncate max-w-[260px] ${
+                        selected
+                          ? "bg-[#494949] text-[#FFFDF6] font-medium shadow-[0_1px_3px_rgba(45,42,35,0.2)]"
+                          : "micro-pill text-[#494949]/72 hover:text-[#494949]"
+                      }`}
+                    >
+                      {job.video_title}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Clips Bento Grid */}
+            {displayedClips.length > 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+                {displayedClips.map((clip) => (
+                  <ClipCard
+                    key={`${clip.video_slug}_${clip.index}_${clip.filename}`}
+                    clip={clip}
+                    onEdit={setEditingClip}
+                    onDelete={handleDeleteClip}
+                    disableActions={isRunning}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 max-w-2xl">
+                {[1, 2].map((slot) => (
+                  <div
+                    key={slot}
+                    className="surface-glass rounded-[24px] p-3 flex flex-col gap-3 opacity-85"
+                  >
+                    <div className="surface-tray rounded-[18px] aspect-[9/12] flex flex-col items-center justify-center p-6 text-center gap-2.5">
+                      <div className="h-10 w-10 rounded-2xl bg-[#FFFDF6]/80 border border-[#494949]/10 flex items-center justify-center shadow-[0_1px_3px_rgba(73,68,56,0.08)]">
+                        {slot === 1 ? (
+                          <Clapperboard className="h-4 w-4 text-[#494949]/55" />
+                        ) : (
+                          <Sparkles className="h-4 w-4 text-[#494949]/55" />
+                        )}
+                      </div>
+                      <p className="text-xs font-semibold text-[#494949]/75">
+                        {slot === 1 ? "9:16 Vertical Preview" : "Animated .ass Captions"}
+                      </p>
+                      <p className="text-xs leading-relaxed text-[#494949]/50 max-w-[200px]">
+                        {slot === 1
+                          ? "Paste a YouTube link above to cut and crop viral moments locally."
+                          : "Generated shorts appear here with edit, crop, delete, and MP4 download."}
+                      </p>
+                    </div>
+                    <div className="px-2 pb-1 flex items-center justify-between text-[11px] text-[#494949]/42">
+                      <span>#0{slot} · ready</span>
+                      <span>1080×1920</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </main>
       </div>
+
+      {/* Interactive Edit Clip Modal (Title, Description, Duration & Crop) */}
+      <ClipEditorDialog
+        clip={editingClip}
+        videoDuration={activeJobGroup?.video_duration ?? 0}
+        open={editingClip !== null}
+        onOpenChange={(open) => {
+          if (!open) setEditingClip(null);
+        }}
+        onSave={handleSaveClipEdits}
+      />
     </div>
   );
 }

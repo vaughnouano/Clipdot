@@ -8,12 +8,14 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  PanelLeftClose,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
 } from "lucide-react";
+import { ClipdotLogo } from "@/components/ClipdotLogo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -46,6 +48,7 @@ interface SidebarProps {
   usage: UsageStats;
   isRunning: boolean;
   activeStage: number;
+  onCloseSidebar: () => void;
   // Options state
   clipCount: number;
   onClipCountChange: (v: number) => void;
@@ -79,6 +82,7 @@ export function Sidebar({
   usage,
   isRunning,
   activeStage,
+  onCloseSidebar,
   clipCount,
   onClipCountChange,
   durationRange,
@@ -171,14 +175,41 @@ export function Sidebar({
   }
 
   return (
-    <aside className="flex flex-col gap-3.5 w-full lg:w-[332px] xl:w-[348px] shrink-0">
+    <aside className="font-mono flex flex-col gap-3.5 w-full lg:w-[356px] xl:w-[372px] shrink-0 lg:sticky lg:top-0 lg:min-h-screen lg:max-h-screen lg:overflow-y-auto px-4 py-4 sm:px-5 lg:py-5 bg-[#FAF6E9]/70 backdrop-blur-xl border-b lg:border-b-0 lg:border-r border-[#494949]/10 shadow-[1px_0_0_rgba(255,253,246,0.85)]">
+      {/* Sidebar Brand Header with custom Clipdot SVG Logo + Collapse Toggle */}
+      <div className="flex items-center justify-between gap-2 px-1 pb-1">
+        <div className="flex items-center gap-2.5">
+          <div className="h-9 w-9 rounded-xl bg-[#FFFDF6] border border-[#494949]/12 flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_1px_3px_rgba(73,68,56,0.08)]">
+            <ClipdotLogo className="h-5 w-5 text-[#494949]" />
+          </div>
+          <div className="flex flex-col">
+            <span className="text-[13px] font-bold tracking-[-0.03em] text-[#494949] leading-tight">
+              Clipdot
+            </span>
+            <span className="text-[10px] text-[#494949]/52 leading-tight">local studio</span>
+          </div>
+        </div>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={onCloseSidebar}
+          title="Collapse sidebar"
+          aria-label="Collapse sidebar"
+          className="h-8 w-8 rounded-xl text-[#494949]/65 hover:text-[#494949]"
+        >
+          <PanelLeftClose className="h-4 w-4" />
+        </Button>
+      </div>
+
       {/* ================================================================
           GROUP 1 (Sketch Top Nested Bento Container):
           Outer warm-linen tray housing:
           (a) AI usage progress bar
           (b) Clip & Caption Options
          ================================================================ */}
-      <div className="surface-tray rounded-[26px] p-2.5 flex flex-col gap-2.5">
+      <div className="surface-tray rounded-[24px] p-2.5 flex flex-col gap-2.5">
         {/* Nested Card A: Real Pipeline Progress & Exact Gemini Token Usage */}
         <Card className="rounded-[18px] p-4">
           <div className="flex items-center justify-between gap-2 mb-3">
@@ -192,11 +223,11 @@ export function Sidebar({
               </span>
             ) : (
               <a
-                href="https://aistudio.google.com/usage"
+                href="https://aistudio.google.com/rate-limit"
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 text-[10.5px] text-[#494949]/60 hover:text-[#494949] transition-colors"
-                title="View exact live Gemini free-tier quota in Google AI Studio"
+                title="View exact live Gemini free-tier rate limits in Google AI Studio"
               >
                 Quota
                 <ExternalLink className="h-2.5 w-2.5" />
@@ -280,7 +311,7 @@ export function Sidebar({
               <SelectTrigger>
                 <SelectValue placeholder="Select whisper model" />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent className="font-mono">
                 {config.whisper_models.map((m) => (
                   <SelectItem key={m} value={m}>
                     {m === "base" ? "base · fastest (int8)" : "small · sharper timing (int8)"}
@@ -297,7 +328,7 @@ export function Sidebar({
               <SelectTrigger>
                 <SelectValue placeholder="Select caption style" />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent className="font-mono">
                 {config.caption_presets.map((p) => (
                   <SelectItem key={p.name} value={p.name}>
                     {p.name}
@@ -485,7 +516,7 @@ export function Sidebar({
             <SelectTrigger>
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent className="font-mono">
               {config.gemini_models.map((m) => (
                 <SelectItem key={m} value={m}>
                   {m}
@@ -561,7 +592,7 @@ export function Sidebar({
                   Details
                 </button>
               </DialogTrigger>
-              <DialogContent>
+              <DialogContent className="font-mono">
                 <DialogHeader>
                   <DialogTitle>Hardware Diagnostics</DialogTitle>
                   <DialogDescription>

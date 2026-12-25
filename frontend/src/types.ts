@@ -66,6 +66,9 @@ export interface RenderedClip {
   word_count: number;
   encoder_used: string;
   whisper_device_used: string;
+  crop_zoom: number;
+  crop_x: number;
+  crop_y: number;
 }
 
 export interface ClipJobGroup {
@@ -73,6 +76,9 @@ export interface ClipJobGroup {
   output_folder: string;
   video_title: string;
   video_url: string;
+  video_duration: number;
+  caption_preset: string;
+  whisper_model: string;
   created_at: number;
   clips: RenderedClip[];
 }

@@ -162,9 +162,18 @@ def render_vertical_clip(
     output_path: Path,
     ass_path: Path | None = None,
     use_nvenc: bool | None = None,
+    crop_zoom: float = 1.0,
+    crop_x: float = 0.0,
+    crop_y: float = 0.0,
 ) -> tuple[Path, str]:
     """
-    Stage 6: Single-pass 9:16 center-crop (1080x1920) + .ass subtitle burn + NVENC/libx264 encode.
+    Stage 6: Single-pass 9:16 crop (1080x1920) + .ass subtitle burn + NVENC/libx264 encode.
+
+    Supports interactive crop customization:
+    - `crop_zoom` == 1.0 (default): standard full-height 9:16 center crop.
+    - `crop_zoom` > 1.0 (up to 2.2): tighter zoom into the frame, panned by `crop_x` / `crop_y` in [-1, 1].
+    - `crop_zoom` < 1.0 (down to 0.55): pulls back to show more horizontal width over a blurred
+      9:16 background of the same video.
 
     Uses the bulletproof Windows guardrail: runs FFmpeg with `cwd` set to the `.ass`
     clip temp folder and references the subtitle by relative filename (`ass=captions.ass`)
@@ -180,21 +189,62 @@ def render_vertical_clip(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     raw_clip_abs = raw_clip_path.resolve()
 
-    # Center-crop any aspect ratio cleanly to 9:16 and scale to 1080x1920
-    vf_parts: list[str] = [
-        "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'",
-        f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos",
-        "setsar=1",
-    ]
+    zoom = max(0.55, min(2.2, float(crop_zoom)))
+    pan_x = max(-1.0, min(1.0, float(crop_x)))
+    pan_y = max(-1.0, min(1.0, float(crop_y)))
+    x_factor = 0.5 + 0.5 * pan_x
+    y_factor = 0.5 + 0.5 * pan_y
 
     work_dir: Path | None = None
+    ass_filter: str | None = None
     if ass_path and ass_path.exists() and ass_path.stat().st_size > 0:
         ass_abs = ass_path.resolve()
         work_dir = ass_abs.parent
         # Relative filename with cwd=work_dir avoids Windows `C:\...` colon escaping bugs
-        vf_parts.append(f"ass={ass_abs.name}")
+        ass_filter = f"ass={ass_abs.name}"
 
-    vf_filter = ",".join(vf_parts)
+    use_blur_backdrop = zoom < 0.995
+    vf_filter: str | None = None
+    filter_complex: str | None = None
+
+    if not use_blur_backdrop:
+        # Standard 9:16 crop (1.0x) or tighter zoom (>1.0x) with pan_x / pan_y
+        crop_w = f"min(iw,ih*9/16)/{zoom:.4f}"
+        crop_h = f"min(ih,iw*16/9)/{zoom:.4f}"
+        crop_expr = (
+            f"crop='{crop_w}':'{crop_h}':"
+            f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':"
+            f"'max(0,min(ih-out_h,(ih-out_h)*{y_factor:.4f}))'"
+        )
+        vf_parts: list[str] = [
+            crop_expr,
+            f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos",
+            "setsar=1",
+        ]
+        if ass_filter:
+            vf_parts.append(ass_filter)
+        vf_filter = ",".join(vf_parts)
+    else:
+        # Less-cropped wider framing (<1.0x) composited cleanly over blurred 9:16 backdrop
+        fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
+        fg_crop = (
+            f"crop='{fg_w}':ih:"
+            f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
+            f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
+        )
+        bg_chain = (
+            f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
+            f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
+            f"gblur=sigma=26,eq=brightness=-0.08"
+        )
+        overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
+        post_chain = f",setsar=1,{ass_filter}" if ass_filter else ",setsar=1"
+        filter_complex = (
+            f"[0:v]split=2[bgsrc][fgsrc];"
+            f"[bgsrc]{bg_chain}[bg];"
+            f"[fgsrc]{fg_crop}[fg];"
+            f"[bg][fg]overlay=(W-w)/2:'{overlay_y}'{post_chain}[outv]"
+        )
 
     hw = detect_hardware()
     try_nvenc = hw.nvenc_available if use_nvenc is None else use_nvenc
@@ -208,9 +258,12 @@ def render_vertical_clip(
             "error",
             "-i",
             str(raw_clip_abs),
-            "-vf",
-            vf_filter,
         ]
+        if filter_complex:
+            cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]", "-map", "0:a?"])
+        elif vf_filter:
+            cmd.extend(["-vf", vf_filter])
+
         if encoder == "h264_nvenc":
             cmd.extend(
                 [
@@ -268,3 +321,35 @@ def render_vertical_clip(
     _run_ffmpeg(_build_render_cmd("libx264"), cwd=work_dir)
     logger.info("Rendered 9:16 clip with libx264: %s", output_path.name)
     return output_path, "libx264"
+
+
+def extract_preview_frame(
+    video_path: Path,
+    timestamp_seconds: float,
+    output_jpg: Path,
+) -> Path:
+    """Extract a single JPEG preview frame at `timestamp_seconds` for interactive crop framing."""
+    ffmpeg = _require_ffmpeg()
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video not found for frame extraction: {video_path}")
+
+    output_jpg.parent.mkdir(parents=True, exist_ok=True)
+    ts = max(0.0, float(timestamp_seconds))
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{ts:.3f}",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-q:v",
+        "4",
+        str(output_jpg),
+    ]
+    _run_ffmpeg(cmd)
+    return output_jpg

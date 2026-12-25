@@ -54,7 +54,7 @@ from src.downloader import (
     format_mmss,
     slugify,
 )
-from src.renderer import cut_raw_clip, render_vertical_clip
+from src.renderer import cut_raw_clip, extract_preview_frame, probe_video, render_vertical_clip
 from src.subtitles import generate_ass_file
 from src.transcriber import transcribe_audio_fallback, transcribe_clip_words
 from src.viral_finder import GeminiUsageMetadata, find_viral_clips
@@ -184,13 +184,18 @@ def _serialize_hardware(hw: HardwareCapabilities) -> dict[str, Any]:
 def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
     file_path = Path(clip.get("file_path", ""))
     filename = file_path.name
-    size_bytes = file_path.stat().st_size if file_path.exists() else 0
+    stat = file_path.stat() if file_path.exists() else None
+    size_bytes = stat.st_size if stat else 0
+    mtime_tag = int(stat.st_mtime) if stat else 0
     return {
         **clip,
+        "crop_zoom": float(clip.get("crop_zoom", 1.0)),
+        "crop_x": float(clip.get("crop_x", 0.0)),
+        "crop_y": float(clip.get("crop_y", 0.0)),
         "filename": filename,
         "video_slug": folder_name,
         "size_mb": round(size_bytes / (1024 * 1024), 2),
-        "media_url": f"/api/media/{quote(folder_name)}/{quote(filename)}",
+        "media_url": f"/api/media/{quote(folder_name)}/{quote(filename)}?v={mtime_tag}",
         "download_url": f"/api/download/{quote(folder_name)}/{quote(filename)}",
         "start_label": format_mmss(float(clip.get("start_seconds", 0))),
         "end_label": format_mmss(float(clip.get("end_seconds", 0))),
@@ -216,12 +221,17 @@ def _load_recent_jobs() -> list[dict[str, Any]]:
                 if Path(c.get("file_path", "")).exists()
             ]
             if clips:
+                max_clip_end = max(float(c.get("end_seconds", 0)) for c in clips)
+                video_duration = float(data.get("video_duration") or max_clip_end)
                 jobs.append(
                     {
                         "video_slug": folder.name,
                         "output_folder": str(folder),
                         "video_title": data.get("video_title", folder.name),
                         "video_url": data.get("video_url", ""),
+                        "video_duration": video_duration,
+                        "caption_preset": data.get("caption_preset", DEFAULT_CAPTION_PRESET),
+                        "whisper_model": data.get("whisper_model", DEFAULT_WHISPER_MODEL),
                         "created_at": int(manifest_path.stat().st_mtime),
                         "clips": clips,
                     }
@@ -229,6 +239,42 @@ def _load_recent_jobs() -> list[dict[str, Any]]:
         except Exception:
             continue
     return jobs
+
+
+def _resolve_output_folder(video_slug: str) -> Path:
+    base = OUTPUT_DIR.resolve()
+    folder = (base / video_slug).resolve()
+    if folder == base or not str(folder).startswith(str(base)) or not folder.is_dir():
+        raise HTTPException(status_code=404, detail="Clip folder not found.")
+    return folder
+
+
+def _load_manifest_or_404(video_slug: str) -> tuple[Path, Path, dict[str, Any]]:
+    folder = _resolve_output_folder(video_slug)
+    manifest_path = folder / "clips_metadata.json"
+    if not manifest_path.is_file():
+        raise HTTPException(status_code=404, detail="Clip metadata manifest not found.")
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return folder, manifest_path, data
+
+
+def _ensure_source_video_cached(video_slug: str, video_url: str) -> Path:
+    """Return cached 16:9 source video for re-trimming/re-cropping, downloading once if missing."""
+    cache_dir = TEMP_DIR / "_source_cache" / video_slug
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_mp4 = cache_dir / "source_video.mp4"
+    if cached_mp4.is_file() and cached_mp4.stat().st_size > 0:
+        return cached_mp4
+    existing = sorted(cache_dir.glob("source_video.*"), key=lambda p: p.stat().st_size, reverse=True)
+    for candidate in existing:
+        if not candidate.name.endswith(".part") and candidate.stat().st_size > 0:
+            return candidate
+    if not video_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Original YouTube URL is missing for this clip; cannot re-download source video.",
+        )
+    return download_source_video(url=video_url, job_dir=cache_dir, cookies_path=get_cookies_path())
 
 
 def _count_temp_items() -> int:
@@ -253,6 +299,16 @@ class StartJobRequest(BaseModel):
     whisper_model: str = DEFAULT_WHISPER_MODEL
     caption_preset: str = DEFAULT_CAPTION_PRESET
     auto_clean_temp: bool = True
+
+
+class UpdateClipRequest(BaseModel):
+    clip_title: str = Field(..., min_length=1, max_length=160)
+    reason: str = Field(default="", max_length=500)
+    start_seconds: float = Field(..., ge=0.0)
+    end_seconds: float = Field(..., gt=0.0)
+    crop_zoom: float = Field(default=1.0, ge=0.55, le=2.2)
+    crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +487,9 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 "word_count": len(words),
                 "encoder_used": encoder_used,
                 "whisper_device_used": whisper_device,
+                "crop_zoom": 1.0,
+                "crop_x": 0.0,
+                "crop_y": 0.0,
             }
             rendered_clips.append(raw_clip_meta)
             enriched = _enrich_clip_dict(raw_clip_meta, meta.video_slug)
@@ -443,6 +502,9 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         manifest = {
             "video_title": meta.title,
             "video_url": meta.webpage_url,
+            "video_duration": meta.duration,
+            "caption_preset": req.caption_preset,
+            "whisper_model": req.whisper_model,
             "clips": rendered_clips,
         }
         (output_folder / "clips_metadata.json").write_text(
@@ -456,6 +518,9 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             "output_folder": str(output_folder),
             "video_title": meta.title,
             "video_url": meta.webpage_url,
+            "video_duration": meta.duration,
+            "caption_preset": req.caption_preset,
+            "whisper_model": req.whisper_model,
             "created_at": int(time.time()),
             "clips": [_enrich_clip_dict(c, meta.video_slug) for c in rendered_clips],
         }
@@ -653,6 +718,203 @@ def api_serve_media(video_slug: str, filename: str) -> FileResponse:
 def api_download_media(video_slug: str, filename: str) -> FileResponse:
     path = _resolve_output_media(video_slug, filename)
     return FileResponse(path, media_type="video/mp4", filename=path.name)
+
+
+@app.delete("/api/clips/{video_slug}/{clip_index}")
+def api_delete_clip(video_slug: str, clip_index: int) -> dict[str, Any]:
+    """Delete a single rendered clip MP4 and update its manifest (removes folder if empty)."""
+    folder, manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    clip_file = Path(target.get("file_path", ""))
+    if clip_file.exists() and str(clip_file.resolve()).startswith(str(folder.resolve())):
+        clip_file.unlink(missing_ok=True)
+
+    remaining = [c for c in clips if int(c.get("index", -1)) != clip_index]
+    if remaining:
+        data["clips"] = remaining
+        manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    else:
+        shutil.rmtree(folder, ignore_errors=True)
+
+    return {
+        "deleted_index": clip_index,
+        "recent_jobs": _load_recent_jobs(),
+        "usage": _load_usage(),
+    }
+
+
+@app.delete("/api/jobs/{video_slug}")
+def api_delete_job_group(video_slug: str) -> dict[str, Any]:
+    """Delete an entire generated clip folder for a video."""
+    folder = _resolve_output_folder(video_slug)
+    shutil.rmtree(folder, ignore_errors=True)
+    source_cache = TEMP_DIR / "_source_cache" / video_slug
+    if source_cache.exists():
+        shutil.rmtree(source_cache, ignore_errors=True)
+    return {
+        "deleted_slug": video_slug,
+        "recent_jobs": _load_recent_jobs(),
+        "usage": _load_usage(),
+    }
+
+
+@app.get("/api/clips/{video_slug}/{clip_index}/frame")
+def api_clip_preview_frame(video_slug: str, clip_index: int, load_source: bool = False) -> FileResponse:
+    """Return a JPEG preview frame for the interactive crop editor."""
+    _folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    preview_dir = TEMP_DIR / "_previews" / video_slug
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    source_cache_dir = TEMP_DIR / "_source_cache" / video_slug
+    cached_source = source_cache_dir / "source_video.mp4"
+    video_url = str(data.get("video_url") or "")
+
+    source_to_probe: Path | None = None
+    sample_ts = 1.0
+    if cached_source.is_file() and cached_source.stat().st_size > 0:
+        source_to_probe = cached_source
+        start_s = float(target.get("start_seconds", 0.0))
+        end_s = float(target.get("end_seconds", start_s + 5.0))
+        sample_ts = start_s + min(2.0, max(0.5, (end_s - start_s) * 0.25))
+    elif load_source and video_url:
+        source_to_probe = _ensure_source_video_cached(video_slug, video_url)
+        start_s = float(target.get("start_seconds", 0.0))
+        end_s = float(target.get("end_seconds", start_s + 5.0))
+        sample_ts = start_s + min(2.0, max(0.5, (end_s - start_s) * 0.25))
+    else:
+        clip_path = Path(target.get("file_path", ""))
+        if not clip_path.is_file():
+            raise HTTPException(status_code=404, detail="Clip file not found.")
+        source_to_probe = clip_path
+        sample_ts = 1.0
+
+    jpg_path = preview_dir / f"clip_{clip_index}_{'src' if source_to_probe == cached_source or load_source else 'out'}.jpg"
+    extract_preview_frame(source_to_probe, sample_ts, jpg_path)
+    return FileResponse(jpg_path, media_type="image/jpeg")
+
+
+@app.patch("/api/clips/{video_slug}/{clip_index}")
+def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest) -> dict[str, Any]:
+    """
+    Edit a clip's title, description (reason), duration (start/end), and/or crop framing.
+
+    Metadata-only edits return instantly. Duration or crop changes re-render the single clip
+    using the cached (or re-fetched) source video and native FFmpeg.
+    """
+    folder, manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    if payload.end_seconds <= payload.start_seconds + 2.0:
+        raise HTTPException(status_code=400, detail="End time must be at least 2 seconds after start time.")
+
+    old_start = float(target.get("start_seconds", 0.0))
+    old_end = float(target.get("end_seconds", 0.0))
+    old_zoom = float(target.get("crop_zoom", 1.0))
+    old_x = float(target.get("crop_x", 0.0))
+    old_y = float(target.get("crop_y", 0.0))
+
+    timing_changed = abs(payload.start_seconds - old_start) > 0.05 or abs(payload.end_seconds - old_end) > 0.05
+    crop_changed = (
+        abs(payload.crop_zoom - old_zoom) > 0.005
+        or abs(payload.crop_x - old_x) > 0.005
+        or abs(payload.crop_y - old_y) > 0.005
+    )
+
+    target["clip_title"] = payload.clip_title.strip()
+    target["reason"] = payload.reason.strip()
+    rerendered = False
+
+    if timing_changed or crop_changed:
+        hw = detect_hardware()
+        if not hw.ffmpeg_available:
+            raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
+
+        video_url = str(data.get("video_url") or "")
+        source_video = _ensure_source_video_cached(video_slug, video_url)
+        src_info = probe_video(source_video)
+        if src_info.duration > 0:
+            data["video_duration"] = src_info.duration
+
+        clamped_start = max(0.0, payload.start_seconds)
+        clamped_end = payload.end_seconds
+        if src_info.duration > 0:
+            clamped_end = min(clamped_end, src_info.duration)
+            if clamped_end <= clamped_start + 2.0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Selected time range exceeds video duration ({src_info.duration:.1f}s).",
+                )
+
+        edit_work_dir = TEMP_DIR / f"edit_{uuid.uuid4().hex[:8]}"
+        edit_work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            raw_clip = cut_raw_clip(
+                source_video=source_video,
+                output_path=edit_work_dir / "raw_clip.mp4",
+                start_seconds=clamped_start,
+                end_seconds=clamped_end,
+            )
+
+            whisper_model = str(data.get("whisper_model") or DEFAULT_WHISPER_MODEL)
+            caption_preset = str(data.get("caption_preset") or DEFAULT_CAPTION_PRESET)
+            words, whisper_device = transcribe_clip_words(clip_path=raw_clip, model_size=whisper_model)
+            ass_path: Path | None = None
+            if words:
+                ass_path = generate_ass_file(
+                    words=words,
+                    output_path=edit_work_dir / "captions.ass",
+                    preset_name=caption_preset,
+                )
+
+            existing_file = Path(target.get("file_path", ""))
+            new_filename = f"{clip_index:02d}_{slugify(target['clip_title'], max_len=40)}.mp4"
+            final_output = folder / new_filename
+            temp_render = folder / f".tmp_{uuid.uuid4().hex[:6]}_{new_filename}"
+
+            _rendered_path, encoder_used = render_vertical_clip(
+                raw_clip_path=raw_clip,
+                output_path=temp_render,
+                ass_path=ass_path,
+                crop_zoom=payload.crop_zoom,
+                crop_x=payload.crop_x,
+                crop_y=payload.crop_y,
+            )
+
+            temp_render.replace(final_output)
+            if existing_file.exists() and existing_file.resolve() != final_output.resolve():
+                existing_file.unlink(missing_ok=True)
+
+            target["start_seconds"] = round(clamped_start, 2)
+            target["end_seconds"] = round(clamped_end, 2)
+            target["crop_zoom"] = round(payload.crop_zoom, 3)
+            target["crop_x"] = round(payload.crop_x, 3)
+            target["crop_y"] = round(payload.crop_y, 3)
+            target["file_path"] = str(final_output)
+            target["word_count"] = len(words)
+            target["encoder_used"] = encoder_used
+            target["whisper_device_used"] = whisper_device
+            rerendered = True
+        finally:
+            shutil.rmtree(edit_work_dir, ignore_errors=True)
+
+    manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {
+        "clip": _enrich_clip_dict(target, video_slug),
+        "rerendered": rerendered,
+        "recent_jobs": _load_recent_jobs(),
+    }
 
 
 # ---------------------------------------------------------------------------
