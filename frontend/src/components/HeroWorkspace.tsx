@@ -14,11 +14,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import type { ActiveVideoMeta, HardwareInfo } from "@/types";
+import type { ActiveVideoMeta, AiProvider, HardwareInfo } from "@/types";
 
 const PIPELINE_STEPS = [
   { id: 1, num: "01", label: "Transcript" },
-  { id: 2, num: "02", label: "Gemini AI" },
+  { id: 2, num: "02", label: "AI Select" },
   { id: 3, num: "03", label: "Download" },
   { id: 4, num: "04", label: "Whisper" },
   { id: 5, num: "05", label: "Captions" },
@@ -36,6 +36,7 @@ interface HeroWorkspaceProps {
   logs: string[];
   errorMessage: string | null;
   hardware: HardwareInfo;
+  aiProvider: AiProvider;
   apiKeyConfigured: boolean;
 }
 
@@ -50,6 +51,7 @@ export function HeroWorkspace({
   logs,
   errorMessage,
   hardware,
+  aiProvider,
   apiKeyConfigured,
 }: HeroWorkspaceProps) {
   const [logsExpanded, setLogsExpanded] = useState(false);
@@ -159,11 +161,12 @@ export function HeroWorkspace({
         </Button>
       </form>
 
-      {/* Subtle hint if API key not yet configured */}
-      {!apiKeyConfigured && !errorMessage && (
+      {/* Subtle hint if Gemini cloud mode selected without a key */}
+      {aiProvider === "gemini" && !apiKeyConfigured && !errorMessage && (
         <p className="text-xs text-[#494949]/58 -mt-2">
-          Add your free Google AI Studio key in the <span className="font-semibold text-[#494949]/80">Gemini API</span>{" "}
-          card in the sidebar to get started.
+          Add your Gemini API key in the sidebar, or switch <span className="font-semibold text-[#494949]/80">AI Engine</span>{" "}
+          to <span className="font-semibold text-[#494949]/80">Ollama</span> or{" "}
+          <span className="font-semibold text-[#494949]/80">Offline</span> for zero limits.
         </p>
       )}
 

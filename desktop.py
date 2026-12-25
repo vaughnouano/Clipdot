@@ -1,0 +1,191 @@
+"""Clipdot Native Windows Desktop App Launcher (pywebview Edge WebView2 + embedded FastAPI)."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import socket
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+import uvicorn
+
+from src.config import BASE_DIR, BUNDLE_DIR, IS_FROZEN
+
+
+def _configure_logging() -> None:
+    """Route logs safely to a local log file when running as a windowless frozen .exe."""
+    handlers: list[logging.Handler] = []
+    if IS_FROZEN or sys.stderr is None:
+        log_file = BASE_DIR / "clipdot.log"
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+    else:
+        handlers.append(logging.StreamHandler(sys.stderr))
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+
+
+def _find_available_port(preferred: int = 8501) -> int:
+    """Use `preferred` port if free, otherwise ask the OS for an ephemeral free localhost port."""
+    for candidate in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", candidate))
+                return int(sock.getsockname()[1])
+            except OSError:
+                continue
+    raise RuntimeError("Could not bind a local port for Clipdot backend.")
+
+
+def _wait_for_health(url: str, timeout_seconds: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
+def _start_backend(port: int) -> tuple[uvicorn.Server, threading.Thread]:
+    import server as clipdot_server
+
+    config = uvicorn.Config(
+        app=clipdot_server.app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        # Critical for PyInstaller --noconsole where sys.stdout/stderr may be None
+        log_config=None,
+    )
+    uvi_server = uvicorn.Server(config=config)
+    # Disable signal handler registration since Uvicorn runs inside a worker thread
+    uvi_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    thread = threading.Thread(target=uvi_server.run, name="clipdot-backend", daemon=True)
+    thread.start()
+    return uvi_server, thread
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Launch Clipdot Local AI Studio.")
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Open in your default web browser instead of the native desktop window.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8501,
+        help="Preferred localhost port (falls back to a free port automatically if busy).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Self-test backend boot & health check, then exit cleanly (used by CI/build verification).",
+    )
+    args = parser.parse_args()
+
+    _configure_logging()
+    logger = logging.getLogger("clipdot.desktop")
+
+    port = _find_available_port(args.port)
+    base_url = f"http://127.0.0.1:{port}"
+    health_url = f"{base_url}/api/health"
+
+    logger.info("Starting embedded Clipdot backend on %s (frozen=%s)", base_url, IS_FROZEN)
+    uvi_server, server_thread = _start_backend(port)
+
+    if not _wait_for_health(health_url, timeout_seconds=25.0):
+        logger.error("Clipdot backend failed to pass health check at %s", health_url)
+        uvi_server.should_exit = True
+        sys.exit(1)
+
+    if args.check:
+        logger.info("Self-check passed: %s returned 200 OK.", health_url)
+        print(f"CLIPDOT_SELF_CHECK_OK:{port}")
+        uvi_server.should_exit = True
+        server_thread.join(timeout=3.0)
+        return
+
+    if args.web:
+        logger.info("Opening Clipdot in default browser at %s", base_url)
+        webbrowser.open(base_url)
+        try:
+            while server_thread.is_alive():
+                server_thread.join(timeout=0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            uvi_server.should_exit = True
+            server_thread.join(timeout=3.0)
+        return
+
+    try:
+        import webview
+    except Exception as exc:
+        logger.warning("pywebview unavailable (%s); falling back to browser mode.", exc)
+        webbrowser.open(base_url)
+        try:
+            while server_thread.is_alive():
+                server_thread.join(timeout=0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            uvi_server.should_exit = True
+            server_thread.join(timeout=3.0)
+        return
+
+    icon_candidates = [
+        BUNDLE_DIR / "assets" / "clipdot.ico",
+        BASE_DIR / "assets" / "clipdot.ico",
+    ]
+    icon_path: str | None = next((str(p) for p in icon_candidates if p.exists()), None)
+
+    window = webview.create_window(
+        title="Clipdot — Local AI Studio",
+        url=base_url,
+        width=1440,
+        height=900,
+        min_size=(1024, 680),
+        resizable=True,
+        background_color="#FAF6E9",
+        text_select=True,
+    )
+
+    if window is not None:
+        def _on_closed() -> None:
+            logger.info("Desktop window closed; shutting down backend.")
+            uvi_server.should_exit = True
+
+        window.events.closed += _on_closed
+
+    storage_dir = BASE_DIR / "temp" / "_webview_cache"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        webview.start(
+            gui="edgechromium" if sys.platform == "win32" else None,
+            private_mode=False,
+            storage_path=str(storage_dir),
+            icon=icon_path,
+        )
+    finally:
+        uvi_server.should_exit = True
+        server_thread.join(timeout=3.0)
+
+
+if __name__ == "__main__":
+    main()

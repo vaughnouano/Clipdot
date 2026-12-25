@@ -12,6 +12,7 @@ from src.config import (
     FFMPEG_INSTALL_HINT,
     OUTPUT_HEIGHT,
     OUTPUT_WIDTH,
+    SUBPROCESS_FLAGS,
     detect_hardware,
 )
 
@@ -54,7 +55,14 @@ def probe_video(video_path: Path) -> MediaProbeInfo:
         "json",
         str(video_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        creationflags=SUBPROCESS_FLAGS,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed on {video_path.name}: {proc.stderr.strip()}")
 
@@ -79,6 +87,7 @@ def _run_ffmpeg(cmd: list[str], cwd: Path | None = None) -> None:
         capture_output=True,
         text=True,
         check=False,
+        creationflags=SUBPROCESS_FLAGS,
     )
     if proc.returncode != 0:
         tail = "\n".join((proc.stderr or "").strip().splitlines()[-12:])

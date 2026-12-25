@@ -206,6 +206,64 @@ def test_viral_finder_auto_falls_back_on_503_unavailable(monkeypatch: pytest.Mon
     assert clips[0].clip_title == "Fallback Success Clip"
 
 
+def test_viral_finder_ollama_local_ai_parses_structured_json() -> None:
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {
+        "message": {
+            "content": (
+                '{"clips": [{"clip_title": "Local AI Pick", "start_seconds": 10.0, '
+                '"end_seconds": 48.0, "virality_score": 9, '
+                '"reason": "Strong opening question and funny payoff."}]}'
+            )
+        },
+        "prompt_eval_count": 1200,
+        "eval_count": 95,
+    }
+    captured_usage: list[viral_finder.GeminiUsageMetadata] = []
+
+    with patch.object(viral_finder.requests, "post", return_value=fake_resp) as mock_post:
+        clips = viral_finder.find_viral_clips_ollama(
+            title="Local Test Video",
+            duration_seconds=180.0,
+            transcript_text="[00:10] Wait, did that actually just happen?!",
+            model="qwen2.5:3b",
+            clip_count=2,
+            usage_callback=captured_usage.append,
+        )
+
+    assert mock_post.called
+    assert len(clips) == 1
+    assert clips[0].clip_title == "Local AI Pick"
+    assert captured_usage[0].model == "ollama/qwen2.5:3b"
+    assert captured_usage[0].total_tokens == 1295
+
+
+def test_viral_finder_offline_heatmap_and_transcript_scoring() -> None:
+    segments = [
+        downloader.TranscriptSegment(0.0, 12.0, "Welcome back everyone to a brand new video today."),
+        downloader.TranscriptSegment(12.0, 28.0, "Wait, you will never believe this insane secret!"),
+        downloader.TranscriptSegment(28.0, 48.0, "Here is the shocking truth about how it works."),
+        downloader.TranscriptSegment(48.0, 65.0, "And that completely changed everything forever!"),
+        downloader.TranscriptSegment(65.0, 95.0, "Let's test the second crazy impossible experiment now?"),
+        downloader.TranscriptSegment(95.0, 125.0, "Finally, it actually survived without breaking!"),
+    ]
+    peaks = [downloader.HeatmapPeak(start_seconds=20.0, end_seconds=26.0, intensity=0.95)]
+
+    clips = viral_finder.find_viral_clips_offline(
+        title="Offline Test Video",
+        duration_seconds=125.0,
+        transcript_segments=segments,
+        heatmap_peaks=peaks,
+        clip_count=2,
+        min_duration=25,
+        max_duration=55,
+    )
+    assert len(clips) == 2
+    assert all(0.0 <= c.start_seconds < c.end_seconds <= 125.0 for c in clips)
+    assert any("Most Replayed" in c.reason for c in clips)
+
+
 def test_ass_subtitle_generation_colors_and_active_highlight(tmp_path: Path) -> None:
     assert subtitles.hex_to_ass_color("#FFFF00") == "&H0000FFFF"
     assert subtitles.hex_to_ass_color("#FFFFFF") == "&H00FFFFFF"

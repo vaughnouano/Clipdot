@@ -1,0 +1,79 @@
+name: Build & Release Windows Desktop App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 & project dependencies
+        run: uv sync --dev
+
+      - name: Build React + Tailwind + shadcn/ui frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Download portable FFmpeg (Gyan essentials)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          $ffZip = "$env:RUNNER_TEMP\ffmpeg-essentials.zip"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath "$env:RUNNER_TEMP\ffmpeg-ext" -Force
+          $ffBin = Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-ext" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $fpBin = Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-ext" -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          Copy-Item $ffBin.FullName "bin\ffmpeg.exe" -Force
+          Copy-Item $fpBin.FullName "bin\ffprobe.exe" -Force
+
+      - name: Run automated test suite
+        run: uv run pytest -v
+
+      - name: Build standalone Clipdot.exe & portable ZIP
+        shell: pwsh
+        run: .\build_release.ps1
+
+      - name: Smoke-test packaged Clipdot.exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ".\dist\Clipdot\Clipdot.exe" -ArgumentList "--check" -Wait -PassThru
+          Write-Host "Self-check exit code: $($p.ExitCode)"
+          if (Test-Path .\dist\Clipdot\clipdot.log) { Get-Content .\dist\Clipdot\clipdot.log }
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Clipdot-Windows-x64
+          path: dist/Clipdot-Windows-x64.zip
+
+      - name: Publish GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Clipdot-Windows-x64.zip
+          generate_release_notes: true

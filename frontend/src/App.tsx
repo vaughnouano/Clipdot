@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import type {
   ActiveVideoMeta,
+  AiProvider,
   BootstrapResponse,
   ClipJobGroup,
   RenderedClip,
@@ -23,6 +24,8 @@ export function App() {
 
   // User controls
   const [url, setUrl] = useState("");
+  const [aiProvider, setAiProvider] = useState<AiProvider>("ollama");
+  const [ollamaModel, setOllamaModel] = useState("qwen2.5:3b");
   const [clipCount, setClipCount] = useState(3);
   const [durationRange, setDurationRange] = useState<[number, number]>([30, 60]);
   const [whisperModel, setWhisperModel] = useState("base");
@@ -52,6 +55,8 @@ export function App() {
       if (!res.ok) throw new Error(`Backend responded with ${res.status}`);
       const data: BootstrapResponse = await res.json();
       setBootstrap(data);
+      setAiProvider(data.config.default_ai_provider);
+      setOllamaModel(data.config.default_ollama_model);
       setClipCount(data.config.default_clip_count);
       setDurationRange([data.config.default_min_duration, data.config.default_max_duration]);
       setWhisperModel(data.config.default_whisper_model);
@@ -118,6 +123,39 @@ export function App() {
     if (!res.ok) return;
     const data = await res.json();
     setBootstrap((prev) => (prev ? { ...prev, hardware: data.hardware } : prev));
+  }
+
+  async function handleRefreshOllama() {
+    const res = await fetch("/api/ollama/status");
+    if (!res.ok) return;
+    const data = await res.json();
+    setBootstrap((prev) => (prev ? { ...prev, ollama: data.ollama } : prev));
+    if (data.ollama?.models?.length > 0 && !data.ollama.models.includes(ollamaModel)) {
+      setOllamaModel(data.ollama.models[0]);
+    }
+  }
+
+  async function handlePullOllamaModel(modelName: string) {
+    const res = await fetch("/api/ollama/pull", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: modelName }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to pull ${modelName}`);
+    }
+    const data = await res.json();
+    setBootstrap((prev) => (prev ? { ...prev, ollama: data.ollama } : prev));
+    setOllamaModel(modelName);
+  }
+
+  async function handleOpenOutputFolder(videoSlug?: string) {
+    await fetch("/api/system/open-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ video_slug: videoSlug ?? null }),
+    }).catch(() => {});
   }
 
   async function handleDeleteClip(clip: RenderedClip) {
@@ -194,8 +232,16 @@ export function App() {
       setErrorMessage("Please paste a valid YouTube URL starting with https://");
       return;
     }
-    if (!bootstrap.api_key_configured) {
-      setErrorMessage("Please enter and save your free Gemini API key in the sidebar first.");
+    if (aiProvider === "gemini" && !bootstrap.api_key_configured) {
+      setErrorMessage(
+        "Please enter your Gemini API key in the sidebar, or switch AI Engine to Ollama or Offline."
+      );
+      return;
+    }
+    if (aiProvider === "ollama" && !bootstrap.ollama.available) {
+      setErrorMessage(
+        "Local Ollama server is not running. Start Ollama, or switch AI Engine to Offline mode in the sidebar."
+      );
       return;
     }
 
@@ -214,6 +260,8 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           url: cleaned,
+          ai_provider: aiProvider,
+          ollama_model: ollamaModel,
           gemini_model: geminiModel,
           clip_count: clipCount,
           min_duration: durationRange[0],
@@ -350,6 +398,7 @@ export function App() {
         <Sidebar
           config={bootstrap.config}
           hardware={bootstrap.hardware}
+          ollama={bootstrap.ollama}
           usage={bootstrap.usage}
           isRunning={isRunning}
           activeStage={activeStage}
@@ -369,6 +418,12 @@ export function App() {
           cookiesActive={bootstrap.cookies_active}
           onUploadCookies={handleUploadCookies}
           onDeleteCookies={handleDeleteCookies}
+          aiProvider={aiProvider}
+          onAiProviderChange={setAiProvider}
+          ollamaModel={ollamaModel}
+          onOllamaModelChange={setOllamaModel}
+          onRefreshOllama={handleRefreshOllama}
+          onPullOllamaModel={handlePullOllamaModel}
           apiKeyConfigured={bootstrap.api_key_configured}
           apiKeyMasked={bootstrap.api_key_masked}
           geminiModel={geminiModel}
@@ -410,6 +465,7 @@ export function App() {
             logs={logs}
             errorMessage={errorMessage}
             hardware={bootstrap.hardware}
+            aiProvider={aiProvider}
             apiKeyConfigured={bootstrap.api_key_configured}
           />
 
@@ -429,13 +485,15 @@ export function App() {
 
               {activeJobGroup && liveClips.length === 0 && (
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <span
-                    className="inline-flex items-center gap-1.5 text-xs text-[#494949]/55 min-w-0 max-w-[260px]"
-                    title={activeJobGroup.output_folder}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenOutputFolder(activeJobGroup.video_slug)}
+                    className="inline-flex items-center gap-1.5 text-xs text-[#494949]/62 hover:text-[#494949] transition-colors min-w-0 max-w-[260px] cursor-pointer"
+                    title={`Open folder in Explorer: ${activeJobGroup.output_folder}`}
                   >
                     <FolderOpen className="h-3.5 w-3.5 shrink-0" />
                     <span className="truncate">output/{activeJobGroup.video_slug}</span>
-                  </span>
+                  </button>
 
                   {confirmDeleteBatch ? (
                     <div className="flex items-center gap-1">

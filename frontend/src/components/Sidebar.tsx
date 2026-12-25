@@ -1,19 +1,23 @@
 import React, { useRef, useState } from "react";
 import {
   Activity,
+  Bot,
   Check,
+  Cloud,
   Cookie,
   Cpu,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
-  KeyRound,
+  Loader2,
   PanelLeftClose,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
+  WifiOff,
 } from "lucide-react";
 import { ClipdotLogo } from "@/components/ClipdotLogo";
 import { Badge } from "@/components/ui/badge";
@@ -40,11 +44,12 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
-import type { AppConfig, HardwareInfo, UsageStats } from "@/types";
+import type { AiProvider, AppConfig, HardwareInfo, OllamaStatus, UsageStats } from "@/types";
 
 interface SidebarProps {
   config: AppConfig;
   hardware: HardwareInfo;
+  ollama: OllamaStatus;
   usage: UsageStats;
   isRunning: boolean;
   activeStage: number;
@@ -66,7 +71,13 @@ interface SidebarProps {
   cookiesActive: boolean;
   onUploadCookies: (file: File) => Promise<void>;
   onDeleteCookies: () => Promise<void>;
-  // Gemini API
+  // AI Engine (Local Ollama / Offline Heatmap / Optional Gemini)
+  aiProvider: AiProvider;
+  onAiProviderChange: (p: AiProvider) => void;
+  ollamaModel: string;
+  onOllamaModelChange: (m: string) => void;
+  onRefreshOllama: () => Promise<void>;
+  onPullOllamaModel: (model: string) => Promise<void>;
   apiKeyConfigured: boolean;
   apiKeyMasked: string;
   geminiModel: string;
@@ -79,6 +90,7 @@ interface SidebarProps {
 export function Sidebar({
   config,
   hardware,
+  ollama,
   usage,
   isRunning,
   activeStage,
@@ -98,6 +110,12 @@ export function Sidebar({
   cookiesActive,
   onUploadCookies,
   onDeleteCookies,
+  aiProvider,
+  onAiProviderChange,
+  ollamaModel,
+  onOllamaModelChange,
+  onRefreshOllama,
+  onPullOllamaModel,
   apiKeyConfigured,
   apiKeyMasked,
   geminiModel,
@@ -110,10 +128,37 @@ export function Sidebar({
   const [savingKey, setSavingKey] = useState(false);
   const [keySavedFlash, setKeySavedFlash] = useState(false);
   const [refreshingHw, setRefreshingHw] = useState(false);
+  const [refreshingOllama, setRefreshingOllama] = useState(false);
+  const [pullingModel, setPullingModel] = useState<string | null>(null);
+  const [ollamaPullError, setOllamaPullError] = useState<string | null>(null);
   const [clearingTemp, setClearingTemp] = useState(false);
   const cookieInputRef = useRef<HTMLInputElement>(null);
 
   const selectedPreset = config.caption_presets.find((p) => p.name === captionPreset);
+  const ollamaModelOptions =
+    ollama.models.length > 0 ? ollama.models : config.recommended_ollama_models;
+
+  async function handleRefreshOllama() {
+    setRefreshingOllama(true);
+    setOllamaPullError(null);
+    try {
+      await onRefreshOllama();
+    } finally {
+      setRefreshingOllama(false);
+    }
+  }
+
+  async function handlePullModel(modelToPull: string) {
+    setPullingModel(modelToPull);
+    setOllamaPullError(null);
+    try {
+      await onPullOllamaModel(modelToPull);
+    } catch (err) {
+      setOllamaPullError(err instanceof Error ? err.message : "Failed to pull model.");
+    } finally {
+      setPullingModel(null);
+    }
+  }
 
   // Real 6-stage pipeline progress (0% idle -> 17..100% while running / complete)
   const pipelinePct =
@@ -437,94 +482,251 @@ export function Sidebar({
 
       {/* ================================================================
           GROUP 2 (Sketch Middle Standalone Card):
-          Gemini API (Free Tier) Configuration
+          AI Engine Configuration — Local Ollama / Offline Heatmap / Optional Gemini
          ================================================================ */}
       <Card className="p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
           <Badge variant="secondary" className="text-[10.5px]">
-            <KeyRound className="h-3 w-3 text-[#494949]/75" />
-            Gemini API (Free Tier)
+            {aiProvider === "ollama" ? (
+              <Bot className="h-3 w-3 text-[#494949]/75" />
+            ) : aiProvider === "offline" ? (
+              <WifiOff className="h-3 w-3 text-[#494949]/75" />
+            ) : (
+              <Cloud className="h-3 w-3 text-[#494949]/75" />
+            )}
+            AI Engine
           </Badge>
           <span className="inline-flex items-center gap-1.5 text-[10.5px] text-[#494949]/65">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                apiKeyConfigured ? "bg-emerald-600" : "bg-amber-600/80"
+                aiProvider === "offline"
+                  ? "bg-emerald-600"
+                  : aiProvider === "ollama"
+                    ? ollama.available
+                      ? "bg-emerald-600"
+                      : "bg-amber-600/80"
+                    : apiKeyConfigured
+                      ? "bg-emerald-600"
+                      : "bg-amber-600/80"
               }`}
             />
-            {keySavedFlash ? "Saved" : apiKeyConfigured ? "Ready" : "Missing"}
+            {aiProvider === "offline"
+              ? "Zero Limits"
+              : aiProvider === "ollama"
+                ? ollama.available
+                  ? "Local Ready"
+                  : "Offline"
+                : keySavedFlash
+                  ? "Saved"
+                  : apiKeyConfigured
+                    ? "Ready"
+                    : "No Key"}
           </span>
         </div>
 
-        <form onSubmit={handleSaveKey} className="space-y-2">
-          <div className="relative flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <Input
-                id="gemini-api-key"
-                name="gemini-api-key"
-                autoComplete="new-password"
-                type={showKey ? "text" : "password"}
-                value={apiKeyDraft}
-                onChange={(e) => setApiKeyDraft(e.target.value)}
-                placeholder={apiKeyConfigured ? apiKeyMasked : "Paste AIza... key"}
-                className="h-9 pr-8 text-[11px]"
-                disabled={savingKey}
-              />
+        {/* 3-Way Provider Switcher: Local Ollama | Offline Smart | Gemini Cloud */}
+        <div className="surface-tray rounded-xl p-1 grid grid-cols-3 gap-1">
+          {(
+            [
+              { id: "ollama", label: "Ollama" },
+              { id: "offline", label: "Offline" },
+              { id: "gemini", label: "Gemini" },
+            ] as const
+          ).map((tab) => {
+            const active = aiProvider === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                disabled={isRunning}
+                onClick={() => onAiProviderChange(tab.id)}
+                className={`rounded-lg py-1.5 text-[10.5px] transition-all cursor-pointer ${
+                  active
+                    ? "bg-[#494949] text-[#FFFDF6] font-semibold shadow-[0_1px_2px_rgba(45,42,35,0.2)]"
+                    : "text-[#494949]/62 hover:text-[#494949]"
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Provider 1: Local AI via Ollama */}
+        {aiProvider === "ollama" && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <Label>Local Model (0 API limits)</Label>
               <button
                 type="button"
-                onClick={() => setShowKey((s) => !s)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#494949]/45 hover:text-[#494949] cursor-pointer"
-                aria-label={showKey ? "Hide API key" : "Show API key"}
+                onClick={handleRefreshOllama}
+                disabled={refreshingOllama}
+                className="inline-flex items-center gap-1 text-[10px] text-[#494949]/60 hover:text-[#494949] cursor-pointer"
+                title="Re-scan installed Ollama models"
               >
-                {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                <RefreshCw className={`h-2.5 w-2.5 ${refreshingOllama ? "animate-spin" : ""}`} />
+                Refresh
               </button>
             </div>
-            <Button
-              type="submit"
-              size="sm"
-              className="h-9 px-3 shrink-0"
-              disabled={savingKey || !apiKeyDraft.trim()}
-            >
-              {keySavedFlash ? <Check className="h-3.5 w-3.5" /> : "Save"}
-            </Button>
-          </div>
 
-          <div className="flex items-center justify-between text-[10px] text-[#494949]/55">
-            <a
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 hover:text-[#494949] transition-colors"
-            >
-              Get free key
-              <ExternalLink className="h-2.5 w-2.5" />
-            </a>
-            {apiKeyConfigured && (
-              <button
-                type="button"
-                onClick={handleClearKey}
-                className="hover:text-[#9F3A38] transition-colors cursor-pointer"
-              >
-                Remove key
-              </button>
+            <Select value={ollamaModel} onValueChange={onOllamaModelChange} disabled={isRunning}>
+              <SelectTrigger>
+                <SelectValue placeholder="Select local Ollama model" />
+              </SelectTrigger>
+              <SelectContent className="font-mono">
+                {ollamaModelOptions.map((m) => (
+                  <SelectItem key={m} value={m}>
+                    {m}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            {!ollama.available ? (
+              <div className="surface-well rounded-xl p-2.5 space-y-1.5 text-[10.5px] text-[#494949]/72">
+                <p>
+                  Ollama isn&apos;t running locally yet. Start Ollama, or switch to{" "}
+                  <button
+                    type="button"
+                    onClick={() => onAiProviderChange("offline")}
+                    className="underline font-semibold text-[#494949] cursor-pointer"
+                  >
+                    Offline
+                  </button>{" "}
+                  mode for instant zero-setup clipping.
+                </p>
+                <a
+                  href="https://ollama.com/download"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-[#494949] hover:underline"
+                >
+                  Download Ollama
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+              </div>
+            ) : ollama.models.length === 0 ? (
+              <div className="surface-well rounded-xl p-2.5 space-y-2 text-[10.5px] text-[#494949]/75">
+                <p>Ollama is running with no models pulled yet. Pull a fast 3B model (~2 GB):</p>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="w-full h-8 text-[10.5px]"
+                  onClick={() => handlePullModel(ollamaModel || "qwen2.5:3b")}
+                  disabled={pullingModel !== null || isRunning}
+                >
+                  {pullingModel ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Pulling {pullingModel}...
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3 w-3" />
+                      Pull {ollamaModel || "qwen2.5:3b"}
+                    </>
+                  )}
+                </Button>
+              </div>
+            ) : (
+              <p className="text-[10px] text-[#494949]/55">
+                {ollama.models.length} local {ollama.models.length === 1 ? "model" : "models"} ready on{" "}
+                {ollama.base_url.replace("http://", "")}
+              </p>
+            )}
+
+            {ollamaPullError && (
+              <p className="text-[10px] text-[#9F3A38] leading-snug">{ollamaPullError}</p>
             )}
           </div>
-        </form>
+        )}
 
-        <div className="space-y-1.5">
-          <Label>Model (auto-fallback enabled)</Label>
-          <Select value={geminiModel} onValueChange={onGeminiModelChange} disabled={isRunning}>
-            <SelectTrigger>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="font-mono">
-              {config.gemini_models.map((m) => (
-                <SelectItem key={m} value={m}>
-                  {m}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+        {/* Provider 2: Zero-LLM Offline Smart Mode */}
+        {aiProvider === "offline" && (
+          <div className="surface-well rounded-xl p-3 space-y-1.5 text-[10.5px] leading-relaxed text-[#494949]/75">
+            <p className="font-semibold text-[#494949]">100% Local · Zero API Keys · Zero Quotas</p>
+            <p>
+              Combines YouTube&apos;s &ldquo;Most Replayed&rdquo; heatmap peaks with transcript hook
+              scoring &amp; sentence boundary snapping. Unlimited runs offline.
+            </p>
+          </div>
+        )}
+
+        {/* Provider 3: Optional Gemini Cloud API */}
+        {aiProvider === "gemini" && (
+          <>
+            <form onSubmit={handleSaveKey} className="space-y-2">
+              <div className="relative flex items-center gap-1.5">
+                <div className="relative flex-1">
+                  <Input
+                    id="gemini-api-key"
+                    name="gemini-api-key"
+                    autoComplete="new-password"
+                    type={showKey ? "text" : "password"}
+                    value={apiKeyDraft}
+                    onChange={(e) => setApiKeyDraft(e.target.value)}
+                    placeholder={apiKeyConfigured ? apiKeyMasked : "Paste AIza... key"}
+                    className="h-9 pr-8 text-[11px]"
+                    disabled={savingKey}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowKey((s) => !s)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#494949]/45 hover:text-[#494949] cursor-pointer"
+                    aria-label={showKey ? "Hide API key" : "Show API key"}
+                  >
+                    {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  className="h-9 px-3 shrink-0"
+                  disabled={savingKey || !apiKeyDraft.trim()}
+                >
+                  {keySavedFlash ? <Check className="h-3.5 w-3.5" /> : "Save"}
+                </Button>
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] text-[#494949]/55">
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 hover:text-[#494949] transition-colors"
+                >
+                  Get free key
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+                {apiKeyConfigured && (
+                  <button
+                    type="button"
+                    onClick={handleClearKey}
+                    className="hover:text-[#9F3A38] transition-colors cursor-pointer"
+                  >
+                    Remove key
+                  </button>
+                )}
+              </div>
+            </form>
+
+            <div className="space-y-1.5">
+              <Label>Model (auto-fallback enabled)</Label>
+              <Select value={geminiModel} onValueChange={onGeminiModelChange} disabled={isRunning}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="font-mono">
+                  {config.gemini_models.map((m) => (
+                    <SelectItem key={m} value={m}>
+                      {m}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </>
+        )}
       </Card>
 
       {/* ================================================================
