@@ -65,6 +65,19 @@ def test_heatmap_peak_selection_filters_and_spaces() -> None:
     assert [p.start_seconds for p in peaks] == [10.0, 60.0, 140.0]
 
 
+def test_downloader_configures_js_runtime_and_strips_ansi_403() -> None:
+    opts = downloader._base_ydl_opts()
+    assert opts.get("remote_components") == ["ejs:github"]
+    assert "js_runtimes" in opts and len(opts["js_runtimes"]) >= 1
+
+    wrapped = downloader._wrap_yt_dlp_error(
+        RuntimeError("\x1b[0;31mERROR:\x1b[0m unable to download video data: HTTP Error 403: Forbidden")
+    )
+    assert "\x1b" not in str(wrapped)
+    assert "403" in str(wrapped)
+    assert "cookies.txt" in str(wrapped)
+
+
 def test_viral_finder_schema_compatible_with_google_genai() -> None:
     """Verify ViralHighlightsResponse converts cleanly through google-genai's Schema validator."""
     from google.genai import _transformers, types
