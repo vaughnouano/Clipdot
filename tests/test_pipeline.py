@@ -76,6 +76,11 @@ def test_viral_finder_schema_compatible_with_google_genai() -> None:
 
 def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_response = SimpleNamespace(
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=4120,
+            candidates_token_count=380,
+            total_token_count=4500,
+        ),
         parsed=viral_finder.ViralHighlightsResponse(
             clips=[
                 viral_finder.ViralClip(
@@ -119,6 +124,7 @@ def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.
 
     monkeypatch.setattr(viral_finder.time, "sleep", lambda _: None)
     status_messages: list[str] = []
+    captured_usage: list[viral_finder.GeminiUsageMetadata] = []
 
     with patch.object(viral_finder.genai, "Client", return_value=fake_client):
         clips = viral_finder.find_viral_clips(
@@ -130,6 +136,7 @@ def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.
             clip_count=3,
             base_backoff_seconds=0.01,
             status_callback=status_messages.append,
+            usage_callback=captured_usage.append,
         )
 
     assert calls["count"] == 2
@@ -137,6 +144,10 @@ def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.
     assert len(clips) == 2
     assert clips[0].clip_title == "Crazy Twist Moment"
     assert clips[1].end_seconds == 120.0  # clamped cleanly to video duration
+    assert len(captured_usage) == 1
+    assert captured_usage[0].prompt_tokens == 4120
+    assert captured_usage[0].output_tokens == 380
+    assert captured_usage[0].total_tokens == 4500
 
 
 def test_viral_finder_auto_falls_back_on_503_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -385,6 +396,9 @@ def test_fastapi_server_bootstrap_and_health() -> None:
     assert "hardware" in payload
     assert "config" in payload
     assert "usage" in payload
+    assert "daily_limit" not in payload["usage"]
+    assert "total_tokens_today" in payload["usage"]
+    assert "requests_today" in payload["usage"]
     assert "recent_jobs" in payload
     assert payload["config"]["default_gemini_model"] == config.DEFAULT_GEMINI_MODEL
 

@@ -39,7 +39,10 @@ export interface AppConfig {
 export interface UsageStats {
   date: string;
   requests_today: number;
-  daily_limit: number;
+  prompt_tokens_today: number;
+  output_tokens_today: number;
+  total_tokens_today: number;
+  total_tokens_all_time: number;
   clips_generated_today: number;
   total_clips_generated: number;
   last_model_used: string;

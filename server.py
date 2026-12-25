@@ -57,7 +57,7 @@ from src.downloader import (
 from src.renderer import cut_raw_clip, render_vertical_clip
 from src.subtitles import generate_ass_file
 from src.transcriber import transcribe_audio_fallback, transcribe_clip_words
-from src.viral_finder import find_viral_clips
+from src.viral_finder import GeminiUsageMetadata, find_viral_clips
 
 logging.basicConfig(
     level=logging.INFO,
@@ -67,7 +67,6 @@ logger = logging.getLogger("clipdot.server")
 
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 USAGE_FILE = BASE_DIR / ".clipdot_usage.json"
-DEFAULT_DAILY_FREE_LIMIT = 20  # Gemini Free Tier typical daily request budget for large transcripts
 
 app = FastAPI(title="Clipdot API", version="0.2.0")
 
@@ -86,7 +85,7 @@ app.add_middleware(
 
 
 # ---------------------------------------------------------------------------
-# AI Usage Tracking (Local Free-Tier Counter)
+# Real Gemini Token & Request Tracking (from response.usage_metadata)
 # ---------------------------------------------------------------------------
 def _load_usage() -> dict[str, Any]:
     today = date.today().isoformat()
@@ -94,7 +93,10 @@ def _load_usage() -> dict[str, Any]:
     default_data = {
         "date": today,
         "requests_today": 0,
-        "daily_limit": DEFAULT_DAILY_FREE_LIMIT,
+        "prompt_tokens_today": 0,
+        "output_tokens_today": 0,
+        "total_tokens_today": 0,
+        "total_tokens_all_time": 0,
         "clips_generated_today": 0,
         "total_clips_generated": existing_clip_total,
         "last_model_used": DEFAULT_GEMINI_MODEL,
@@ -106,8 +108,17 @@ def _load_usage() -> dict[str, Any]:
         if data.get("date") != today:
             data["date"] = today
             data["requests_today"] = 0
+            data["prompt_tokens_today"] = 0
+            data["output_tokens_today"] = 0
+            data["total_tokens_today"] = 0
             data["clips_generated_today"] = 0
-        data.setdefault("daily_limit", DEFAULT_DAILY_FREE_LIMIT)
+        data.pop("daily_limit", None)
+        data.setdefault("requests_today", 0)
+        data.setdefault("prompt_tokens_today", 0)
+        data.setdefault("output_tokens_today", 0)
+        data.setdefault("total_tokens_today", 0)
+        data.setdefault("total_tokens_all_time", int(data.get("total_tokens_today", 0)))
+        data.setdefault("clips_generated_today", 0)
         data["total_clips_generated"] = max(int(data.get("total_clips_generated", 0)), existing_clip_total)
         data.setdefault("last_model_used", DEFAULT_GEMINI_MODEL)
         return data
@@ -115,10 +126,21 @@ def _load_usage() -> dict[str, Any]:
         return default_data
 
 
-def _record_usage(model_used: str, clips_count: int = 0, increment_request: bool = True) -> dict[str, Any]:
+def _record_usage(
+    model_used: str,
+    clips_count: int = 0,
+    increment_request: bool = True,
+    token_usage: GeminiUsageMetadata | None = None,
+) -> dict[str, Any]:
     data = _load_usage()
     if increment_request:
         data["requests_today"] = int(data.get("requests_today", 0)) + 1
+    if token_usage is not None:
+        data["prompt_tokens_today"] = int(data.get("prompt_tokens_today", 0)) + token_usage.prompt_tokens
+        data["output_tokens_today"] = int(data.get("output_tokens_today", 0)) + token_usage.output_tokens
+        data["total_tokens_today"] = int(data.get("total_tokens_today", 0)) + token_usage.total_tokens
+        data["total_tokens_all_time"] = int(data.get("total_tokens_all_time", 0)) + token_usage.total_tokens
+        model_used = token_usage.model
     if clips_count > 0:
         data["clips_generated_today"] = int(data.get("clips_generated_today", 0)) + clips_count
         data["total_clips_generated"] = int(data.get("total_clips_generated", 0)) + clips_count
@@ -319,6 +341,7 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             f"Finding top {req.clip_count} viral moments with {req.gemini_model}...",
             f"Stage 2: Analyzing transcript with {req.gemini_model}...",
         )
+        captured_usage: list[GeminiUsageMetadata] = []
         clips = find_viral_clips(
             api_key=api_key,
             title=meta.title,
@@ -330,10 +353,22 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             min_duration=req.min_duration,
             max_duration=req.max_duration,
             status_callback=push_log,
+            usage_callback=captured_usage.append,
         )
-        usage_after_gemini = _record_usage(req.gemini_model, clips_count=0, increment_request=True)
+        token_meta = captured_usage[-1] if captured_usage else None
+        usage_after_gemini = _record_usage(
+            req.gemini_model,
+            clips_count=0,
+            increment_request=True,
+            token_usage=token_meta,
+        )
         job.emit("usage", usage_after_gemini)
-        push_log(f"Selected {len(clips)} viral highlight clips.")
+        if token_meta and token_meta.total_tokens > 0:
+            push_log(
+                f"Selected {len(clips)} viral clips ({token_meta.total_tokens:,} tokens on {token_meta.model})."
+            )
+        else:
+            push_log(f"Selected {len(clips)} viral highlight clips.")
 
         # Stage 3: Download Source Video
         push_stage(3, "Downloading source video (up to 1080p MP4)...", "Stage 3: Downloading H.264/AAC source video...")

@@ -6,6 +6,7 @@ import logging
 import random
 import re
 import time
+from dataclasses import dataclass
 from typing import Callable
 
 from google import genai
@@ -58,6 +59,31 @@ class ViralHighlightsResponse(BaseModel):
     clips: list[ViralClip] = Field(
         ...,
         description="List of selected self-contained viral short-form clips.",
+    )
+
+
+@dataclass(frozen=True)
+class GeminiUsageMetadata:
+    """Exact token usage reported by Gemini's response.usage_metadata."""
+
+    model: str
+    prompt_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
+def _extract_usage_metadata(response: object, model_name: str) -> GeminiUsageMetadata:
+    meta = getattr(response, "usage_metadata", None)
+    prompt_tokens = int(getattr(meta, "prompt_token_count", 0) or 0)
+    output_tokens = int(getattr(meta, "candidates_token_count", 0) or 0)
+    total_tokens = int(getattr(meta, "total_token_count", 0) or 0)
+    if total_tokens == 0 and (prompt_tokens or output_tokens):
+        total_tokens = prompt_tokens + output_tokens
+    return GeminiUsageMetadata(
+        model=model_name,
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
     )
 
 
@@ -212,6 +238,7 @@ def find_viral_clips(
     base_backoff_seconds: float = 4.0,
     fallback_models: tuple[str, ...] | None = None,
     status_callback: Callable[[str], None] | None = None,
+    usage_callback: Callable[[GeminiUsageMetadata], None] | None = None,
 ) -> list[ViralClip]:
     """
     Stage 2: Send transcript + heatmap peaks to Gemini and return validated ViralClip objects.
@@ -285,6 +312,8 @@ def find_viral_clips(
                 if not sanitized:
                     raise RuntimeError("Gemini returned clips with invalid timestamps outside video duration.")
 
+                if usage_callback:
+                    usage_callback(_extract_usage_metadata(response, current_model))
                 if current_model != model and status_callback:
                     status_callback(f"Succeeded with fallback model `{current_model}`.")
                 logger.info("Gemini (%s) selected %d valid viral clips.", current_model, len(sanitized))

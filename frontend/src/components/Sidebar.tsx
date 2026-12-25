@@ -111,10 +111,15 @@ export function Sidebar({
 
   const selectedPreset = config.caption_presets.find((p) => p.name === captionPreset);
 
-  // Usage bar shows live pipeline completion while running, or daily free-tier budget at rest
-  const quotaPct = Math.min(100, Math.round((usage.requests_today / Math.max(1, usage.daily_limit)) * 100));
-  const activeRunPct = Math.min(100, Math.round((activeStage / 6) * 100));
-  const barValue = isRunning ? Math.max(8, activeRunPct) : quotaPct;
+  // Real 6-stage pipeline progress (0% idle -> 17..100% while running / complete)
+  const pipelinePct =
+    activeStage <= 0 ? 0 : Math.min(100, Math.round((activeStage / 6) * 100));
+
+  function formatTokens(n: number): string {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(n);
+  }
 
   async function handleSaveKey(e: React.FormEvent) {
     e.preventDefault();
@@ -174,25 +179,47 @@ export function Sidebar({
           (b) Clip & Caption Options
          ================================================================ */}
       <div className="surface-tray rounded-[26px] p-2.5 flex flex-col gap-2.5">
-        {/* Nested Card A: AI Usage Progress Bar */}
+        {/* Nested Card A: Real Pipeline Progress & Exact Gemini Token Usage */}
         <Card className="rounded-[18px] p-4">
           <div className="flex items-center justify-between gap-2 mb-3">
             <Badge variant="secondary" className="text-[10.5px]">
               <Sparkles className="h-3 w-3 text-[#494949]/75" />
               AI Usage
             </Badge>
-            <span className="text-[10.5px] tabular-nums text-[#494949]/60">
-              {isRunning
-                ? `Stage ${activeStage}/6`
-                : `${usage.requests_today}/${usage.daily_limit} today`}
+            {isRunning ? (
+              <span className="text-[10.5px] font-medium tabular-nums text-[#494949]">
+                Stage {activeStage}/6 · {pipelinePct}%
+              </span>
+            ) : (
+              <a
+                href="https://aistudio.google.com/usage"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[10.5px] text-[#494949]/60 hover:text-[#494949] transition-colors"
+                title="View exact live Gemini free-tier quota in Google AI Studio"
+              >
+                Quota
+                <ExternalLink className="h-2.5 w-2.5" />
+              </a>
+            )}
+          </div>
+
+          <Progress value={pipelinePct} className="h-2" />
+
+          <div className="mt-2.5 flex items-center justify-between text-[10.5px] text-[#494949]/68 tabular-nums">
+            <span
+              title={`Prompt: ${usage.prompt_tokens_today.toLocaleString()} · Output: ${usage.output_tokens_today.toLocaleString()}`}
+            >
+              {formatTokens(usage.total_tokens_today)} tok today
+            </span>
+            <span>
+              {usage.requests_today} {usage.requests_today === 1 ? "call" : "calls"} today
             </span>
           </div>
 
-          <Progress value={barValue} className="h-2" />
-
-          <div className="mt-2.5 flex items-center justify-between text-[10.5px] text-[#494949]/58 tabular-nums">
-            <span>{isRunning ? "Pipeline running..." : `${usage.clips_generated_today} clips today`}</span>
-            <span>{usage.total_clips_generated} total</span>
+          <div className="mt-1 flex items-center justify-between text-[10px] text-[#494949]/48 tabular-nums">
+            <span>{isRunning ? "Pipeline active" : activeStage === 6 ? "Last run: 100%" : "Idle"}</span>
+            <span>{usage.total_clips_generated} clips total</span>
           </div>
         </Card>
 
