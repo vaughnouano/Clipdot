@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import argparse
 import logging
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 
-from src.config import BASE_DIR, BUNDLE_DIR, IS_FROZEN
+from src.config import BASE_DIR, BUNDLE_DIR, IS_FROZEN, OUTPUT_DIR, SUBPROCESS_FLAGS
 
 
 def _configure_logging() -> None:
@@ -76,6 +79,67 @@ def _start_backend(port: int) -> tuple[uvicorn.Server, threading.Thread]:
     thread = threading.Thread(target=uvi_server.run, name="clipdot-backend", daemon=True)
     thread.start()
     return uvi_server, thread
+
+
+class DesktopBridge:
+    """Native JS-to-Python bridge exposed to the pywebview window as `window.pywebview.api`."""
+
+    def __init__(self) -> None:
+        self.window: Any = None
+
+    def _resolve_clip(self, video_slug: str, filename: str) -> Path | None:
+        base = OUTPUT_DIR.resolve()
+        target = (base / video_slug / filename).resolve()
+        if str(target).startswith(str(base)) and target.is_file():
+            return target
+        return None
+
+    def save_clip(self, video_slug: str, filename: str) -> dict[str, Any]:
+        """Open a native Windows Save As dialog and copy the rendered MP4 to the chosen destination."""
+        import webview
+
+        src = self._resolve_clip(video_slug, filename)
+        if src is None:
+            return {"saved": False, "error": "Clip file not found on disk."}
+
+        downloads_dir = Path.home() / "Downloads"
+        initial_dir = str(downloads_dir if downloads_dir.exists() else Path.home())
+
+        if self.window is None:
+            return {"saved": False, "error": "Desktop window is not ready."}
+
+        result = self.window.create_file_dialog(
+            webview.FileDialog.SAVE,
+            directory=initial_dir,
+            save_filename=src.name,
+            file_types=("MP4 Video (*.mp4)", "All files (*.*)"),
+        )
+        if not result:
+            return {"saved": False, "cancelled": True}
+
+        dest_raw = result[0] if isinstance(result, (list, tuple)) else str(result)
+        if not dest_raw:
+            return {"saved": False, "cancelled": True}
+
+        dest = Path(dest_raw)
+        if dest.suffix.lower() != ".mp4":
+            dest = dest.with_suffix(".mp4")
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            return {"saved": True, "path": str(dest)}
+        except Exception as exc:
+            return {"saved": False, "error": str(exc)}
+
+    def reveal_clip(self, video_slug: str, filename: str) -> dict[str, Any]:
+        """Open Windows Explorer with the clip MP4 highlighted."""
+        src = self._resolve_clip(video_slug, filename)
+        if src is None:
+            return {"opened": False, "error": "Clip file not found."}
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", str(src)], creationflags=SUBPROCESS_FLAGS)
+        return {"opened": True, "path": str(src)}
 
 
 def main() -> None:
@@ -154,9 +218,11 @@ def main() -> None:
     ]
     icon_path: str | None = next((str(p) for p in icon_candidates if p.exists()), None)
 
+    bridge = DesktopBridge()
     window = webview.create_window(
         title="Clipdot — Local AI Studio",
         url=base_url,
+        js_api=bridge,
         width=1440,
         height=900,
         min_size=(1024, 680),
@@ -164,6 +230,7 @@ def main() -> None:
         background_color="#FAF6E9",
         text_select=True,
     )
+    bridge.window = window
 
     if window is not None:
         def _on_closed() -> None:

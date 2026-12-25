@@ -4,6 +4,23 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { RenderedClip } from "@/types";
 
+declare global {
+  interface Window {
+    pywebview?: {
+      api?: {
+        save_clip?: (
+          videoSlug: string,
+          filename: string
+        ) => Promise<{ saved: boolean; path?: string; cancelled?: boolean; error?: string }>;
+        reveal_clip?: (
+          videoSlug: string,
+          filename: string
+        ) => Promise<{ opened: boolean; path?: string; error?: string }>;
+      };
+    };
+  }
+}
+
 interface ClipCardProps {
   clip: RenderedClip;
   onEdit: (clip: RenderedClip) => void;
@@ -14,6 +31,8 @@ interface ClipCardProps {
 export function ClipCard({ clip, onEdit, onDelete, disableActions = false }: ClipCardProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [savingFile, setSavingFile] = useState(false);
+  const [savedFlash, setSavedFlash] = useState(false);
 
   const durationSecs = Math.max(0, Math.round(clip.end_seconds - clip.start_seconds));
   const hasCustomCrop =
@@ -29,6 +48,32 @@ export function ClipCard({ clip, onEdit, onDelete, disableActions = false }: Cli
       setDeleting(false);
       setConfirmDelete(false);
     }
+  }
+
+  async function handleDownload() {
+    // Inside native pywebview desktop window: use real Windows Save As dialog
+    const nativeSave = window.pywebview?.api?.save_clip;
+    if (nativeSave) {
+      setSavingFile(true);
+      try {
+        const res = await nativeSave(clip.video_slug, clip.filename);
+        if (res?.saved) {
+          setSavedFlash(true);
+          setTimeout(() => setSavedFlash(false), 2200);
+        }
+      } finally {
+        setSavingFile(false);
+      }
+      return;
+    }
+
+    // Regular browser fallback (--web mode)
+    const link = document.createElement("a");
+    link.href = clip.download_url;
+    link.download = clip.filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   }
 
   return (
@@ -134,11 +179,22 @@ export function ClipCard({ clip, onEdit, onDelete, disableActions = false }: Cli
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
-              <Button asChild size="sm" variant="default" className="h-8 px-3 text-[11.5px] rounded-xl">
-                <a href={clip.download_url} download={clip.filename}>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                className="h-8 px-3 text-[11.5px] rounded-xl"
+                onClick={handleDownload}
+                disabled={savingFile}
+              >
+                {savingFile ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : savedFlash ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
                   <Download className="h-3.5 w-3.5" />
-                  MP4
-                </a>
+                )}
+                {savedFlash ? "Saved" : "MP4"}
               </Button>
             </div>
           )}
