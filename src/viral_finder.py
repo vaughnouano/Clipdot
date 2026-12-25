@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import re
@@ -9,13 +10,21 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+import requests
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from src.config import DEFAULT_GEMINI_MODEL, DEFAULT_MAX_DURATION, DEFAULT_MIN_DURATION, GEMINI_MODELS
-from src.downloader import HeatmapPeak, format_mmss
+from src.config import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_MAX_DURATION,
+    DEFAULT_MIN_DURATION,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+    GEMINI_MODELS,
+)
+from src.downloader import HeatmapPeak, TranscriptSegment, format_mmss
 
 logger = logging.getLogger(__name__)
 
@@ -354,4 +363,324 @@ def find_viral_clips(
 
     raise RuntimeError(
         f"Failed to get viral highlights across all Gemini models ({', '.join(model_chain)}): {last_error}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Local AI Provider: Ollama (Zero API Limits, 100% Local Structured JSON)
+# ---------------------------------------------------------------------------
+def _prepare_local_transcript(transcript_text: str, max_chars: int = 24000) -> str:
+    """Keep transcript within comfortable local-LLM context limits without losing start/middle/end."""
+    cleaned = transcript_text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return cleaned[:max_chars]
+    # Sample evenly across the whole video so 3B/4B local models stay fast and cover the entire timeline
+    step = max(1, len(lines) // 260)
+    sampled = lines[::step]
+    joined = "\n".join(sampled)
+    return joined[:max_chars]
+
+
+def _extract_json_block(raw_text: str) -> str:
+    """Extract raw JSON object even if a local LLM wraps it in markdown fences."""
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    start_idx = text.find("{")
+    end_idx = text.rfind("}")
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        return text[start_idx : end_idx + 1]
+    return text
+
+
+def find_viral_clips_ollama(
+    title: str,
+    duration_seconds: float,
+    transcript_text: str,
+    heatmap_peaks: list[HeatmapPeak] | None = None,
+    model: str = DEFAULT_OLLAMA_MODEL,
+    base_url: str = DEFAULT_OLLAMA_URL,
+    clip_count: int = 3,
+    min_duration: int = DEFAULT_MIN_DURATION,
+    max_duration: int = DEFAULT_MAX_DURATION,
+    status_callback: Callable[[str], None] | None = None,
+    usage_callback: Callable[[GeminiUsageMetadata], None] | None = None,
+) -> list[ViralClip]:
+    """
+    Stage 2 (Local AI): Select viral highlights using a local Ollama model with strict JSON schema.
+
+    Completely offline and free of cloud API rate limits.
+    """
+    if not transcript_text.strip():
+        raise ValueError("Transcript is empty; cannot analyze viral moments.")
+
+    target_url = base_url.rstrip("/")
+    local_transcript = _prepare_local_transcript(transcript_text)
+    prompt = _build_prompt(
+        title=title,
+        duration_seconds=duration_seconds,
+        transcript_text=local_transcript,
+        clip_count=clip_count,
+        min_duration=min_duration,
+        max_duration=max_duration,
+        heatmap_peaks=heatmap_peaks,
+    )
+    prompt += (
+        "\nReturn ONLY valid JSON matching the schema with top-level key `clips` "
+        "(an array of objects with clip_title, start_seconds, end_seconds, virality_score, reason)."
+    )
+
+    if status_callback:
+        status_callback(f"Running local AI analysis with Ollama ({model})...")
+
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a viral short-form video editor. Always respond with valid JSON matching "
+                    "the exact requested schema."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "stream": False,
+        "format": ViralHighlightsResponse.model_json_schema(),
+        "options": {
+            "temperature": 0.3,
+            "num_ctx": 16384,
+        },
+    }
+
+    try:
+        resp = requests.post(f"{target_url}/api/chat", json=payload, timeout=300)
+    except requests.ConnectionError as exc:
+        raise RuntimeError(
+            f"Could not connect to local Ollama at {target_url}. "
+            "Make sure Ollama is running (or switch to Offline Smart mode in the sidebar)."
+        ) from exc
+    except requests.Timeout as exc:
+        raise RuntimeError(
+            f"Local Ollama model '{model}' timed out. Try a smaller model like qwen2.5:3b or Offline Smart mode."
+        ) from exc
+
+    if resp.status_code == 404:
+        raise RuntimeError(
+            f"Ollama model '{model}' is not installed locally yet. "
+            f"Click 'Pull Model' in the sidebar or run `ollama pull {model}`."
+        )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Ollama returned HTTP {resp.status_code}: {resp.text[:300]}")
+
+    body = resp.json()
+    content = str((body.get("message") or {}).get("content") or "").strip()
+    if not content:
+        raise RuntimeError(f"Ollama ({model}) returned an empty response.")
+
+    try:
+        parsed = ViralHighlightsResponse.model_validate_json(_extract_json_block(content))
+    except Exception:
+        # Attempt tolerant JSON dict parsing if model wrapped clips slightly differently
+        raw_obj = json.loads(_extract_json_block(content))
+        if isinstance(raw_obj, list):
+            parsed = ViralHighlightsResponse.model_validate({"clips": raw_obj})
+        else:
+            parsed = ViralHighlightsResponse.model_validate(raw_obj)
+
+    sanitized = _sanitize_clips(
+        clips=parsed.clips,
+        video_duration=duration_seconds,
+        clip_count=clip_count,
+        max_duration=max_duration,
+    )
+    if not sanitized:
+        raise RuntimeError(
+            f"Local Ollama model '{model}' returned clips outside the video duration ({duration_seconds:.1f}s)."
+        )
+
+    if usage_callback:
+        prompt_toks = int(body.get("prompt_eval_count") or 0)
+        output_toks = int(body.get("eval_count") or 0)
+        usage_callback(
+            GeminiUsageMetadata(
+                model=f"ollama/{model}",
+                prompt_tokens=prompt_toks,
+                output_tokens=output_toks,
+                total_tokens=prompt_toks + output_toks,
+            )
+        )
+
+    logger.info("Ollama (%s) selected %d valid viral clips.", model, len(sanitized))
+    return sanitized
+
+
+# ---------------------------------------------------------------------------
+# Zero-LLM Offline Provider: YouTube Heatmap + Transcript Hook Scoring
+# ---------------------------------------------------------------------------
+_HOOK_WORDS = (
+    "wait",
+    "never",
+    "secret",
+    "crazy",
+    "insane",
+    "actually",
+    "why",
+    "how",
+    "stop",
+    "mistake",
+    "truth",
+    "shocking",
+    "best",
+    "worst",
+    "million",
+    "broke",
+    "impossible",
+    "finally",
+)
+
+
+def _score_window_text(text: str) -> float:
+    lower = text.lower()
+    score = 0.0
+    score += min(3.0, text.count("?") * 1.2 + text.count("!") * 1.1)
+    for kw in _HOOK_WORDS:
+        if kw in lower:
+            score += 0.55
+    word_count = len(text.split())
+    if 65 <= word_count <= 170:
+        score += 1.2
+    return score
+
+
+def _make_offline_title(text: str, fallback_idx: int) -> str:
+    cleaned = re.sub(r"\[[^\]]+\]", "", text).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    first_sentence = re.split(r"[.!?]", cleaned)[0].strip()
+    words = (first_sentence or cleaned).split()
+    if not words:
+        return f"Viral Highlight #{fallback_idx}"
+    snippet = " ".join(words[:7]).strip(" ,;:-")
+    if len(words) > 7:
+        snippet += "..."
+    return snippet[:1].upper() + snippet[1:]
+
+
+def find_viral_clips_offline(
+    title: str,
+    duration_seconds: float,
+    transcript_segments: list[TranscriptSegment],
+    heatmap_peaks: list[HeatmapPeak] | None = None,
+    clip_count: int = 3,
+    min_duration: int = DEFAULT_MIN_DURATION,
+    max_duration: int = DEFAULT_MAX_DURATION,
+    status_callback: Callable[[str], None] | None = None,
+) -> list[ViralClip]:
+    """
+    Stage 2 (100% Offline, Zero LLM): Combine YouTube 'Most Replayed' heatmap peaks with
+    transcript boundary snapping & hook density scoring. Works with zero API keys or Ollama.
+    """
+    if status_callback:
+        status_callback("Scoring viral moments locally (Offline Heatmap + Hook engine)...")
+
+    target_dur = max(12.0, min(float(max_duration), (float(min_duration) + float(max_duration)) / 2.0))
+    total_dur = max(duration_seconds, transcript_segments[-1].end_seconds if transcript_segments else target_dur)
+    effective_target = min(target_dur, total_dur)
+
+    def _snap_to_segment(target_start: float, desired_len: float) -> tuple[float, float, str]:
+        clamped_start = max(0.0, min(target_start, max(0.0, total_dur - desired_len)))
+        clamped_end = min(total_dur, clamped_start + desired_len)
+        if not transcript_segments:
+            return round(clamped_start, 2), round(clamped_end, 2), title
+
+        # Snap start to nearest transcript block start within +/- 6s so we never start mid-word
+        best_start_seg = min(transcript_segments, key=lambda s: abs(s.start_seconds - clamped_start))
+        if abs(best_start_seg.start_seconds - clamped_start) <= 6.0:
+            clamped_start = best_start_seg.start_seconds
+
+        # Snap end to a clean block boundary within [min_duration, max_duration]
+        ideal_end = min(total_dur, clamped_start + desired_len)
+        min_end = min(total_dur, clamped_start + float(min_duration))
+        max_end = min(total_dur, clamped_start + float(max_duration))
+        in_range = [s for s in transcript_segments if min_end <= s.end_seconds <= max_end]
+        if in_range:
+            best_end_seg = min(in_range, key=lambda s: abs(s.end_seconds - ideal_end))
+            clamped_end = best_end_seg.end_seconds
+        else:
+            clamped_end = min(total_dur, max(min_end, ideal_end))
+
+        window_text = " ".join(
+            s.text for s in transcript_segments if s.end_seconds >= clamped_start and s.start_seconds <= clamped_end
+        ).strip()
+        return round(clamped_start, 2), round(clamped_end, 2), window_text or title
+
+    scored_candidates: list[tuple[float, float, float, str, str]] = []
+
+    # 1. Seed candidates around YouTube 'Most Replayed' heatmap peaks (highest engagement signal)
+    for peak in heatmap_peaks or []:
+        lead_in = max(0.0, peak.start_seconds - effective_target * 0.28)
+        s_t, e_t, w_text = _snap_to_segment(lead_in, effective_target)
+        hook_bonus = _score_window_text(w_text)
+        total_score = peak.intensity * 8.0 + min(2.0, hook_bonus * 0.35)
+        reason = (
+            f"Centered on a YouTube Most Replayed peak ({int(peak.intensity * 100)}% replay intensity) "
+            "snapped to clean speech boundaries."
+        )
+        scored_candidates.append((total_score, s_t, e_t, w_text, reason))
+
+    # 2. Sliding transcript windows across the whole video (ensures great picks even without heatmap)
+    if transcript_segments and total_dur > 5.0:
+        stride = max(15.0, effective_target * 0.55)
+        cursor = 0.0
+        while cursor < max(1.0, total_dur - 8.0):
+            s_t, e_t, w_text = _snap_to_segment(cursor, effective_target)
+            if e_t - s_t >= min(8.0, total_dur):
+                hook_score = _score_window_text(w_text)
+                reason = "High-energy spoken hook and strong pacing detected from the local transcript."
+                scored_candidates.append((4.5 + min(4.5, hook_score * 0.8), s_t, e_t, w_text, reason))
+            cursor += stride
+            if cursor + 8.0 >= total_dur and scored_candidates:
+                break
+
+    if not scored_candidates:
+        s_t, e_t = 0.0, round(min(total_dur, effective_target), 2)
+        scored_candidates.append((7.0, s_t, e_t, title, "Opening segment selected cleanly from video start."))
+
+    scored_candidates.sort(key=lambda item: item[0], reverse=True)
+
+    selected: list[ViralClip] = []
+    for raw_score, s_t, e_t, w_text, reason in scored_candidates:
+        if len(selected) >= clip_count:
+            break
+        # Avoid overlapping picks
+        overlaps = False
+        for existing in selected:
+            ov = max(0.0, min(e_t, existing.end_seconds) - max(s_t, existing.start_seconds))
+            shorter = min(e_t - s_t, existing.end_seconds - existing.start_seconds)
+            if shorter > 0 and (ov / shorter) > 0.35:
+                overlaps = True
+                break
+        if overlaps:
+            continue
+
+        virality_int = max(5, min(10, int(round(raw_score))))
+        selected.append(
+            ViralClip(
+                clip_title=_make_offline_title(w_text, len(selected) + 1),
+                start_seconds=s_t,
+                end_seconds=e_t,
+                virality_score=virality_int,
+                reason=reason,
+            )
+        )
+
+    return _sanitize_clips(
+        clips=selected,
+        video_duration=total_dur,
+        clip_count=clip_count,
+        max_duration=max_duration,
     )

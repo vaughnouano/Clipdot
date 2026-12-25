@@ -20,9 +20,14 @@ logger = logging.getLogger(__name__)
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 # ---------------------------------------------------------------------------
-# Project Paths
+# Project Paths (Portable PyInstaller-aware)
 # ---------------------------------------------------------------------------
-BASE_DIR: Path = Path(__file__).resolve().parent.parent
+IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
+# Writable data directory: next to Clipdot.exe when packaged, or repo root when running from source
+BASE_DIR: Path = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
+# Read-only bundled resources directory (frontend/dist, assets/)
+BUNDLE_DIR: Path = Path(getattr(sys, "_MEIPASS", str(BASE_DIR))).resolve()
+BIN_DIR: Path = BASE_DIR / "bin"
 TEMP_DIR: Path = BASE_DIR / "temp"
 OUTPUT_DIR: Path = BASE_DIR / "output"
 ENV_FILE: Path = BASE_DIR / ".env"
@@ -32,8 +37,20 @@ TEMP_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
-# Model Options (Strictly following the Project Blueprint)
+# AI Provider & Model Options
 # ---------------------------------------------------------------------------
+AI_PROVIDERS: tuple[str, ...] = ("ollama", "offline", "gemini")
+DEFAULT_AI_PROVIDER: str = "ollama"
+
+DEFAULT_OLLAMA_URL: str = "http://127.0.0.1:11434"
+RECOMMENDED_OLLAMA_MODELS: tuple[str, ...] = (
+    "qwen2.5:3b",
+    "llama3.2:3b",
+    "gemma3:4b",
+    "phi4-mini",
+)
+DEFAULT_OLLAMA_MODEL: str = "qwen2.5:3b"
+
 GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
@@ -222,6 +239,69 @@ def get_cookies_path() -> Path | None:
     return None
 
 
+def load_ollama_url() -> str:
+    """Load OLLAMA_BASE_URL from local .env or environment, defaulting to localhost:11434."""
+    if ENV_FILE.exists():
+        env_vals = dotenv_values(ENV_FILE)
+        file_url = (env_vals.get("OLLAMA_BASE_URL") or "").strip().rstrip("/")
+        if file_url:
+            return file_url
+    env_url = os.environ.get("OLLAMA_BASE_URL", "").strip().rstrip("/")
+    return env_url or DEFAULT_OLLAMA_URL
+
+
+def save_ollama_url(base_url: str) -> str:
+    """Persist OLLAMA_BASE_URL to local .env."""
+    cleaned = (base_url.strip().rstrip("/") or DEFAULT_OLLAMA_URL)
+    if not ENV_FILE.exists():
+        ENV_FILE.write_text("", encoding="utf-8")
+    set_key(str(ENV_FILE), "OLLAMA_BASE_URL", cleaned)
+    os.environ["OLLAMA_BASE_URL"] = cleaned
+    return cleaned
+
+
+def probe_ollama_status(base_url: str | None = None) -> dict[str, object]:
+    """Query local Ollama server (`GET /api/tags`) without hanging or launching external windows."""
+    import requests
+
+    target = (base_url or load_ollama_url()).rstrip("/")
+    installed_binary = shutil.which("ollama") is not None
+    try:
+        resp = requests.get(f"{target}/api/tags", timeout=2.0)
+        if resp.status_code == 200:
+            payload = resp.json() or {}
+            models = [
+                str(m.get("name", "")).strip()
+                for m in (payload.get("models") or [])
+                if m.get("name")
+            ]
+            return {
+                "available": True,
+                "installed": True,
+                "base_url": target,
+                "models": models,
+                "recommended_models": list(RECOMMENDED_OLLAMA_MODELS),
+                "error": None,
+            }
+        return {
+            "available": False,
+            "installed": installed_binary,
+            "base_url": target,
+            "models": [],
+            "recommended_models": list(RECOMMENDED_OLLAMA_MODELS),
+            "error": f"Ollama responded with HTTP {resp.status_code}",
+        }
+    except Exception:
+        return {
+            "available": False,
+            "installed": installed_binary,
+            "base_url": target,
+            "models": [],
+            "recommended_models": list(RECOMMENDED_OLLAMA_MODELS),
+            "error": "Ollama server not running on " + target,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Hardware Capability Detection
 # ---------------------------------------------------------------------------
@@ -250,13 +330,22 @@ class HardwareCapabilities:
 
 
 def _find_binary(binary_name: str) -> str | None:
-    """Find an executable on PATH, with Windows WinGet fallback search."""
+    """Find an executable in portable `bin/` first, then PATH, then Windows WinGet folders."""
+    exe_name = f"{binary_name}.exe" if (sys.platform == "win32" and not binary_name.endswith(".exe")) else binary_name
+
+    # 1. Check portable bundled bin/ next to Clipdot.exe (or inside PyInstaller bundle)
+    for local_bin in (BIN_DIR, BUNDLE_DIR / "bin"):
+        candidate = local_bin / exe_name
+        if candidate.exists():
+            _prepend_to_path(str(local_bin))
+            return str(candidate)
+
+    # 2. Check system PATH
     found = shutil.which(binary_name)
     if found:
         return found
 
     if sys.platform == "win32":
-        exe_name = f"{binary_name}.exe" if not binary_name.endswith(".exe") else binary_name
         local_app = Path(os.environ.get("LOCALAPPDATA", ""))
         candidate_dirs = [
             local_app / "Microsoft" / "WinGet" / "Links",
@@ -286,6 +375,9 @@ def _prepend_to_path(directory: str) -> None:
         os.environ["PATH"] = f"{directory}{os.pathsep}{current}" if current else directory
 
 
+SUBPROCESS_FLAGS: int = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
 def _detect_gpu_name() -> str | None:
     """Query NVIDIA GPU name via nvidia-smi if available."""
     nvidia_smi = shutil.which("nvidia-smi")
@@ -298,6 +390,7 @@ def _detect_gpu_name() -> str | None:
             text=True,
             timeout=5,
             check=False,
+            creationflags=SUBPROCESS_FLAGS,
         )
         if proc.returncode == 0:
             first_line = proc.stdout.strip().splitlines()[0].strip()
@@ -316,6 +409,7 @@ def _get_ffmpeg_version(ffmpeg_path: str) -> str | None:
             text=True,
             timeout=5,
             check=False,
+            creationflags=SUBPROCESS_FLAGS,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip().splitlines()[0]
@@ -352,6 +446,7 @@ def _probe_nvenc(ffmpeg_path: str) -> tuple[bool, str]:
             text=True,
             timeout=15,
             check=False,
+            creationflags=SUBPROCESS_FLAGS,
         )
         if proc.returncode == 0:
             return True, "h264_nvenc hardware encode probe succeeded."
@@ -370,8 +465,44 @@ def _probe_nvenc(ffmpeg_path: str) -> tuple[bool, str]:
         return False, f"h264_nvenc probe error ({exc}); falling back to libx264."
 
 
+def _probe_whisper_cuda_inprocess() -> tuple[bool, str]:
+    """In-process CUDA 12 / cuDNN 9 check (safe inside PyInstaller frozen executables)."""
+    import ctypes
+
+    try:
+        import ctranslate2
+    except Exception as exc:
+        return False, f"faster-whisper CUDA unavailable (ctranslate2 import failed: {exc}); falling back to CPU int8."
+
+    try:
+        cuda_count = ctranslate2.get_cuda_device_count()
+        if cuda_count <= 0:
+            return False, "faster-whisper CUDA unavailable (no CUDA device visible); falling back to CPU int8."
+        supported = ctranslate2.get_supported_compute_types("cuda")
+        if "int8" not in supported:
+            return False, f"faster-whisper CUDA unavailable (int8 not in {sorted(supported)}); falling back to CPU int8."
+        if sys.platform == "win32":
+            missing = []
+            for dll in ("cublas64_12.dll", "cudnn_ops64_9.dll"):
+                try:
+                    ctypes.WinDLL(dll)
+                except OSError:
+                    missing.append(dll)
+            if missing:
+                return (
+                    False,
+                    f"faster-whisper CUDA unavailable (Missing CUDA 12 / cuDNN 9 DLLs: {', '.join(missing)}); falling back to CPU int8.",
+                )
+        return True, f"faster-whisper CUDA probe passed ({cuda_count} device(s), int8 ready)."
+    except Exception as exc:
+        return False, f"faster-whisper CUDA probe error ({exc}); falling back to CPU int8."
+
+
 def _probe_whisper_cuda() -> tuple[bool, str]:
-    """Verify in an isolated subprocess that faster-whisper/ctranslate2 can use CUDA + cuDNN 9."""
+    """Verify faster-whisper/ctranslate2 can use CUDA + cuDNN 9 safely (frozen-aware)."""
+    if IS_FROZEN:
+        return _probe_whisper_cuda_inprocess()
+
     probe_script = r"""
 import ctypes
 import sys
@@ -414,6 +545,7 @@ sys.exit(0)
             text=True,
             timeout=20,
             check=False,
+            creationflags=SUBPROCESS_FLAGS,
         )
         output = (proc.stdout or proc.stderr or "").strip()
         if proc.returncode == 0:

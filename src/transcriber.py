@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from faster_whisper import WhisperModel
 
-from src.config import DEFAULT_WHISPER_MODEL, FFMPEG_INSTALL_HINT, detect_hardware
+from src.config import DEFAULT_WHISPER_MODEL, FFMPEG_INSTALL_HINT, SUBPROCESS_FLAGS, detect_hardware
 from src.downloader import TranscriptSegment, format_transcript_blocks
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ def _decode_audio_ffmpeg(media_path: Path, sample_rate: int = 16000) -> np.ndarr
         str(sample_rate),
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, check=False, creationflags=SUBPROCESS_FLAGS)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"FFmpeg audio decode failed for {media_path.name}: {err}")

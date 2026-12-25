@@ -3,9 +3,13 @@
 cookies.txt
 .clipdot_usage.json
 
-# Frontend build artifacts & dependencies
+# Frontend & PyInstaller build artifacts
 frontend/node_modules/
 frontend/dist/
+frontend/tsconfig.tsbuildinfo
+build/
+dist/
+bin/
 
 # Generated media & ephemeral workspace
 temp/

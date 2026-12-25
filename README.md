@@ -1,37 +1,58 @@
-# Clipdot — Local AI YouTube-to-Shorts Auto-Clipper
+# Clipdot — Local AI YouTube-to-Shorts Desktop Studio
 
-A **100% local, zero-subscription Windows web application** built purely in Python + Streamlit that turns long-form YouTube videos into ready-to-post **9:16 vertical short-form clips** (`1080×1920`) for TikTok, Instagram Reels, and YouTube Shorts.
+A **100% local, zero-subscription Windows desktop application** that turns long-form YouTube videos into ready-to-post **9:16 vertical short-form clips** (`1080×1920`) for TikTok, Instagram Reels, and YouTube Shorts — stored directly inside your own local folder with **zero cloud API limits**.
 
 ## Features
-- **Zero subscriptions or watermarks:** Runs completely locally on Windows with your own free Google AI Studio Gemini API key.
-- **6-Stage High-Speed Pipeline:**
-  1. **Metadata & Transcript Pull (`yt-dlp`):** Pulls video info, YouTube captions, and "Most Replayed" heatmap peaks without downloading the full video first (falls back to audio-only `faster-whisper` `base`/`int8` if zero captions exist).
-  2. **Viral Highlight Selection (`google-genai` + `pydantic`):** Identifies 1–5 self-contained clips with hooks, virality scores (1–10), and reasoning using `gemini-3.8-flash` (with selectable fallbacks `gemini-4-hydrogen` and `gemini-3.5-flash-lite`) and exponential backoff for `429 RESOURCE_EXHAUSTED` limits.
-  3. **Targeted Video Download & Raw Cutting:** Downloads up to 1080p MP4 (preferring H.264/AAC) and cuts selected segments cleanly with native FFmpeg.
-  4. **Clip-Only Word-Level Transcription (`faster-whisper`):** Runs only on the 30–60s clips (`base` or `small`, `int8`) with automatic CUDA-to-CPU fallback.
-  5. **Styled `.ass` Captions:** Generates bold 2–4 word TikTok/Reels captions with active-word color highlighting and safe-zone placement.
-  6. **Single-Pass 9:16 Render:** Center-crops to `1080×1920`, burns `.ass` subtitles, and encodes via `h264_nvenc` (when supported) or `libx264` (`-preset veryfast`) fallback.
+- **Native Windows Desktop Window (`pywebview` + Edge WebView2):** Runs as a clean standalone window (`Clipdot.exe`) — no browser tabs, no Python/Node install required when using the portable GitHub Release.
+- **3 Selectable AI Highlight Engines (Zero API Limits by Default):**
+  - **Local AI (`Ollama`):** Runs lightweight local models (`qwen2.5:3b`, `llama3.2:3b`, `gemma3:4b`, `phi4-mini`) on your PC with strict JSON schema output and 1-click model pull in the sidebar — unlimited runs, zero rate limits.
+  - **Offline Smart Mode (`No LLM`):** Works immediately with zero Ollama and zero API keys by combining YouTube's "Most Replayed" heatmap peaks with local transcript hook scoring & sentence boundary snapping.
+  - **Gemini Cloud (Optional):** Keep Google AI Studio free-tier support (`gemini-3.8-flash` + auto-fallback) whenever you want it.
+- **High-Speed 6-Stage Local Pipeline:**
+  1. Fast `yt-dlp` metadata, captions, and heatmap pull (with local JS challenge solver & automatic `403` fallback).
+  2. Viral moment selection (Ollama / Offline Heatmap / optional Gemini).
+  3. Up-to-1080p MP4 acquisition & frame-accurate raw clip cutting via native FFmpeg.
+  4. Clip-only word-level transcription via `faster-whisper` (`base` / `small`, `int8`, CUDA + automatic CPU fallback).
+  5. Styled `.ass` word-by-word active-highlight captions in lower-middle safe zones.
+  6. Single-pass 9:16 crop (`1080×1920`) + `.ass` burn + `h264_nvenc` / `libx264` encoding.
+- **Built-in Clip Studio:** Preview, edit title/description, trim duration, adjust 9:16 crop zoom (`Wide 16:9` with blurred backdrop → `9:16 Fill` → `2.0x Zoom`) & X/Y pan, delete clips, open local `output/` in Explorer, or download MP4s.
 
-## Quick Start (Windows)
+---
+
+## Download & Run (No Setup Required)
+
+1. Go to [**Releases**](https://github.com/vaughnouano/Clipdot/releases) and download **`Clipdot-Windows-x64.zip`**.
+2. Extract the ZIP anywhere on your PC (e.g. `Documents\Clipdot`).
+3. Double-click **`Clipdot.exe`** (portable FFmpeg is bundled inside `bin\`).
+4. Optional for Local LLM mode: install [Ollama](https://ollama.com/download) and click **Pull `qwen2.5:3b`** inside Clipdot's sidebar — or use **Offline** mode immediately with zero extra installs.
+
+All rendered clips are saved locally inside `Clipdot\output\<video_slug>\`.
+
+---
+
+## Run or Build from Source (Developers)
 
 ### Prerequisites
-1. **uv** (Python package manager):
-   ```powershell
-   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-   ```
-2. **FFmpeg**:
-   ```powershell
-   winget install Gyan.FFmpeg
-   ```
-   *(Restart your terminal after installing FFmpeg.)*
-3. **Free Gemini API Key** (no credit card required): [Google AI Studio](https://aistudio.google.com/apikey)
+- [uv](https://docs.astral.sh/uv/) (`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`)
+- [Node.js LTS](https://nodejs.org/) (for building the React + Tailwind + shadcn/ui frontend)
+- [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) (`winget install Gyan.FFmpeg`)
 
-### Run the App
-Double-click **`run.bat`** (or run `.\run.bat` in PowerShell). It automatically sets up Python 3.12 + dependencies via `uv` and opens the web UI at `http://localhost:8501`.
+### Launch Locally
+```powershell
+.\run.bat            # Opens the native Windows desktop window
+.\run.bat --web      # Opens in your default browser instead
+```
 
-Paste your Gemini API key into the sidebar (saved locally to `.env`, which is gitignored), paste a YouTube URL, and click **Generate Viral Clips**. Finished clips are previewable and downloadable in the browser and saved under `output/<video_slug>/`.
+### Build Portable `Clipdot.exe` + Release ZIP Locally
+```powershell
+.\build_release.ps1
+```
+Produces `dist\Clipdot\Clipdot.exe` and `dist\Clipdot-Windows-x64.zip` with portable FFmpeg bundled.
 
-## Running Tests
+### Publishing a GitHub Release Automatically
+Push a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) or run **Actions → Build & Release Windows Desktop App → Run workflow** to build and attach `Clipdot-Windows-x64.zip` automatically.
+
+### Running Tests
 ```powershell
 uv sync --dev
 uv run pytest -v

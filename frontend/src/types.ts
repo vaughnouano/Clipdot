@@ -22,7 +22,22 @@ export interface CaptionPresetInfo {
   active_word_highlight: boolean;
 }
 
+export type AiProvider = "ollama" | "offline" | "gemini";
+
+export interface OllamaStatus {
+  available: boolean;
+  installed: boolean;
+  base_url: string;
+  models: string[];
+  recommended_models: string[];
+  error: string | null;
+}
+
 export interface AppConfig {
+  ai_providers: AiProvider[];
+  default_ai_provider: AiProvider;
+  default_ollama_model: string;
+  recommended_ollama_models: string[];
   gemini_models: string[];
   default_gemini_model: string;
   whisper_models: string[];
@@ -85,6 +100,7 @@ export interface ClipJobGroup {
 
 export interface BootstrapResponse {
   hardware: HardwareInfo;
+  ollama: OllamaStatus;
   config: AppConfig;
   api_key_configured: boolean;
   api_key_masked: string;
@@ -92,6 +108,7 @@ export interface BootstrapResponse {
   temp_items_count: number;
   usage: UsageStats;
   recent_jobs: ClipJobGroup[];
+  output_root: string;
 }
 
 export interface ActiveVideoMeta {

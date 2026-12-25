@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import queue
 import shutil
+import sys
 import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
+import requests
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,28 +27,36 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src.config import (
+    AI_PROVIDERS,
     BASE_DIR,
+    BUNDLE_DIR,
     CAPTION_PRESETS,
     COOKIES_FILE,
+    DEFAULT_AI_PROVIDER,
     DEFAULT_CAPTION_PRESET,
     DEFAULT_CLIP_COUNT,
     DEFAULT_GEMINI_MODEL,
     DEFAULT_MAX_DURATION,
     DEFAULT_MIN_DURATION,
+    DEFAULT_OLLAMA_MODEL,
     DEFAULT_WHISPER_MODEL,
     FFMPEG_INSTALL_HINT,
     GEMINI_MODELS,
     MAX_CLIP_COUNT,
     MIN_CLIP_COUNT,
     OUTPUT_DIR,
+    RECOMMENDED_OLLAMA_MODELS,
     TEMP_DIR,
     WHISPER_MODELS,
     HardwareCapabilities,
     detect_hardware,
     get_cookies_path,
     load_api_key,
+    load_ollama_url,
+    probe_ollama_status,
     refresh_hardware_cache,
     save_api_key,
+    save_ollama_url,
 )
 from src.downloader import (
     download_audio_only,
@@ -57,7 +68,12 @@ from src.downloader import (
 from src.renderer import cut_raw_clip, extract_preview_frame, probe_video, render_vertical_clip
 from src.subtitles import generate_ass_file
 from src.transcriber import transcribe_audio_fallback, transcribe_clip_words
-from src.viral_finder import GeminiUsageMetadata, find_viral_clips
+from src.viral_finder import (
+    GeminiUsageMetadata,
+    find_viral_clips,
+    find_viral_clips_offline,
+    find_viral_clips_ollama,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -65,7 +81,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("clipdot.server")
 
-FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
+FRONTEND_DIST = BUNDLE_DIR / "frontend" / "dist"
 USAGE_FILE = BASE_DIR / ".clipdot_usage.json"
 
 app = FastAPI(title="Clipdot API", version="0.2.0")
@@ -290,8 +306,22 @@ class ApiKeyPayload(BaseModel):
     api_key: str = ""
 
 
+class OllamaUrlPayload(BaseModel):
+    base_url: str = ""
+
+
+class OllamaPullPayload(BaseModel):
+    model: str = Field(..., min_length=1, max_length=120)
+
+
+class OpenFolderPayload(BaseModel):
+    video_slug: str | None = None
+
+
 class StartJobRequest(BaseModel):
     url: str = Field(..., min_length=5)
+    ai_provider: Literal["ollama", "offline", "gemini"] = DEFAULT_AI_PROVIDER
+    ollama_model: str = DEFAULT_OLLAMA_MODEL
     gemini_model: str = DEFAULT_GEMINI_MODEL
     clip_count: int = Field(default=DEFAULT_CLIP_COUNT, ge=MIN_CLIP_COUNT, le=MAX_CLIP_COUNT)
     min_duration: int = Field(default=DEFAULT_MIN_DURATION, ge=10, le=120)
@@ -391,40 +421,81 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         if not meta.transcript_text.strip():
             raise RuntimeError("Could not extract any spoken transcript from this video.")
 
-        # Stage 2: Viral Highlight Selection (Gemini)
-        push_stage(
-            2,
-            f"Finding top {req.clip_count} viral moments with {req.gemini_model}...",
-            f"Stage 2: Analyzing transcript with {req.gemini_model}...",
-        )
+        # Stage 2: Viral Highlight Selection (Local Ollama / Offline Heatmap / Optional Gemini)
         captured_usage: list[GeminiUsageMetadata] = []
-        clips = find_viral_clips(
-            api_key=api_key,
-            title=meta.title,
-            duration_seconds=meta.duration,
-            transcript_text=meta.transcript_text,
-            heatmap_peaks=meta.heatmap_peaks,
-            model=req.gemini_model,
-            clip_count=req.clip_count,
-            min_duration=req.min_duration,
-            max_duration=req.max_duration,
-            status_callback=push_log,
-            usage_callback=captured_usage.append,
-        )
+        active_model_label = req.gemini_model
+
+        if req.ai_provider == "ollama":
+            active_model_label = f"ollama/{req.ollama_model}"
+            push_stage(
+                2,
+                f"Finding top {req.clip_count} viral moments locally ({req.ollama_model})...",
+                f"Stage 2: Analyzing transcript locally with Ollama ({req.ollama_model})...",
+            )
+            clips = find_viral_clips_ollama(
+                title=meta.title,
+                duration_seconds=meta.duration,
+                transcript_text=meta.transcript_text,
+                heatmap_peaks=meta.heatmap_peaks,
+                model=req.ollama_model,
+                base_url=load_ollama_url(),
+                clip_count=req.clip_count,
+                min_duration=req.min_duration,
+                max_duration=req.max_duration,
+                status_callback=push_log,
+                usage_callback=captured_usage.append,
+            )
+        elif req.ai_provider == "offline":
+            active_model_label = "offline/heatmap"
+            push_stage(
+                2,
+                f"Finding top {req.clip_count} moments offline (Heatmap + Hook scoring)...",
+                "Stage 2: Scoring YouTube Most Replayed heatmap & spoken hooks offline...",
+            )
+            clips = find_viral_clips_offline(
+                title=meta.title,
+                duration_seconds=meta.duration,
+                transcript_segments=meta.transcript_segments,
+                heatmap_peaks=meta.heatmap_peaks,
+                clip_count=req.clip_count,
+                min_duration=req.min_duration,
+                max_duration=req.max_duration,
+                status_callback=push_log,
+            )
+        else:
+            push_stage(
+                2,
+                f"Finding top {req.clip_count} viral moments with {req.gemini_model}...",
+                f"Stage 2: Analyzing transcript with {req.gemini_model}...",
+            )
+            clips = find_viral_clips(
+                api_key=api_key,
+                title=meta.title,
+                duration_seconds=meta.duration,
+                transcript_text=meta.transcript_text,
+                heatmap_peaks=meta.heatmap_peaks,
+                model=req.gemini_model,
+                clip_count=req.clip_count,
+                min_duration=req.min_duration,
+                max_duration=req.max_duration,
+                status_callback=push_log,
+                usage_callback=captured_usage.append,
+            )
+
         token_meta = captured_usage[-1] if captured_usage else None
-        usage_after_gemini = _record_usage(
-            req.gemini_model,
+        usage_after_ai = _record_usage(
+            active_model_label,
             clips_count=0,
-            increment_request=True,
+            increment_request=(req.ai_provider != "offline"),
             token_usage=token_meta,
         )
-        job.emit("usage", usage_after_gemini)
+        job.emit("usage", usage_after_ai)
         if token_meta and token_meta.total_tokens > 0:
             push_log(
                 f"Selected {len(clips)} viral clips ({token_meta.total_tokens:,} tokens on {token_meta.model})."
             )
         else:
-            push_log(f"Selected {len(clips)} viral highlight clips.")
+            push_log(f"Selected {len(clips)} viral highlight clips ({active_model_label}).")
 
         # Stage 3: Download Source Video
         push_stage(3, "Downloading source video (up to 1080p MP4)...", "Stage 3: Downloading H.264/AAC source video...")
@@ -512,7 +583,7 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             encoding="utf-8",
         )
 
-        final_usage = _record_usage(req.gemini_model, clips_count=len(rendered_clips), increment_request=False)
+        final_usage = _record_usage(active_model_label, clips_count=len(rendered_clips), increment_request=False)
         job_result = {
             "video_slug": meta.video_slug,
             "output_folder": str(output_folder),
@@ -557,9 +628,27 @@ def api_health() -> dict[str, str]:
 def api_bootstrap() -> dict[str, Any]:
     hw = detect_hardware()
     api_key = load_api_key()
+    ollama = probe_ollama_status()
+    ollama_models = list(ollama.get("models") or [])
+
+    # Smart zero-friction default provider: Ollama if running with models -> Offline Smart -> Gemini
+    if ollama.get("available") and ollama_models:
+        recommended_provider = "ollama"
+    elif ollama.get("available"):
+        recommended_provider = "ollama"
+    else:
+        recommended_provider = "offline"
+
+    default_ollama = ollama_models[0] if ollama_models else DEFAULT_OLLAMA_MODEL
+
     return {
         "hardware": _serialize_hardware(hw),
+        "ollama": ollama,
         "config": {
+            "ai_providers": list(AI_PROVIDERS),
+            "default_ai_provider": recommended_provider,
+            "default_ollama_model": default_ollama,
+            "recommended_ollama_models": list(RECOMMENDED_OLLAMA_MODELS),
             "gemini_models": list(GEMINI_MODELS),
             "default_gemini_model": DEFAULT_GEMINI_MODEL,
             "whisper_models": list(WHISPER_MODELS),
@@ -588,7 +677,55 @@ def api_bootstrap() -> dict[str, Any]:
         "temp_items_count": _count_temp_items(),
         "usage": _load_usage(),
         "recent_jobs": _load_recent_jobs(),
+        "output_root": str(OUTPUT_DIR),
     }
+
+
+@app.get("/api/ollama/status")
+def api_ollama_status() -> dict[str, Any]:
+    return {"ollama": probe_ollama_status()}
+
+
+@app.post("/api/ollama/url")
+def api_save_ollama_url(payload: OllamaUrlPayload) -> dict[str, Any]:
+    saved = save_ollama_url(payload.base_url)
+    return {"ollama": probe_ollama_status(saved)}
+
+
+@app.post("/api/ollama/pull")
+def api_pull_ollama_model(payload: OllamaPullPayload) -> dict[str, Any]:
+    """Pull a local Ollama model cleanly via Ollama's HTTP /api/pull endpoint."""
+    base_url = load_ollama_url()
+    model_name = payload.model.strip()
+    try:
+        resp = requests.post(
+            f"{base_url}/api/pull",
+            json={"name": model_name, "stream": False},
+            timeout=600,
+        )
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Ollama failed to pull '{model_name}': {resp.text[:250]}",
+            )
+    except requests.ConnectionError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Ollama server is not reachable at {base_url}. Start Ollama first.",
+        ) from exc
+    return {"pulled": model_name, "ollama": probe_ollama_status(base_url)}
+
+
+@app.post("/api/system/open-folder")
+def api_open_output_folder(payload: OpenFolderPayload) -> dict[str, str]:
+    """Open the local output/ directory (or a specific video clip folder) in Windows Explorer."""
+    target = OUTPUT_DIR.resolve()
+    if payload.video_slug:
+        target = _resolve_output_folder(payload.video_slug)
+    target.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(str(target))
+    return {"opened": str(target)}
 
 
 @app.post("/api/hardware/refresh")
@@ -649,11 +786,24 @@ def api_start_job(req: StartJobRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Please enter a valid YouTube URL starting with https://")
 
     api_key = load_api_key()
-    if not api_key:
+    if req.ai_provider == "gemini" and not api_key:
         raise HTTPException(
             status_code=400,
-            detail="Gemini API key is missing. Add your free Google AI Studio key in the sidebar first.",
+            detail="Gemini API key is missing. Add your key in the sidebar or switch AI Engine to Local (Ollama) or Offline.",
         )
+
+    if req.ai_provider == "ollama":
+        ollama_status = probe_ollama_status()
+        if not ollama_status.get("available"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Ollama is not running at {ollama_status.get('base_url')}. "
+                    "Start Ollama, or switch AI Engine to Offline (No LLM) in the sidebar."
+                ),
+            )
+        if not req.ollama_model.strip():
+            raise HTTPException(status_code=400, detail="Select or pull an Ollama model first.")
 
     if req.min_duration >= req.max_duration:
         raise HTTPException(status_code=400, detail="Minimum duration must be less than maximum duration.")

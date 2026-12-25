@@ -4,11 +4,14 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 echo ========================================================
-echo   Clipdot - Local AI YouTube-to-Shorts Auto-Clipper
+echo   Clipdot - Local AI YouTube-to-Shorts Studio
 echo ========================================================
 echo.
 
-REM Ensure WinGet links / freshly installed Gyan.FFmpeg are on PATH
+REM Ensure portable bin/, WinGet links, or freshly installed Gyan.FFmpeg are on PATH
+if exist "%~dp0bin\ffmpeg.exe" (
+    set "PATH=%~dp0bin;!PATH!"
+)
 if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links" (
     set "PATH=%LOCALAPPDATA%\Microsoft\WinGet\Links;!PATH!"
 )
@@ -101,13 +104,10 @@ if not exist "frontend\dist\index.html" (
     echo [2/3] Frontend bundle ready.
 )
 
-REM 7. Launch Clipdot FastAPI + React UI and open default browser
+REM 7. Launch native Windows desktop app (pass --web to open in browser instead)
 echo.
-echo [3/3] Starting Clipdot at http://localhost:8501 ...
-echo Press Ctrl+C in this window to stop the app.
-echo.
-start "" cmd /c "timeout /t 2 /nobreak >nul & start http://localhost:8501"
-uv run python server.py
+echo [3/3] Launching Clipdot Desktop App...
+uv run python desktop.py %*
 if errorlevel 1 (
     echo.
     echo [ERROR] Clipdot exited with an error.
