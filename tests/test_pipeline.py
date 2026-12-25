@@ -65,6 +65,19 @@ def test_heatmap_peak_selection_filters_and_spaces() -> None:
     assert [p.start_seconds for p in peaks] == [10.0, 60.0, 140.0]
 
 
+def test_downloader_configures_js_runtime_and_strips_ansi_403() -> None:
+    opts = downloader._base_ydl_opts()
+    assert opts.get("remote_components") == ["ejs:github"]
+    assert "js_runtimes" in opts and len(opts["js_runtimes"]) >= 1
+
+    wrapped = downloader._wrap_yt_dlp_error(
+        RuntimeError("\x1b[0;31mERROR:\x1b[0m unable to download video data: HTTP Error 403: Forbidden")
+    )
+    assert "\x1b" not in str(wrapped)
+    assert "403" in str(wrapped)
+    assert "cookies.txt" in str(wrapped)
+
+
 def test_viral_finder_schema_compatible_with_google_genai() -> None:
     """Verify ViralHighlightsResponse converts cleanly through google-genai's Schema validator."""
     from google.genai import _transformers, types
@@ -76,6 +89,11 @@ def test_viral_finder_schema_compatible_with_google_genai() -> None:
 
 def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_response = SimpleNamespace(
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=4120,
+            candidates_token_count=380,
+            total_token_count=4500,
+        ),
         parsed=viral_finder.ViralHighlightsResponse(
             clips=[
                 viral_finder.ViralClip(
@@ -119,6 +137,7 @@ def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.
 
     monkeypatch.setattr(viral_finder.time, "sleep", lambda _: None)
     status_messages: list[str] = []
+    captured_usage: list[viral_finder.GeminiUsageMetadata] = []
 
     with patch.object(viral_finder.genai, "Client", return_value=fake_client):
         clips = viral_finder.find_viral_clips(
@@ -130,6 +149,7 @@ def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.
             clip_count=3,
             base_backoff_seconds=0.01,
             status_callback=status_messages.append,
+            usage_callback=captured_usage.append,
         )
 
     assert calls["count"] == 2
@@ -137,6 +157,10 @@ def test_viral_finder_retries_on_429_and_validates_pydantic(monkeypatch: pytest.
     assert len(clips) == 2
     assert clips[0].clip_title == "Crazy Twist Moment"
     assert clips[1].end_seconds == 120.0  # clamped cleanly to video duration
+    assert len(captured_usage) == 1
+    assert captured_usage[0].prompt_tokens == 4120
+    assert captured_usage[0].output_tokens == 380
+    assert captured_usage[0].total_tokens == 4500
 
 
 def test_viral_finder_auto_falls_back_on_503_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -290,6 +314,31 @@ def test_renderer_cut_and_vertical_burn_on_synthetic_video(tmp_path: Path) -> No
     assert fb_path.exists()
     assert fb_encoder in ("h264_nvenc", "libx264")
 
+    # Verify zoomed-in custom crop (crop_zoom > 1.0) & wide blur-backdrop crop (crop_zoom < 1.0)
+    zoomed_mp4 = tmp_path / "output" / "zoomed_short.mp4"
+    z_path, _ = renderer.render_vertical_clip(
+        raw_clip_path=raw_clip,
+        output_path=zoomed_mp4,
+        ass_path=ass_path,
+        crop_zoom=1.4,
+        crop_x=-0.5,
+        crop_y=0.25,
+    )
+    z_info = renderer.probe_video(z_path)
+    assert z_info.width == 1080 and z_info.height == 1920
+
+    wide_mp4 = tmp_path / "output" / "wide_short.mp4"
+    w_path, _ = renderer.render_vertical_clip(
+        raw_clip_path=raw_clip,
+        output_path=wide_mp4,
+        ass_path=ass_path,
+        crop_zoom=0.58,
+        crop_x=0.3,
+        crop_y=0.0,
+    )
+    w_info = renderer.probe_video(w_path)
+    assert w_info.width == 1080 and w_info.height == 1920
+
 
 def test_no_forbidden_libraries_imported() -> None:
     """Guardrail: Strictly no moviepy or deprecated google-generativeai anywhere in src/ or app.py."""
@@ -385,8 +434,112 @@ def test_fastapi_server_bootstrap_and_health() -> None:
     assert "hardware" in payload
     assert "config" in payload
     assert "usage" in payload
+    assert "daily_limit" not in payload["usage"]
+    assert "total_tokens_today" in payload["usage"]
+    assert "requests_today" in payload["usage"]
     assert "recent_jobs" in payload
     assert payload["config"]["default_gemini_model"] == config.DEFAULT_GEMINI_MODEL
+
+
+def test_fastapi_clip_edit_preview_and_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "sample_video_abc123"
+    slug_dir.mkdir(parents=True)
+    clip_mp4 = slug_dir / "01_original_clip.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=540x960:d=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip_mp4),
+        ],
+        check=True,
+    )
+
+    manifest = {
+        "video_title": "Sample Video",
+        "video_url": "https://www.youtube.com/watch?v=abc123",
+        "video_duration": 120.0,
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Original Title",
+                "start_seconds": 10.0,
+                "end_seconds": 40.0,
+                "virality_score": 8,
+                "reason": "Original reason",
+                "file_path": str(clip_mp4),
+                "word_count": 20,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "crop_zoom": 1.0,
+                "crop_x": 0.0,
+                "crop_y": 0.0,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    client = TestClient(server.app)
+
+    # 1. Metadata-only edit (no re-render)
+    patch_resp = client.patch(
+        "/api/clips/sample_video_abc123/1",
+        json={
+            "clip_title": "Updated Viral Title",
+            "reason": "Updated punchy hook.",
+            "start_seconds": 10.0,
+            "end_seconds": 40.0,
+            "crop_zoom": 1.0,
+            "crop_x": 0.0,
+            "crop_y": 0.0,
+        },
+    )
+    assert patch_resp.status_code == 200
+    patch_body = patch_resp.json()
+    assert patch_body["rerendered"] is False
+    assert patch_body["clip"]["clip_title"] == "Updated Viral Title"
+    assert patch_body["clip"]["reason"] == "Updated punchy hook."
+
+    # 2. Preview frame endpoint
+    frame_resp = client.get("/api/clips/sample_video_abc123/1/frame")
+    assert frame_resp.status_code == 200
+    assert frame_resp.headers["content-type"].startswith("image/jpeg")
+    assert len(frame_resp.content) > 500
+
+    # 3. Delete clip endpoint (removes MP4 and cleans up empty folder)
+    del_resp = client.delete("/api/clips/sample_video_abc123/1")
+    assert del_resp.status_code == 200
+    assert not clip_mp4.exists()
+    assert not slug_dir.exists()
+    assert del_resp.json()["recent_jobs"] == []
+
 
 
 

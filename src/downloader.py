@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -77,8 +78,31 @@ def format_transcript_blocks(segments: list[TranscriptSegment]) -> str:
     return "\n".join(lines)
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove raw ANSI terminal color codes from yt-dlp error strings."""
+    return _ANSI_ESCAPE_RE.sub("", text).strip()
+
+
+def _detect_js_runtimes() -> dict[str, dict[str, str | None]]:
+    """Detect installed JS runtimes so yt-dlp can solve YouTube EJS challenges (prevents HTTP 403)."""
+    runtimes: dict[str, dict[str, str | None]] = {}
+    for runtime_name, binary in (
+        ("deno", "deno"),
+        ("node", "node"),
+        ("bun", "bun"),
+        ("quickjs", "qjs"),
+    ):
+        found = shutil.which(binary)
+        if found:
+            runtimes[runtime_name] = {"path": found}
+    return runtimes
+
+
 def _base_ydl_opts(cookies_path: Path | None = None) -> dict[str, Any]:
-    """Shared yt-dlp options with optional cookies.txt and detected FFmpeg path."""
+    """Shared yt-dlp options with JS challenge solving, optional cookies.txt, and detected FFmpeg."""
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -86,7 +110,11 @@ def _base_ydl_opts(cookies_path: Path | None = None) -> dict[str, Any]:
         "noplaylist": True,
         "retries": 3,
         "fragment_retries": 3,
+        "remote_components": ["ejs:github"],
     }
+    js_runtimes = _detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
     hw = detect_hardware()
     if hw.ffmpeg_path:
         opts["ffmpeg_location"] = str(Path(hw.ffmpeg_path).parent)
@@ -95,14 +123,24 @@ def _base_ydl_opts(cookies_path: Path | None = None) -> dict[str, Any]:
     return opts
 
 
+def _is_http_403_error(exc: Exception) -> bool:
+    msg = _strip_ansi(str(exc)).lower()
+    return "403" in msg or "forbidden" in msg
+
+
 def _wrap_yt_dlp_error(exc: Exception) -> RuntimeError:
-    """Provide actionable error guidance when YouTube blocks or fails download."""
-    msg = str(exc)
+    """Provide clean, ANSI-free, actionable error guidance when YouTube blocks or fails download."""
+    msg = _strip_ansi(str(exc))
     lower = msg.lower()
     if "sign in to confirm" in lower or "not a bot" in lower or "cookies" in lower:
         return RuntimeError(
             "YouTube requested bot verification for this video. "
             "Export a YouTube cookies.txt file from your browser and upload it in the sidebar, then retry."
+        )
+    if "403" in lower or "forbidden" in lower:
+        return RuntimeError(
+            "YouTube blocked the video stream (HTTP 403 Forbidden) even after automatic fallback retries. "
+            "Upload a fresh YouTube cookies.txt in the sidebar or update yt-dlp and try again."
         )
     if "private video" in lower or "members-only" in lower:
         return RuntimeError("This video is private or members-only and cannot be accessed.")
@@ -400,29 +438,47 @@ def download_audio_only(
     job_dir: Path,
     cookies_path: Path | None = None,
 ) -> Path:
-    """Stage 1 Fallback: Download audio-only (m4a/mp3) for Whisper transcription."""
+    """Stage 1 Fallback: Download audio-only (m4a/mp3) for Whisper transcription with 403 fallback."""
     audio_dir = job_dir / "audio_fallback"
     audio_dir.mkdir(parents=True, exist_ok=True)
 
-    opts = _base_ydl_opts(cookies_path)
-    opts.update(
-        {
-            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
-            "outtmpl": str(audio_dir / "source_audio.%(ext)s"),
-        }
-    )
+    strategies: list[dict[str, Any]] = [
+        {},
+        {"extractor_args": {"youtube": {"player_client": ["android_vr", "tv", "ios", "web"]}}},
+        {"extractor_args": {"youtube": {"player_client": ["android_vr", "mweb"]}}},
+    ]
 
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            prepared = Path(ydl.prepare_filename(info))
-            if prepared.exists():
-                return prepared
-    except Exception as exc:
-        raise _wrap_yt_dlp_error(exc) from exc
+    last_exc: Exception | None = None
+    for idx, extra_opts in enumerate(strategies):
+        opts = _base_ydl_opts(cookies_path)
+        opts.update(
+            {
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
+                "outtmpl": str(audio_dir / "source_audio.%(ext)s"),
+            }
+        )
+        opts.update(extra_opts)
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                if idx == 1:
+                    ydl.cache.remove()
+                info = ydl.extract_info(url, download=True)
+                prepared = Path(ydl.prepare_filename(info))
+                if prepared.exists():
+                    return prepared
+            break
+        except Exception as exc:
+            last_exc = exc
+            if _is_http_403_error(exc) and idx + 1 < len(strategies):
+                logger.warning("Audio download hit HTTP 403 (strategy %d); retrying with fallback client...", idx + 1)
+                continue
+            raise _wrap_yt_dlp_error(exc) from exc
 
     files = sorted(audio_dir.glob("source_audio.*"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not files:
+        if last_exc:
+            raise _wrap_yt_dlp_error(last_exc) from last_exc
         raise RuntimeError("Audio-only download finished but no audio file was found.")
     return files[0]
 
@@ -435,6 +491,9 @@ def download_source_video(
 ) -> Path:
     """
     Stage 3: Download source video up to 1080p MP4 (preferring H.264/AAC for fast NVENC/FFmpeg).
+
+    Uses installed JS runtimes (Node/Deno/Bun) to solve YouTube EJS challenges and automatically
+    falls back across alternate player clients + cache reset if YouTube returns HTTP 403.
     """
     job_dir.mkdir(parents=True, exist_ok=True)
     target_template = str(job_dir / "source_video.%(ext)s")
@@ -456,33 +515,70 @@ def download_source_video(
         elif status == "finished":
             progress_callback("Merging video and audio streams...")
 
-    opts = _base_ydl_opts(cookies_path)
-    opts.update(
-        {
-            "format": (
-                "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=1080]+bestaudio/"
-                "best[height<=1080]/best"
-            ),
-            "merge_output_format": "mp4",
-            "outtmpl": target_template,
-            "progress_hooks": [_hook],
-        }
+    preferred_format = (
+        "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=1080]+bestaudio/"
+        "best[height<=1080]/best"
     )
+    fallback_format = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            # yt-dlp may merge into .mp4 even if prepare_filename initially suggests .webm
-            expected_mp4 = job_dir / "source_video.mp4"
-            if expected_mp4.exists():
-                return expected_mp4
-            prepared = Path(ydl.prepare_filename(info))
-            if prepared.exists():
-                return prepared
-    except Exception as exc:
-        raise _wrap_yt_dlp_error(exc) from exc
+    strategies: list[tuple[str, dict[str, Any]]] = [
+        ("default (JS challenge solver)", {"format": preferred_format}),
+        (
+            "fallback clients (android_vr/tv/ios)",
+            {
+                "format": fallback_format,
+                "extractor_args": {"youtube": {"player_client": ["android_vr", "tv", "ios", "web"]}},
+            },
+        ),
+        (
+            "progressive fallback (android_vr/mweb)",
+            {
+                "format": "best[height<=1080]/best",
+                "extractor_args": {"youtube": {"player_client": ["android_vr", "mweb"]}},
+            },
+        ),
+    ]
+
+    last_exc: Exception | None = None
+    for idx, (label, extra_opts) in enumerate(strategies):
+        last_percent["val"] = -1
+        opts = _base_ydl_opts(cookies_path)
+        opts.update(
+            {
+                "merge_output_format": "mp4",
+                "outtmpl": target_template,
+                "progress_hooks": [_hook],
+            }
+        )
+        opts.update(extra_opts)
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                if idx == 1:
+                    ydl.cache.remove()
+                info = ydl.extract_info(url, download=True)
+                expected_mp4 = job_dir / "source_video.mp4"
+                if expected_mp4.exists():
+                    return expected_mp4
+                prepared = Path(ydl.prepare_filename(info))
+                if prepared.exists():
+                    return prepared
+            break
+        except Exception as exc:
+            last_exc = exc
+            if _is_http_403_error(exc) and idx + 1 < len(strategies):
+                next_label = strategies[idx + 1][0]
+                msg = f"YouTube returned HTTP 403 on {label}; retrying with {next_label}..."
+                logger.warning("%s (%s)", msg, _strip_ansi(str(exc)))
+                if progress_callback:
+                    progress_callback(msg)
+                # Clean any partial files before retrying
+                for part in job_dir.glob("source_video*.part"):
+                    part.unlink(missing_ok=True)
+                continue
+            raise _wrap_yt_dlp_error(exc) from exc
 
     candidates = [
         p
@@ -490,5 +586,7 @@ def download_source_video(
         if not p.name.endswith(".part")
     ]
     if not candidates:
+        if last_exc:
+            raise _wrap_yt_dlp_error(last_exc) from last_exc
         raise RuntimeError("Video download completed but output file was not found.")
     return candidates[0]

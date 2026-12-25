@@ -39,7 +39,10 @@ export interface AppConfig {
 export interface UsageStats {
   date: string;
   requests_today: number;
-  daily_limit: number;
+  prompt_tokens_today: number;
+  output_tokens_today: number;
+  total_tokens_today: number;
+  total_tokens_all_time: number;
   clips_generated_today: number;
   total_clips_generated: number;
   last_model_used: string;
@@ -63,6 +66,9 @@ export interface RenderedClip {
   word_count: number;
   encoder_used: string;
   whisper_device_used: string;
+  crop_zoom: number;
+  crop_x: number;
+  crop_y: number;
 }
 
 export interface ClipJobGroup {
@@ -70,6 +76,9 @@ export interface ClipJobGroup {
   output_folder: string;
   video_title: string;
   video_url: string;
+  video_duration: number;
+  caption_preset: string;
+  whisper_model: string;
   created_at: number;
   clips: RenderedClip[];
 }
