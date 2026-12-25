@@ -615,8 +615,10 @@ def test_desktop_bridge_save_clip_copies_mp4(tmp_path: Path, monkeypatch: pytest
 
     monkeypatch.setattr(desktop, "OUTPUT_DIR", fake_out)
     bridge = desktop.DesktopBridge()
-    bridge.window = FakeWindow()
+    bridge._window = FakeWindow()
 
+    # Ensure pywebview JS API introspector will NOT recurse into WinForms window objects
+    assert not hasattr(bridge, "window")
     res = bridge.save_clip("demo_video", "01_clip.mp4")
     assert res["saved"] is True
     assert dest_mp4.exists()

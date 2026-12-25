@@ -85,7 +85,8 @@ class DesktopBridge:
     """Native JS-to-Python bridge exposed to the pywebview window as `window.pywebview.api`."""
 
     def __init__(self) -> None:
-        self.window: Any = None
+        # Leading underscore prevents pywebview from recursively introspecting WinForms window objects
+        self._window: Any = None
 
     def _resolve_clip(self, video_slug: str, filename: str) -> Path | None:
         base = OUTPUT_DIR.resolve()
@@ -105,10 +106,10 @@ class DesktopBridge:
         downloads_dir = Path.home() / "Downloads"
         initial_dir = str(downloads_dir if downloads_dir.exists() else Path.home())
 
-        if self.window is None:
+        if self._window is None:
             return {"saved": False, "error": "Desktop window is not ready."}
 
-        result = self.window.create_file_dialog(
+        result = self._window.create_file_dialog(
             webview.FileDialog.SAVE,
             directory=initial_dir,
             save_filename=src.name,
@@ -230,7 +231,7 @@ def main() -> None:
         background_color="#FAF6E9",
         text_select=True,
     )
-    bridge.window = window
+    bridge._window = window
 
     if window is not None:
         def _on_closed() -> None:
