@@ -1,0 +1,96 @@
+export interface HardwareInfo {
+  ffmpeg_available: boolean;
+  ffmpeg_path: string | null;
+  ffmpeg_version: string | null;
+  nvenc_available: boolean;
+  video_encoder: "h264_nvenc" | "libx264";
+  encoder_badge: string;
+  whisper_device: "cuda" | "cpu";
+  whisper_compute_type: string;
+  whisper_badge: string;
+  gpu_name: string | null;
+  diagnostics: string[];
+  ffmpeg_install_hint: string;
+}
+
+export interface CaptionPresetInfo {
+  name: string;
+  description: string;
+  primary_color_hex: string;
+  highlight_color_hex: string;
+  uppercase: boolean;
+  active_word_highlight: boolean;
+}
+
+export interface AppConfig {
+  gemini_models: string[];
+  default_gemini_model: string;
+  whisper_models: string[];
+  default_whisper_model: string;
+  caption_presets: CaptionPresetInfo[];
+  default_caption_preset: string;
+  min_clip_count: number;
+  max_clip_count: number;
+  default_clip_count: number;
+  default_min_duration: number;
+  default_max_duration: number;
+}
+
+export interface UsageStats {
+  date: string;
+  requests_today: number;
+  daily_limit: number;
+  clips_generated_today: number;
+  total_clips_generated: number;
+  last_model_used: string;
+}
+
+export interface RenderedClip {
+  index: number;
+  clip_title: string;
+  start_seconds: number;
+  end_seconds: number;
+  start_label: string;
+  end_label: string;
+  virality_score: number;
+  reason: string;
+  file_path: string;
+  filename: string;
+  video_slug: string;
+  size_mb: number;
+  media_url: string;
+  download_url: string;
+  word_count: number;
+  encoder_used: string;
+  whisper_device_used: string;
+}
+
+export interface ClipJobGroup {
+  video_slug: string;
+  output_folder: string;
+  video_title: string;
+  video_url: string;
+  created_at: number;
+  clips: RenderedClip[];
+}
+
+export interface BootstrapResponse {
+  hardware: HardwareInfo;
+  config: AppConfig;
+  api_key_configured: boolean;
+  api_key_masked: string;
+  cookies_active: boolean;
+  temp_items_count: number;
+  usage: UsageStats;
+  recent_jobs: ClipJobGroup[];
+}
+
+export interface ActiveVideoMeta {
+  title: string;
+  duration: number;
+  duration_label: string;
+  thumbnail_url: string | null;
+  transcript_blocks: number;
+  transcript_source: string;
+  heatmap_peaks: number;
+}

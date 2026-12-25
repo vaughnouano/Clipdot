@@ -369,3 +369,24 @@ def test_streamlit_app_renders_cleanly_with_apptest() -> None:
     assert len(at.warning) >= 1
 
 
+def test_fastapi_server_bootstrap_and_health() -> None:
+    from fastapi.testclient import TestClient
+
+    import server
+
+    client = TestClient(server.app)
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+
+    boot = client.get("/api/bootstrap")
+    assert boot.status_code == 200
+    payload = boot.json()
+    assert "hardware" in payload
+    assert "config" in payload
+    assert "usage" in payload
+    assert "recent_jobs" in payload
+    assert payload["config"]["default_gemini_model"] == config.DEFAULT_GEMINI_MODEL
+
+
+
