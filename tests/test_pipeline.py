@@ -599,5 +599,30 @@ def test_fastapi_clip_edit_preview_and_delete(tmp_path: Path, monkeypatch: pytes
     assert del_resp.json()["recent_jobs"] == []
 
 
+def test_desktop_bridge_save_clip_copies_mp4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import desktop
+
+    fake_out = tmp_path / "output"
+    slug_dir = fake_out / "demo_video"
+    slug_dir.mkdir(parents=True)
+    src_mp4 = slug_dir / "01_clip.mp4"
+    src_mp4.write_bytes(b"mp4-binary-payload")
+    dest_mp4 = tmp_path / "saved" / "my_short.mp4"
+
+    class FakeWindow:
+        def create_file_dialog(self, *_args, **_kwargs):
+            return (str(dest_mp4),)
+
+    monkeypatch.setattr(desktop, "OUTPUT_DIR", fake_out)
+    bridge = desktop.DesktopBridge()
+    bridge.window = FakeWindow()
+
+    res = bridge.save_clip("demo_video", "01_clip.mp4")
+    assert res["saved"] is True
+    assert dest_mp4.exists()
+    assert dest_mp4.read_bytes() == b"mp4-binary-payload"
+
+
+
 
 
