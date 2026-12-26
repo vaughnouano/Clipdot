@@ -97,6 +97,8 @@ export interface RenderedClip {
   game_y: number;
   game_zoom: number;
   has_raw_workspace: boolean;
+  render_dirty?: boolean;
+  raw_video_url?: string | null;
 }
 
 export interface ClipJobGroup {

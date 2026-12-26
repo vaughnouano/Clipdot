@@ -833,12 +833,28 @@ def test_fastapi_fast_workspace_reuse_without_whisper(
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["rerendered"] is True
+    # Default framing edit must be INSTANT (zero FFmpeg re-render, zero Whisper, zero download!)
+    assert body["rerendered"] is False
+    assert body["instant_saved"] is True
     assert body["reused_workspace"] is True
     assert body["clip"]["layout_mode"] == "split"
     assert body["clip"]["has_raw_workspace"] is True
+    assert body["clip"]["render_dirty"] is True
+    assert body["clip"]["raw_video_url"].startswith("/api/clips/streamer_game_xyz999/1/raw")
 
-    out_info = renderer.probe_video(Path(body["clip"]["file_path"]))
+    # Live preview raw video endpoint serves the uncropped workspace clip
+    raw_resp = client.get("/api/clips/streamer_game_xyz999/1/raw")
+    assert raw_resp.status_code == 200
+    assert raw_resp.headers["content-type"].startswith("video/mp4")
+
+    # Export endpoint bakes the final 1080x1920 Split Screen MP4 on demand (still zero Whisper/download!)
+    exp_resp = client.post("/api/clips/streamer_game_xyz999/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    exp_body = exp_resp.json()
+    assert exp_body["baked"] is True
+    assert exp_body["clip"]["render_dirty"] is False
+
+    out_info = renderer.probe_video(Path(exp_body["clip"]["file_path"]))
     assert out_info.width == 1080 and out_info.height == 1920
 
 
