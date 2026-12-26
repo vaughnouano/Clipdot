@@ -239,8 +239,11 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
     stat = file_path.stat() if file_path.exists() else None
     size_bytes = stat.st_size if stat else 0
     mtime_tag = int(stat.st_mtime) if stat else 0
-    ws_dir = _clip_workspace_dir(OUTPUT_DIR / folder_name, int(clip.get("index", 0)))
-    has_raw_workspace = (ws_dir / "raw_clip.mp4").is_file()
+    clip_idx = int(clip.get("index", 0))
+    ws_dir = _clip_workspace_dir(OUTPUT_DIR / folder_name, clip_idx)
+    ws_raw = ws_dir / "raw_clip.mp4"
+    has_raw_workspace = ws_raw.is_file()
+    ws_mtime = int(ws_raw.stat().st_mtime) if has_raw_workspace else 0
     return {
         **clip,
         "layout_mode": str(clip.get("layout_mode") or DEFAULT_LAYOUT_MODE),
@@ -255,6 +258,12 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "game_y": float(clip.get("game_y", 0.0)),
         "game_zoom": float(clip.get("game_zoom", 1.1)),
         "has_raw_workspace": has_raw_workspace,
+        "render_dirty": bool(clip.get("render_dirty", False)),
+        "raw_video_url": (
+            f"/api/clips/{quote(folder_name)}/{clip_idx}/raw?v={ws_mtime}"
+            if has_raw_workspace
+            else None
+        ),
         "filename": filename,
         "video_slug": folder_name,
         "size_mb": round(size_bytes / (1024 * 1024), 2),
@@ -380,6 +389,7 @@ class StartJobRequest(BaseModel):
     game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
+    bake_now: bool = False
     clip_count: int = Field(default=DEFAULT_CLIP_COUNT, ge=MIN_CLIP_COUNT, le=MAX_CLIP_COUNT)
     min_duration: int = Field(default=DEFAULT_MIN_DURATION, ge=10, le=120)
     max_duration: int = Field(default=DEFAULT_MAX_DURATION, ge=15, le=180)
@@ -404,6 +414,7 @@ class UpdateClipRequest(BaseModel):
     game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
+    bake_now: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1130,14 +1141,151 @@ def api_clip_preview_frame(video_slug: str, clip_index: int, load_source: bool =
     return FileResponse(jpg_path, media_type="image/jpeg")
 
 
+@app.get("/api/clips/{video_slug}/{clip_index}/raw")
+def api_serve_raw_workspace_clip(video_slug: str, clip_index: int) -> FileResponse:
+    """Stream the uncropped raw_clip.mp4 for instant real-time non-destructive preview."""
+    folder = _resolve_output_folder(video_slug)
+    ws_raw = _clip_workspace_dir(folder, clip_index) / "raw_clip.mp4"
+    if not ws_raw.is_file():
+        raise HTTPException(status_code=404, detail="Uncropped workspace clip not found.")
+    return FileResponse(ws_raw, media_type="video/mp4")
+
+
 @app.post("/api/clips/{video_slug}/{clip_index}/cancel-edit")
 def api_cancel_clip_edit(video_slug: str, clip_index: int) -> dict[str, Any]:
-    """Cancel an in-flight clip re-render inside Edit Clip."""
+    """Cancel an in-flight clip re-render or export inside Edit Clip / Clip Card."""
     key = f"{video_slug}:{clip_index}"
     ev = _EDIT_CANCEL_EVENTS.get(key)
     if ev is not None:
         ev.set()
     return {"cancelled": ev is not None}
+
+
+def _bake_clip_from_workspace(
+    folder: Path,
+    video_slug: str,
+    clip_index: int,
+    data: dict[str, Any],
+    target: dict[str, Any],
+    cancel_ev: threading.Event,
+) -> tuple[Path, str, int, str]:
+    """Compose the final MP4 from saved .workspace/clip_XX/raw_clip.mp4 + words.json (zero AI)."""
+    ws_dir = _clip_workspace_dir(folder, clip_index)
+    ws_raw_clip = ws_dir / "raw_clip.mp4"
+    if not ws_raw_clip.is_file():
+        raise HTTPException(status_code=404, detail="Uncropped workspace clip not found for export.")
+
+    saved_words = _load_workspace_words(ws_dir)
+    caption_preset = str(data.get("caption_preset") or DEFAULT_CAPTION_PRESET)
+    whisper_model = str(data.get("whisper_model") or DEFAULT_WHISPER_MODEL)
+    whisper_device = str(target.get("whisper_device_used") or "cached")
+    if saved_words is None:
+        words, whisper_device = transcribe_clip_words(
+            clip_path=ws_raw_clip,
+            model_size=whisper_model,
+            cancel_event=cancel_ev,
+        )
+        _save_workspace_words(ws_dir, words)
+    else:
+        words = saved_words
+
+    edit_work_dir = TEMP_DIR / f"export_{uuid.uuid4().hex[:8]}"
+    edit_work_dir.mkdir(parents=True, exist_ok=True)
+    temp_render: Path | None = None
+    layout_mode = str(target.get("layout_mode") or DEFAULT_LAYOUT_MODE)
+
+    try:
+        ass_path: Path | None = None
+        if words and layout_mode != "uncropped":
+            ass_path = generate_ass_file(
+                words=words,
+                output_path=edit_work_dir / "captions.ass",
+                preset_name=caption_preset,
+            )
+
+        existing_file = Path(target.get("file_path", ""))
+        new_filename = f"{clip_index:02d}_{slugify(str(target.get('clip_title', 'clip')), max_len=40)}.mp4"
+        final_output = folder / new_filename
+        temp_render = folder / f".tmp_{uuid.uuid4().hex[:6]}_{new_filename}"
+
+        _rendered_path, encoder_used = render_vertical_clip(
+            raw_clip_path=ws_raw_clip,
+            output_path=temp_render,
+            ass_path=ass_path,
+            layout_mode=layout_mode,
+            crop_zoom=float(target.get("crop_zoom", 1.0)),
+            crop_x=float(target.get("crop_x", 0.0)),
+            crop_y=float(target.get("crop_y", 0.0)),
+            split_ratio=float(target.get("split_ratio", 0.36)),
+            face_x=float(target.get("face_x", 0.78)),
+            face_y=float(target.get("face_y", -0.75)),
+            face_zoom=float(target.get("face_zoom", 2.4)),
+            game_x=float(target.get("game_x", 0.0)),
+            game_y=float(target.get("game_y", 0.0)),
+            game_zoom=float(target.get("game_zoom", 1.1)),
+            cancel_event=cancel_ev,
+        )
+
+        temp_render.replace(final_output)
+        if existing_file.exists() and existing_file.resolve() != final_output.resolve():
+            existing_file.unlink(missing_ok=True)
+
+        return final_output, encoder_used, len(words), whisper_device
+    except JobCancelledError:
+        if temp_render and temp_render.exists():
+            temp_render.unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(edit_work_dir, ignore_errors=True)
+
+
+@app.post("/api/clips/{video_slug}/{clip_index}/export")
+def api_export_clip(video_slug: str, clip_index: int) -> dict[str, Any]:
+    """Bake a clip's live non-destructive framing + captions into its final MP4 for download."""
+    folder, manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    if not target.get("render_dirty", False) and Path(target.get("file_path", "")).is_file():
+        return {
+            "clip": _enrich_clip_dict(target, video_slug),
+            "baked": False,
+            "recent_jobs": _load_recent_jobs(),
+        }
+
+    hw = detect_hardware()
+    if not hw.ffmpeg_available:
+        raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
+
+    edit_key = f"{video_slug}:{clip_index}"
+    cancel_ev = threading.Event()
+    _EDIT_CANCEL_EVENTS[edit_key] = cancel_ev
+    try:
+        final_output, encoder_used, word_count, whisper_device = _bake_clip_from_workspace(
+            folder=folder,
+            video_slug=video_slug,
+            clip_index=clip_index,
+            data=data,
+            target=target,
+            cancel_ev=cancel_ev,
+        )
+        target["file_path"] = str(final_output)
+        target["encoder_used"] = encoder_used
+        target["word_count"] = word_count
+        target["whisper_device_used"] = whisper_device
+        target["render_dirty"] = False
+        manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {
+            "clip": _enrich_clip_dict(target, video_slug),
+            "baked": True,
+            "recent_jobs": _load_recent_jobs(),
+        }
+    except JobCancelledError as exc:
+        raise HTTPException(status_code=499, detail="Clip export cancelled.") from exc
+    finally:
+        _EDIT_CANCEL_EVENTS.pop(edit_key, None)
 
 
 @app.patch("/api/clips/{video_slug}/{clip_index}")
@@ -1146,8 +1294,9 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     Edit a clip's title, description, duration, layout mode (fill/split/wide/uncropped), and crop/layer framing.
 
     - Metadata-only edits save instantaneously.
-    - Layout/crop/split edits WITHOUT duration changes reuse the saved uncropped `.workspace/clip_XX/raw_clip.mp4`
-      and `words.json` (ZERO download, ZERO LLM, ZERO Whisper — just one fast FFmpeg compose pass!).
+    - Layout/crop/split edits WITHOUT duration changes save INSTANTLY (<10ms, ZERO FFmpeg re-render!)
+      when `.workspace/clip_XX/raw_clip.mp4` exists; the UI previews the live framing in real time
+      and FFmpeg only bakes the final MP4 when exported/downloaded (unless `bake_now=True`).
     - Duration changes re-cut & re-transcribe the clip and refresh `.workspace/clip_XX/`.
     """
     folder, manifest_path, data = _load_manifest_or_404(video_slug)
@@ -1173,7 +1322,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     old_gy = float(target.get("game_y", 0.0))
     old_gz = float(target.get("game_zoom", 1.1))
 
-    timing_changed = abs(payload.start_seconds - old_start) > 0.05 or abs(payload.end_seconds - old_end) > 0.05
+    timing_changed = abs(payload.start_seconds - old_start) > 0.1 or abs(payload.end_seconds - old_end) > 0.1
     visual_changed = (
         payload.layout_mode != old_mode
         or abs(payload.crop_zoom - old_zoom) > 0.005
@@ -1192,6 +1341,35 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     target["reason"] = payload.reason.strip()
     rerendered = False
     reused_workspace = False
+    instant_saved = False
+
+    ws_dir = _clip_workspace_dir(folder, clip_index)
+    ws_raw_clip = ws_dir / "raw_clip.mp4"
+
+    # INSTANT ZERO-RENDER PATH: framing/layout changed on a clip with saved raw workspace -> save metadata only!
+    if not timing_changed and visual_changed and not payload.bake_now and ws_raw_clip.is_file():
+        target["layout_mode"] = payload.layout_mode
+        target["crop_zoom"] = round(payload.crop_zoom, 3)
+        target["crop_x"] = round(payload.crop_x, 3)
+        target["crop_y"] = round(payload.crop_y, 3)
+        target["split_ratio"] = round(payload.split_ratio, 3)
+        target["face_x"] = round(payload.face_x, 3)
+        target["face_y"] = round(payload.face_y, 3)
+        target["face_zoom"] = round(payload.face_zoom, 3)
+        target["game_x"] = round(payload.game_x, 3)
+        target["game_y"] = round(payload.game_y, 3)
+        target["game_zoom"] = round(payload.game_zoom, 3)
+        target["render_dirty"] = True
+        reused_workspace = True
+        instant_saved = True
+        manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {
+            "clip": _enrich_clip_dict(target, video_slug),
+            "rerendered": False,
+            "reused_workspace": True,
+            "instant_saved": True,
+            "recent_jobs": _load_recent_jobs(),
+        }
 
     if timing_changed or visual_changed:
         hw = detect_hardware()
@@ -1202,9 +1380,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         cancel_ev = threading.Event()
         _EDIT_CANCEL_EVENTS[edit_key] = cancel_ev
 
-        ws_dir = _clip_workspace_dir(folder, clip_index)
         ws_dir.mkdir(parents=True, exist_ok=True)
-        ws_raw_clip = ws_dir / "raw_clip.mp4"
         saved_words = _load_workspace_words(ws_dir)
 
         edit_work_dir = TEMP_DIR / f"edit_{uuid.uuid4().hex[:8]}"
@@ -1310,6 +1486,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
             target["word_count"] = len(words)
             target["encoder_used"] = encoder_used
             target["whisper_device_used"] = whisper_device
+            target["render_dirty"] = False
             rerendered = True
         except JobCancelledError as exc:
             if temp_render and temp_render.exists():
@@ -1324,6 +1501,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         "clip": _enrich_clip_dict(target, video_slug),
         "rerendered": rerendered,
         "reused_workspace": reused_workspace,
+        "instant_saved": instant_saved,
         "recent_jobs": _load_recent_jobs(),
     }
 

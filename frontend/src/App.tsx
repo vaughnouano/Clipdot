@@ -279,6 +279,27 @@ export function App() {
     );
   }
 
+  async function handleExportClip(clip: RenderedClip): Promise<RenderedClip> {
+    const res = await fetch(
+      `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/export`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to export clip (${res.status})`);
+    }
+    const data = await res.json();
+    setBootstrap((prev) =>
+      prev
+        ? {
+            ...prev,
+            recent_jobs: data.recent_jobs,
+          }
+        : prev
+    );
+    return data.clip as RenderedClip;
+  }
+
   async function handleCancelJob() {
     if (!activeJobId) return;
     setIsCancelling(true);
@@ -693,6 +714,7 @@ export function App() {
                     clip={clip}
                     onEdit={setEditingClip}
                     onDelete={handleDeleteClip}
+                    onExport={handleExportClip}
                     disableActions={isRunning}
                   />
                 ))}

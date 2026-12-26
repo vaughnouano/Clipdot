@@ -99,8 +99,8 @@ export function ClipEditorDialog({
     if (!clip || !open) return;
     setTitle(clip.clip_title);
     setReason(clip.reason);
-    setStartSec(Number(clip.start_seconds.toFixed(1)));
-    setEndSec(Number(clip.end_seconds.toFixed(1)));
+    setStartSec(clip.start_seconds);
+    setEndSec(clip.end_seconds);
     setLayoutMode(clip.layout_mode || "fill");
     setCropZoom(Number((clip.crop_zoom ?? 1.0).toFixed(2)));
     setCropX(Number((clip.crop_x ?? 0.0).toFixed(2)));
@@ -126,7 +126,7 @@ export function ClipEditorDialog({
   const durationLen = Math.max(0, endSec - startSec);
 
   const timingChanged =
-    Math.abs(startSec - clip.start_seconds) > 0.05 || Math.abs(endSec - clip.end_seconds) > 0.05;
+    Math.abs(startSec - clip.start_seconds) > 0.1 || Math.abs(endSec - clip.end_seconds) > 0.1;
   const visualChanged =
     layoutMode !== (clip.layout_mode || "fill") ||
     Math.abs(cropZoom - (clip.crop_zoom ?? 1.0)) > 0.005 ||
@@ -752,14 +752,16 @@ export function ClipEditorDialog({
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
               <span className="text-[11.5px] text-muted-foreground">
                 {fastWorkspaceCompose
-                  ? "Fast compose — reuses saved raw clip & captions (no AI re-run)."
-                  : needsCompose
+                  ? "Instant save — updates live preview immediately (bakes MP4 on export)."
+                  : timingChanged
                     ? "Duration changed — will re-cut & re-render this clip."
-                    : "Metadata only — saves immediately."}
+                    : needsCompose
+                      ? "Will apply framing & re-render this clip."
+                      : "Metadata only — saves immediately."}
               </span>
 
               <div className="flex items-center gap-2 ml-auto">
-                {saving ? (
+                {saving && !fastWorkspaceCompose ? (
                   <Button
                     type="button"
                     variant="destructive"
@@ -770,7 +772,7 @@ export function ClipEditorDialog({
                     {cancellingEdit ? "Stopping..." : "Cancel Render"}
                   </Button>
                 ) : (
-                  <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                  <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
                     Cancel
                   </Button>
                 )}
@@ -778,12 +780,12 @@ export function ClipEditorDialog({
                   {saving ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      {fastWorkspaceCompose ? "Composing..." : needsCompose ? "Rendering..." : "Saving..."}
+                      {fastWorkspaceCompose ? "Saving..." : needsCompose ? "Rendering..." : "Saving..."}
                     </>
                   ) : fastWorkspaceCompose ? (
                     <>
                       <Zap className="h-3.5 w-3.5" />
-                      Apply Crop / Layout
+                      Save Framing
                     </>
                   ) : needsCompose ? (
                     <>

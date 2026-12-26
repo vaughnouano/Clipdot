@@ -364,8 +364,10 @@ def render_vertical_clip(
             )
             bg_chain = (
                 f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
-                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
-                f"gblur=sigma=26,eq=brightness=-0.08"
+                f"scale=180:320:flags=fast_bilinear,"
+                f"gblur=sigma=5,"
+                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,"
+                f"eq=brightness=-0.08"
             )
             overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
             post_chain = f",setsar=1,{ass_filter}" if ass_filter else ",setsar=1"
@@ -417,7 +419,7 @@ def render_vertical_clip(
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "veryfast",
+                    "superfast",
                     "-crf",
                     "21",
                     "-pix_fmt",
