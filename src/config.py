@@ -68,6 +68,14 @@ MAX_CLIP_COUNT: int = 5
 DEFAULT_MIN_DURATION: int = 30
 DEFAULT_MAX_DURATION: int = 60
 
+# Video layout modes (9:16 fill, streamer+gameplay split screen, wide blur, uncropped 16:9 draft)
+LAYOUT_MODES: tuple[str, ...] = ("fill", "split", "wide", "uncropped")
+DEFAULT_LAYOUT_MODE: str = "fill"
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when the user explicitly cancels an active generation or edit task."""
+
 # Render output geometry (9:16 Full HD vertical)
 OUTPUT_WIDTH: int = 1080
 OUTPUT_HEIGHT: int = 1920

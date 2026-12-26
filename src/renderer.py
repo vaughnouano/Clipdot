@@ -1,10 +1,12 @@
-"""Stage 3 (cut) & Stage 6 (9:16 crop + .ass burn + NVENC/libx264 encode) via native FFmpeg."""
+"""Stage 3 (cut) & Stage 6 (9:16 fill / split-screen / wide-blur / uncropped draft + .ass burn) via native FFmpeg."""
 
 from __future__ import annotations
 
 import json
 import logging
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from src.config import (
     OUTPUT_HEIGHT,
     OUTPUT_WIDTH,
     SUBPROCESS_FLAGS,
+    JobCancelledError,
     detect_hardware,
 )
 
@@ -78,19 +81,65 @@ def probe_video(video_path: Path) -> MediaProbeInfo:
     )
 
 
-def _run_ffmpeg(cmd: list[str], cwd: Path | None = None) -> None:
-    """Run an FFmpeg subprocess and raise a clean RuntimeError with stderr on failure."""
+def _run_ffmpeg(
+    cmd: list[str],
+    cwd: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Run an FFmpeg subprocess with instant cancellation support via Popen."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
+
     logger.debug("Running FFmpeg (cwd=%s): %s", cwd, " ".join(cmd))
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
-        capture_output=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
-        check=False,
         creationflags=SUBPROCESS_FLAGS,
     )
+
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for line in proc.stderr:
+                stderr_chunks.append(line)
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=_drain_stderr, daemon=True)
+    reader.start()
+
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info("Cancelling active FFmpeg process (PID %s)...", proc.pid)
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                raise JobCancelledError("Cancelled by user.")
+            time.sleep(0.1)
+    finally:
+        reader.join(timeout=1.5)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
     if proc.returncode != 0:
-        tail = "\n".join((proc.stderr or "").strip().splitlines()[-12:])
+        stderr_text = "".join(stderr_chunks).strip()
+        tail = "\n".join(stderr_text.splitlines()[-12:])
         raise RuntimeError(f"FFmpeg failed (exit {proc.returncode}):\n{tail}")
 
 
@@ -100,6 +149,7 @@ def cut_raw_clip(
     start_seconds: float,
     end_seconds: float,
     use_nvenc: bool | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """
     Stage 3: Cut a frame-accurate raw clip `[start_seconds, end_seconds]` from source_video.
@@ -114,7 +164,6 @@ def cut_raw_clip(
     duration = max(0.5, float(end_seconds) - float(start_seconds))
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Fast seek to 2s before target, then frame-accurate seek across the small delta
     fast_seek = max(0.0, float(start_seconds) - 2.0)
     accurate_delta = max(0.0, float(start_seconds) - fast_seek)
 
@@ -150,6 +199,8 @@ def cut_raw_clip(
                 "192k",
                 "-avoid_negative_ts",
                 "make_zero",
+                "-movflags",
+                "+faststart",
                 str(output_path),
             ]
         )
@@ -157,13 +208,38 @@ def cut_raw_clip(
 
     if try_nvenc:
         try:
-            _run_ffmpeg(_build_cut_cmd("h264_nvenc"))
+            _run_ffmpeg(_build_cut_cmd("h264_nvenc"), cancel_event=cancel_event)
             return output_path
+        except JobCancelledError:
+            output_path.unlink(missing_ok=True)
+            raise
         except RuntimeError as exc:
             logger.warning("NVENC raw clip cut failed (%s); falling back to libx264.", exc)
 
-    _run_ffmpeg(_build_cut_cmd("libx264"))
+    try:
+        _run_ffmpeg(_build_cut_cmd("libx264"), cancel_event=cancel_event)
+    except JobCancelledError:
+        output_path.unlink(missing_ok=True)
+        raise
     return output_path
+
+
+def _pane_crop_expr(target_w: int, target_h: int, zoom: float, pan_x: float, pan_y: float) -> str:
+    """Build a safe aspect-matched crop + lanczos scale filter chain for a vertical pane."""
+    ar = target_w / max(1, target_h)
+    inv_ar = target_h / max(1, target_w)
+    z = max(1.0, min(4.5, float(zoom)))
+    xf = 0.5 + 0.5 * max(-1.0, min(1.0, float(pan_x)))
+    yf = 0.5 + 0.5 * max(-1.0, min(1.0, float(pan_y)))
+
+    crop_w = f"min(iw,ih*{ar:.6f})/{z:.4f}"
+    crop_h = f"min(ih,iw*{inv_ar:.6f})/{z:.4f}"
+    return (
+        f"crop='{crop_w}':'{crop_h}':"
+        f"'max(0,min(iw-out_w,(iw-out_w)*{xf:.4f}))':"
+        f"'max(0,min(ih-out_h,(ih-out_h)*{yf:.4f}))',"
+        f"scale={target_w}:{target_h}:flags=lanczos,setsar=1"
+    )
 
 
 def render_vertical_clip(
@@ -171,24 +247,30 @@ def render_vertical_clip(
     output_path: Path,
     ass_path: Path | None = None,
     use_nvenc: bool | None = None,
+    layout_mode: str = "fill",
     crop_zoom: float = 1.0,
     crop_x: float = 0.0,
     crop_y: float = 0.0,
+    split_ratio: float = 0.36,
+    face_x: float = 0.78,
+    face_y: float = -0.75,
+    face_zoom: float = 2.4,
+    game_x: float = 0.0,
+    game_y: float = 0.0,
+    game_zoom: float = 1.1,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[Path, str]:
     """
-    Stage 6: Single-pass 9:16 crop (1080x1920) + .ass subtitle burn + NVENC/libx264 encode.
+    Stage 6: Single-pass video composition + .ass subtitle burn + NVENC/libx264 encode.
 
-    Supports interactive crop customization:
-    - `crop_zoom` == 1.0 (default): standard full-height 9:16 center crop.
-    - `crop_zoom` > 1.0 (up to 2.2): tighter zoom into the frame, panned by `crop_x` / `crop_y` in [-1, 1].
-    - `crop_zoom` < 1.0 (down to 0.55): pulls back to show more horizontal width over a blurred
-      9:16 background of the same video.
+    Supported `layout_mode` values:
+    - `"fill"`: Standard 9:16 crop (1.0x) or tighter zoom (>1.0x) with X/Y pan.
+    - `"wide"`: Less-cropped widescreen framing (<1.0x) over a blurred 9:16 backdrop.
+    - `"split"`: Stacked 2-layer Streamer Facecam (top) + Gameplay (bottom) 9:16 layout.
+    - `"uncropped"`: Instant stream-copy keeping original 16:9 ratio as an editable draft.
 
     Uses the bulletproof Windows guardrail: runs FFmpeg with `cwd` set to the `.ass`
-    clip temp folder and references the subtitle by relative filename (`ass=captions.ass`)
-    to avoid drive-letter colon and backslash filter escaping errors.
-
-    Returns (output_path, actual_encoder_used).
+    clip temp folder and references the subtitle by relative filename (`ass=captions.ass`).
     """
     ffmpeg = _require_ffmpeg()
     if not raw_clip_path.exists():
@@ -198,62 +280,101 @@ def render_vertical_clip(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     raw_clip_abs = raw_clip_path.resolve()
 
-    zoom = max(0.55, min(2.2, float(crop_zoom)))
-    pan_x = max(-1.0, min(1.0, float(crop_x)))
-    pan_y = max(-1.0, min(1.0, float(crop_y)))
-    x_factor = 0.5 + 0.5 * pan_x
-    y_factor = 0.5 + 0.5 * pan_y
+    mode = (layout_mode or "fill").strip().lower()
+
+    # Fast uncropped draft mode: instant remux without vertical re-encoding
+    if mode == "uncropped":
+        copy_cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(raw_clip_abs),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+        try:
+            _run_ffmpeg(copy_cmd, cancel_event=cancel_event)
+        except JobCancelledError:
+            output_path.unlink(missing_ok=True)
+            raise
+        logger.info("Saved uncropped 16:9 draft clip: %s", output_path.name)
+        return output_path, "copy (draft)"
 
     work_dir: Path | None = None
     ass_filter: str | None = None
     if ass_path and ass_path.exists() and ass_path.stat().st_size > 0:
         ass_abs = ass_path.resolve()
         work_dir = ass_abs.parent
-        # Relative filename with cwd=work_dir avoids Windows `C:\...` colon escaping bugs
         ass_filter = f"ass={ass_abs.name}"
 
-    use_blur_backdrop = zoom < 0.995
     vf_filter: str | None = None
     filter_complex: str | None = None
 
-    if not use_blur_backdrop:
-        # Standard 9:16 crop (1.0x) or tighter zoom (>1.0x) with pan_x / pan_y
-        crop_w = f"min(iw,ih*9/16)/{zoom:.4f}"
-        crop_h = f"min(ih,iw*16/9)/{zoom:.4f}"
-        crop_expr = (
-            f"crop='{crop_w}':'{crop_h}':"
-            f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':"
-            f"'max(0,min(ih-out_h,(ih-out_h)*{y_factor:.4f}))'"
-        )
-        vf_parts: list[str] = [
-            crop_expr,
-            f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos",
-            "setsar=1",
-        ]
-        if ass_filter:
-            vf_parts.append(ass_filter)
-        vf_filter = ",".join(vf_parts)
-    else:
-        # Less-cropped wider framing (<1.0x) composited cleanly over blurred 9:16 backdrop
-        fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
-        fg_crop = (
-            f"crop='{fg_w}':ih:"
-            f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
-            f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
-        )
-        bg_chain = (
-            f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
-            f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
-            f"gblur=sigma=26,eq=brightness=-0.08"
-        )
-        overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
-        post_chain = f",setsar=1,{ass_filter}" if ass_filter else ",setsar=1"
+    if mode == "split":
+        ratio = max(0.24, min(0.56, float(split_ratio)))
+        top_h = max(320, int(round((OUTPUT_HEIGHT * ratio) / 2.0)) * 2)
+        bot_h = OUTPUT_HEIGHT - top_h
+        top_chain = _pane_crop_expr(OUTPUT_WIDTH, top_h, face_zoom, face_x, face_y)
+        bot_chain = _pane_crop_expr(OUTPUT_WIDTH, bot_h, game_zoom, game_x, game_y)
+        post_chain = f",{ass_filter}" if ass_filter else ""
         filter_complex = (
-            f"[0:v]split=2[bgsrc][fgsrc];"
-            f"[bgsrc]{bg_chain}[bg];"
-            f"[fgsrc]{fg_crop}[fg];"
-            f"[bg][fg]overlay=(W-w)/2:'{overlay_y}'{post_chain}[outv]"
+            f"[0:v]split=2[facesrc][gamesrc];"
+            f"[facesrc]{top_chain}[top];"
+            f"[gamesrc]{bot_chain}[bot];"
+            f"[top][bot]vstack=inputs=2,setsar=1{post_chain}[outv]"
         )
+    else:
+        zoom = max(0.55, min(2.2, float(crop_zoom)))
+        if mode == "wide" and zoom >= 0.995:
+            zoom = 0.58
+        pan_x = max(-1.0, min(1.0, float(crop_x)))
+        pan_y = max(-1.0, min(1.0, float(crop_y)))
+        x_factor = 0.5 + 0.5 * pan_x
+        y_factor = 0.5 + 0.5 * pan_y
+
+        use_blur_backdrop = mode == "wide" or zoom < 0.995
+        if not use_blur_backdrop:
+            crop_w = f"min(iw,ih*9/16)/{zoom:.4f}"
+            crop_h = f"min(ih,iw*16/9)/{zoom:.4f}"
+            crop_expr = (
+                f"crop='{crop_w}':'{crop_h}':"
+                f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':"
+                f"'max(0,min(ih-out_h,(ih-out_h)*{y_factor:.4f}))'"
+            )
+            vf_parts: list[str] = [
+                crop_expr,
+                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos",
+                "setsar=1",
+            ]
+            if ass_filter:
+                vf_parts.append(ass_filter)
+            vf_filter = ",".join(vf_parts)
+        else:
+            fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
+            fg_crop = (
+                f"crop='{fg_w}':ih:"
+                f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
+                f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
+            )
+            bg_chain = (
+                f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
+                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
+                f"gblur=sigma=26,eq=brightness=-0.08"
+            )
+            overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
+            post_chain = f",setsar=1,{ass_filter}" if ass_filter else ",setsar=1"
+            filter_complex = (
+                f"[0:v]split=2[bgsrc][fgsrc];"
+                f"[bgsrc]{bg_chain}[bg];"
+                f"[fgsrc]{fg_crop}[fg];"
+                f"[bg][fg]overlay=(W-w)/2:'{overlay_y}'{post_chain}[outv]"
+            )
 
     hw = detect_hardware()
     try_nvenc = hw.nvenc_available if use_nvenc is None else use_nvenc
@@ -321,14 +442,21 @@ def render_vertical_clip(
 
     if try_nvenc:
         try:
-            _run_ffmpeg(_build_render_cmd("h264_nvenc"), cwd=work_dir)
-            logger.info("Rendered 9:16 clip with h264_nvenc: %s", output_path.name)
+            _run_ffmpeg(_build_render_cmd("h264_nvenc"), cwd=work_dir, cancel_event=cancel_event)
+            logger.info("Rendered %s clip with h264_nvenc: %s", mode, output_path.name)
             return output_path, "h264_nvenc"
+        except JobCancelledError:
+            output_path.unlink(missing_ok=True)
+            raise
         except RuntimeError as exc:
             logger.warning("NVENC render failed (%s); falling back to libx264.", exc)
 
-    _run_ffmpeg(_build_render_cmd("libx264"), cwd=work_dir)
-    logger.info("Rendered 9:16 clip with libx264: %s", output_path.name)
+    try:
+        _run_ffmpeg(_build_render_cmd("libx264"), cwd=work_dir, cancel_event=cancel_event)
+    except JobCancelledError:
+        output_path.unlink(missing_ok=True)
+        raise
+    logger.info("Rendered %s clip with libx264: %s", mode, output_path.name)
     return output_path, "libx264"
 
 

@@ -441,7 +441,7 @@ def test_transcriber_cuda_runtime_error_falls_back_to_cpu(
 
     attempted_devices: list[str] = []
 
-    def fake_run(audio_array, model_size, device, compute_type, vad_filter=True):
+    def fake_run(audio_array, model_size, device, compute_type, vad_filter=True, cancel_event=None):
         attempted_devices.append(device)
         if device == "cuda":
             raise RuntimeError("Could not locate cudnn_ops64_9.dll")
@@ -615,12 +615,344 @@ def test_desktop_bridge_save_clip_copies_mp4(tmp_path: Path, monkeypatch: pytest
 
     monkeypatch.setattr(desktop, "OUTPUT_DIR", fake_out)
     bridge = desktop.DesktopBridge()
-    bridge.window = FakeWindow()
+    bridge._window = FakeWindow()
 
+    # Ensure pywebview JS API introspector will NOT recurse into WinForms window objects
+    assert not hasattr(bridge, "window")
     res = bridge.save_clip("demo_video", "01_clip.mp4")
     assert res["saved"] is True
     assert dest_mp4.exists()
     assert dest_mp4.read_bytes() == b"mp4-binary-payload"
+
+
+def test_renderer_split_screen_and_uncropped_draft_and_cancel(tmp_path: Path) -> None:
+    """Verify split-screen 9:16 layout, uncropped 16:9 draft copy, and instant FFmpeg cancellation."""
+    import subprocess
+    import threading
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    raw_clip = tmp_path / "raw_16x9.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+
+    words = [
+        transcriber.WordTimestamp("Split", 0.2, 0.8),
+        transcriber.WordTimestamp("screen!", 0.85, 1.6),
+    ]
+    ass_path = subtitles.generate_ass_file(words, tmp_path / "captions.ass")
+
+    # 1. Split-screen (top facecam + bottom gameplay) -> 1080x1920
+    split_mp4 = tmp_path / "split_short.mp4"
+    s_path, s_enc = renderer.render_vertical_clip(
+        raw_clip_path=raw_clip,
+        output_path=split_mp4,
+        ass_path=ass_path,
+        layout_mode="split",
+        split_ratio=0.38,
+        face_x=0.75,
+        face_y=-0.75,
+        face_zoom=2.4,
+        game_x=0.0,
+        game_y=0.0,
+        game_zoom=1.1,
+    )
+    assert s_path.exists()
+    assert s_enc in ("h264_nvenc", "libx264")
+    s_info = renderer.probe_video(s_path)
+    assert s_info.width == 1080 and s_info.height == 1920
+
+    # 2. Uncropped draft -> fast stream copy preserving 1280x720 16:9 ratio
+    draft_mp4 = tmp_path / "draft_16x9.mp4"
+    d_path, d_enc = renderer.render_vertical_clip(
+        raw_clip_path=raw_clip,
+        output_path=draft_mp4,
+        ass_path=ass_path,
+        layout_mode="uncropped",
+    )
+    assert d_path.exists()
+    assert d_enc == "copy (draft)"
+    d_info = renderer.probe_video(d_path)
+    assert d_info.width == 1280 and d_info.height == 720
+
+    # 3. Pre-set cancel_event stops FFmpeg immediately with JobCancelledError
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(config.JobCancelledError):
+        renderer.render_vertical_clip(
+            raw_clip_path=raw_clip,
+            output_path=tmp_path / "should_not_exist.mp4",
+            layout_mode="fill",
+            cancel_event=cancel_ev,
+        )
+
+
+def test_fastapi_fast_workspace_reuse_without_whisper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing layout/crop on a clip with saved .workspace/ must NOT re-run Whisper or download."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "streamer_game_xyz999"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    draft_mp4 = slug_dir / "01_clutch_moment.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    draft_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Clutch!", "start": 0.2, "end": 0.9, "probability": 0.99}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Streamer Clutch",
+        "video_url": "https://www.youtube.com/watch?v=xyz999",
+        "video_duration": 180.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Clutch Moment",
+                "start_seconds": 15.0,
+                "end_seconds": 45.0,
+                "virality_score": 9,
+                "reason": "Insane final round.",
+                "file_path": str(draft_mp4),
+                "word_count": 1,
+                "encoder_used": "copy (draft)",
+                "whisper_device_used": "cpu",
+                "layout_mode": "uncropped",
+                "crop_zoom": 1.0,
+                "crop_x": 0.0,
+                "crop_y": 0.0,
+                "split_ratio": 0.36,
+                "face_x": 0.78,
+                "face_y": -0.75,
+                "face_zoom": 2.4,
+                "game_x": 0.0,
+                "game_y": 0.0,
+                "game_zoom": 1.1,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("Should reuse saved .workspace/ without re-downloading or re-running Whisper!")
+
+    monkeypatch.setattr(server, "transcribe_clip_words", _forbidden)
+    monkeypatch.setattr(server, "_ensure_source_video_cached", _forbidden)
+
+    client = TestClient(server.app)
+    resp = client.patch(
+        "/api/clips/streamer_game_xyz999/1",
+        json={
+            "clip_title": "Clutch Moment",
+            "reason": "Insane final round.",
+            "start_seconds": 15.0,
+            "end_seconds": 45.0,
+            "layout_mode": "split",
+            "crop_zoom": 1.0,
+            "crop_x": 0.0,
+            "crop_y": 0.0,
+            "split_ratio": 0.40,
+            "face_x": -0.78,
+            "face_y": -0.75,
+            "face_zoom": 2.5,
+            "game_x": 0.0,
+            "game_y": 0.0,
+            "game_zoom": 1.15,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["rerendered"] is True
+    assert body["reused_workspace"] is True
+    assert body["clip"]["layout_mode"] == "split"
+    assert body["clip"]["has_raw_workspace"] is True
+
+    out_info = renderer.probe_video(Path(body["clip"]["file_path"]))
+    assert out_info.width == 1080 and out_info.height == 1920
+
+
+def test_viral_finder_ollama_qwen3_disables_thinking_and_dynamic_ctx() -> None:
+    """Verify qwen3 models disable thinking tokens, cap num_predict, and size num_ctx dynamically."""
+    sent_payloads: list[dict] = []
+
+    def fake_post(_url, json=None, timeout=None):
+        sent_payloads.append(dict(json or {}))
+        resp = MagicMock()
+        # Simulate HTTP 400 on first call (older Ollama) to also test fallback cleanly
+        if len(sent_payloads) == 1:
+            resp.status_code = 400
+            resp.text = "unknown field think"
+            return resp
+        resp.status_code = 200
+        resp.json.return_value = {
+            "message": {
+                "content": (
+                    '{"clips": [{"clip_title": "Qwen3 Pick", "start_seconds": 5.0, '
+                    '"end_seconds": 42.0, "virality_score": 9, '
+                    '"reason": "Fast non-thinking structured selection."}]}'
+                )
+            },
+            "prompt_eval_count": 800,
+            "eval_count": 70,
+        }
+        return resp
+
+    with patch.object(viral_finder.requests, "post", side_effect=fake_post):
+        clips = viral_finder.find_viral_clips_ollama(
+            title="MMA Test",
+            duration_seconds=300.0,
+            transcript_text="[00:05] Does MMA actually work in a street fight?",
+            model="qwen3:1.7b",
+            clip_count=1,
+        )
+
+    assert len(clips) == 1
+    assert clips[0].clip_title == "Qwen3 Pick"
+    assert len(sent_payloads) == 2
+    assert sent_payloads[0]["think"] is False
+    assert sent_payloads[0]["options"]["num_predict"] == 1024
+    assert sent_payloads[0]["options"]["num_ctx"] == 4096
+    assert "think" not in sent_payloads[1]
+
+
+def test_local_video_metadata_loader_and_sidecar_captions(tmp_path: Path) -> None:
+    """Verify Stage 1 local file ingestion prep probes local MP4 + optional .srt captions."""
+    import subprocess
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    local_mp4 = tmp_path / "my_stream_highlight.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:d=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(local_mp4),
+        ],
+        check=True,
+    )
+    local_mp4.with_suffix(".srt").write_text(
+        "1\n00:00:00,500 --> 00:00:03,000\nWelcome to this local clip test!\n",
+        encoding="utf-8",
+    )
+
+    meta = downloader.load_local_video_metadata(local_mp4, tmp_path / "job")
+    assert meta.title == "my stream highlight"
+    assert 3.5 <= meta.duration <= 4.5
+    assert meta.transcript_source == "local_sidecar"
+    assert "Welcome to this local clip test!" in meta.transcript_text
+
+
+def test_fastapi_cancel_job_endpoint() -> None:
+    from fastapi.testclient import TestClient
+
+    import server
+
+    job = server.PipelineJob(job_id="canceltest1")
+    server._JOBS[job.job_id] = job
+    try:
+        client = TestClient(server.app)
+        resp = client.post(f"/api/jobs/{job.job_id}/cancel")
+        assert resp.status_code == 200
+        assert resp.json()["cancelling"] is True
+        assert job.cancel_event.is_set() is True
+    finally:
+        server._JOBS.pop(job.job_id, None)
+
+
+def test_desktop_titlebar_colorref_and_bridge_theme_sync() -> None:
+    import desktop
+
+    assert desktop._hex_to_colorref("#FAF6E9") == 0x00E9F6FA
+    assert desktop._hex_to_colorref("#181715") == 0x00151718
+    bridge = desktop.DesktopBridge()
+    res = bridge.set_titlebar_theme("dark")
+    assert res == {"applied": False, "mode": "dark"}
+
 
 
 

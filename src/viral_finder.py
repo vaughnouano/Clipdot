@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -23,6 +24,7 @@ from src.config import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     GEMINI_MODELS,
+    JobCancelledError,
 )
 from src.downloader import HeatmapPeak, TranscriptSegment, format_mmss
 
@@ -233,6 +235,19 @@ def _sanitize_clips(
     return valid[:clip_count]
 
 
+def _sleep_cancelable(seconds: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(timeout=seconds):
+        raise JobCancelledError("Cancelled by user.")
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
+
+
 def find_viral_clips(
     api_key: str,
     title: str,
@@ -248,6 +263,7 @@ def find_viral_clips(
     fallback_models: tuple[str, ...] | None = None,
     status_callback: Callable[[str], None] | None = None,
     usage_callback: Callable[[GeminiUsageMetadata], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[ViralClip]:
     """
     Stage 2: Send transcript + heatmap peaks to Gemini and return validated ViralClip objects.
@@ -287,6 +303,7 @@ def find_viral_clips(
     for model_idx, current_model in enumerate(model_chain):
         has_next_model = model_idx + 1 < len(model_chain)
         for attempt in range(max_retries + 1):
+            _check_cancelled(cancel_event)
             try:
                 logger.info(
                     "Requesting viral highlights from %s (attempt %d/%d)",
@@ -299,6 +316,7 @@ def find_viral_clips(
                     contents=prompt,
                     config=config,
                 )
+                _check_cancelled(cancel_event)
 
                 parsed: ViralHighlightsResponse | None = None
                 if getattr(response, "parsed", None) is not None:
@@ -343,7 +361,7 @@ def find_viral_clips(
                     logger.warning("%s (%s)", msg, exc)
                     if status_callback:
                         status_callback(msg)
-                    time.sleep(delay)
+                    _sleep_cancelable(delay, cancel_event)
                     continue
 
                 if is_transient and has_next_model:
@@ -397,6 +415,21 @@ def _extract_json_block(raw_text: str) -> str:
     return text
 
 
+def _is_thinking_ollama_model(model_name: str) -> bool:
+    """Detect reasoning/thinking local model families (e.g., qwen3, deepseek-r1) that need think=False for JSON."""
+    lower = model_name.lower()
+    return any(tok in lower for tok in ("qwen3", "deepseek-r1", "qwq", "gpt-oss", "thinking"))
+
+
+def _compute_dynamic_num_ctx(prompt_text: str) -> int:
+    """Size Ollama KV-cache cleanly to the transcript so 1.7B-4B models stay inside 4GB VRAM."""
+    estimated_tokens = (len(prompt_text) // 3) + 1600
+    for bucket in (4096, 6144, 8192, 12288):
+        if estimated_tokens <= bucket:
+            return bucket
+    return 12288
+
+
 def find_viral_clips_ollama(
     title: str,
     duration_seconds: float,
@@ -409,12 +442,15 @@ def find_viral_clips_ollama(
     max_duration: int = DEFAULT_MAX_DURATION,
     status_callback: Callable[[str], None] | None = None,
     usage_callback: Callable[[GeminiUsageMetadata], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[ViralClip]:
     """
     Stage 2 (Local AI): Select viral highlights using a local Ollama model with strict JSON schema.
 
-    Completely offline and free of cloud API rate limits.
+    Disables thinking tokens for reasoning models (e.g., qwen3 / deepseek-r1), caps output length,
+    and sizes num_ctx dynamically to fit 4GB+ GPUs cleanly.
     """
+    _check_cancelled(cancel_event)
     if not transcript_text.strip():
         raise ValueError("Transcript is empty; cannot analyze viral moments.")
 
@@ -434,10 +470,13 @@ def find_viral_clips_ollama(
         "(an array of objects with clip_title, start_seconds, end_seconds, virality_score, reason)."
     )
 
+    dynamic_ctx = _compute_dynamic_num_ctx(prompt)
+    disable_think = _is_thinking_ollama_model(model)
     if status_callback:
-        status_callback(f"Running local AI analysis with Ollama ({model})...")
+        mode_note = f"ctx={dynamic_ctx}" + (", fast/no-think" if disable_think else "")
+        status_callback(f"Running local AI analysis with Ollama ({model}, {mode_note})...")
 
-    payload = {
+    payload: dict[str, object] = {
         "model": model,
         "messages": [
             {
@@ -453,12 +492,41 @@ def find_viral_clips_ollama(
         "format": ViralHighlightsResponse.model_json_schema(),
         "options": {
             "temperature": 0.3,
-            "num_ctx": 16384,
+            "num_ctx": dynamic_ctx,
+            "num_predict": 1024,
         },
     }
+    if disable_think:
+        payload["think"] = False
+
+    def _send_request(req_payload: dict[str, object]) -> requests.Response:
+        # Run HTTP request in a daemon thread so cancel_event can abort waiting immediately
+        result_box: dict[str, object] = {}
+
+        def _do_post() -> None:
+            try:
+                result_box["resp"] = requests.post(f"{target_url}/api/chat", json=req_payload, timeout=300)
+            except Exception as err:
+                result_box["err"] = err
+
+        t = threading.Thread(target=_do_post, daemon=True)
+        t.start()
+        while t.is_alive():
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user.")
+            t.join(timeout=0.15)
+        if "err" in result_box:
+            raise result_box["err"]  # type: ignore[misc]
+        return result_box["resp"]  # type: ignore[return-value]
 
     try:
-        resp = requests.post(f"{target_url}/api/chat", json=payload, timeout=300)
+        resp = _send_request(payload)
+        # Fallback if an older Ollama server rejects the `think` top-level parameter with HTTP 400
+        if resp.status_code == 400 and "think" in payload:
+            fallback_payload = {k: v for k, v in payload.items() if k != "think"}
+            resp = _send_request(fallback_payload)
+    except JobCancelledError:
+        raise
     except requests.ConnectionError as exc:
         raise RuntimeError(
             f"Could not connect to local Ollama at {target_url}. "
@@ -466,8 +534,10 @@ def find_viral_clips_ollama(
         ) from exc
     except requests.Timeout as exc:
         raise RuntimeError(
-            f"Local Ollama model '{model}' timed out. Try a smaller model like qwen2.5:3b or Offline Smart mode."
+            f"Local Ollama model '{model}' timed out. Try a faster model like qwen3:1.7b / llama3.2:3b or Offline Smart mode."
         ) from exc
+
+    _check_cancelled(cancel_event)
 
     if resp.status_code == 404:
         raise RuntimeError(

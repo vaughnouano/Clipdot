@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import logging
 import shutil
 import socket
@@ -18,6 +19,78 @@ from typing import Any
 import uvicorn
 
 from src.config import BASE_DIR, BUNDLE_DIR, IS_FROZEN, OUTPUT_DIR, SUBPROCESS_FLAGS
+
+
+def _hex_to_colorref(hex_rgb: str) -> int:
+    """Convert `#RRGGBB` to Win32 COLORREF (`0x00BBGGRR`)."""
+    cleaned = hex_rgb.strip().lstrip("#")
+    r = int(cleaned[0:2], 16)
+    g = int(cleaned[2:4], 16)
+    b = int(cleaned[4:6], 16)
+    return (b << 16) | (g << 8) | r
+
+
+def _apply_windows_titlebar_theme(window: Any, mode: str) -> bool:
+    """Sync the native Windows 11 DWM title bar color & caption icons with Light / Dark mode."""
+    if sys.platform != "win32" or window is None:
+        return False
+
+    hwnd = 0
+    try:
+        native = getattr(window, "native", None)
+        handle = getattr(native, "Handle", None) if native is not None else None
+        if handle is not None:
+            if hasattr(handle, "ToInt64"):
+                hwnd = int(handle.ToInt64())
+            else:
+                hwnd = int(handle)
+    except Exception:
+        hwnd = 0
+
+    if not hwnd:
+        try:
+            hwnd = int(ctypes.windll.user32.FindWindowW(None, str(getattr(window, "title", ""))))
+        except Exception:
+            return False
+
+    if not hwnd:
+        return False
+
+    is_dark = mode.strip().lower() == "dark"
+    caption_hex = "#181715" if is_dark else "#FAF6E9"
+    text_hex = "#FAF6E9" if is_dark else "#494949"
+
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+        DWMWA_CAPTION_COLOR = 35
+        DWMWA_TEXT_COLOR = 36
+
+        dark_val = ctypes.c_int(1 if is_dark else 0)
+        caption_val = ctypes.c_uint32(_hex_to_colorref(caption_hex))
+        text_val = ctypes.c_uint32(_hex_to_colorref(text_hex))
+
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            ctypes.byref(dark_val),
+            ctypes.sizeof(dark_val),
+        )
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            DWMWA_CAPTION_COLOR,
+            ctypes.byref(caption_val),
+            ctypes.sizeof(caption_val),
+        )
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            DWMWA_TEXT_COLOR,
+            ctypes.byref(text_val),
+            ctypes.sizeof(text_val),
+        )
+        return True
+    except Exception:
+        return False
 
 
 def _configure_logging() -> None:
@@ -85,7 +158,8 @@ class DesktopBridge:
     """Native JS-to-Python bridge exposed to the pywebview window as `window.pywebview.api`."""
 
     def __init__(self) -> None:
-        self.window: Any = None
+        # Leading underscore prevents pywebview from recursively introspecting WinForms window objects
+        self._window: Any = None
 
     def _resolve_clip(self, video_slug: str, filename: str) -> Path | None:
         base = OUTPUT_DIR.resolve()
@@ -105,10 +179,10 @@ class DesktopBridge:
         downloads_dir = Path.home() / "Downloads"
         initial_dir = str(downloads_dir if downloads_dir.exists() else Path.home())
 
-        if self.window is None:
+        if self._window is None:
             return {"saved": False, "error": "Desktop window is not ready."}
 
-        result = self.window.create_file_dialog(
+        result = self._window.create_file_dialog(
             webview.FileDialog.SAVE,
             directory=initial_dir,
             save_filename=src.name,
@@ -140,6 +214,11 @@ class DesktopBridge:
         if sys.platform == "win32":
             subprocess.Popen(["explorer", "/select,", str(src)], creationflags=SUBPROCESS_FLAGS)
         return {"opened": True, "path": str(src)}
+
+    def set_titlebar_theme(self, mode: str) -> dict[str, Any]:
+        """Update the native Windows 11 title bar to match Light (#FAF6E9) or Dark (#181715) mode."""
+        ok = _apply_windows_titlebar_theme(self._window, mode)
+        return {"applied": ok, "mode": mode}
 
 
 def main() -> None:
@@ -230,13 +309,18 @@ def main() -> None:
         background_color="#FAF6E9",
         text_select=True,
     )
-    bridge.window = window
+    bridge._window = window
 
     if window is not None:
+        def _on_shown() -> None:
+            # Apply warm light parchment title bar immediately on startup (UI will sync dark mode if saved)
+            _apply_windows_titlebar_theme(window, "light")
+
         def _on_closed() -> None:
             logger.info("Desktop window closed; shutting down backend.")
             uvi_server.should_exit = True
 
+        window.events.shown += _on_shown
         window.events.closed += _on_closed
 
     storage_dir = BASE_DIR / "temp" / "_webview_cache"

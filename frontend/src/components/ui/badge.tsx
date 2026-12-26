@@ -7,10 +7,10 @@ const badgeVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-[#494949] text-[#FFFDF6] border border-[#3d3d3d]",
-        secondary: "micro-pill text-[#494949]/85",
-        outline: "border border-[#494949]/15 bg-[#FFFDF6]/70 text-[#494949]/80",
-        glass: "glass-media-pill text-[#494949]",
+        default: "bg-primary text-primary-foreground border border-primary/80",
+        secondary: "micro-pill text-foreground/85",
+        outline: "border border-border bg-card/70 text-foreground/80",
+        glass: "glass-media-pill",
       },
     },
     defaultVariants: {

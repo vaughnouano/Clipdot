@@ -14,14 +14,14 @@ const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger
     ref={ref}
     className={cn(
-      "surface-well flex h-9 w-full items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs text-[#494949] transition-all focus:outline-none focus:border-[#494949]/35 focus:bg-[#FFFDF6] disabled:cursor-not-allowed disabled:opacity-50 [&>span]:truncate [&>span]:pr-1 cursor-pointer",
+      "surface-well flex h-9 w-full items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs text-foreground transition-all focus:outline-none focus:border-foreground/35 focus:bg-card disabled:cursor-not-allowed disabled:opacity-50 [&>span]:truncate [&>span]:pr-1 cursor-pointer",
       className
     )}
     {...props}
   >
     {children}
     <SelectPrimitive.Icon asChild>
-      <ChevronDown className="h-3.5 w-3.5 text-[#494949]/55 shrink-0" />
+      <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
     </SelectPrimitive.Icon>
   </SelectPrimitive.Trigger>
 ));
@@ -35,7 +35,7 @@ const SelectContent = React.forwardRef<
     <SelectPrimitive.Content
       ref={ref}
       className={cn(
-        "surface-elevated bg-[#FFFDF6]/95 relative z-50 max-h-80 min-w-[8rem] overflow-hidden rounded-xl text-[#494949] data-[state=open]:animate-in data-[state=closed]:animate-out",
+        "surface-elevated bg-popover/95 relative z-50 max-h-80 min-w-[8rem] overflow-hidden rounded-xl text-popover-foreground",
         position === "popper" && "translate-y-1",
         className
       )}
@@ -63,14 +63,14 @@ const SelectItem = React.forwardRef<
   <SelectPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex w-full cursor-pointer select-none items-center rounded-lg py-1.5 pl-2.5 pr-8 text-xs outline-none focus:bg-[#ECE8D9]/85 focus:text-[#494949] data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+      "relative flex w-full cursor-pointer select-none items-center rounded-lg py-1.5 pl-2.5 pr-8 text-xs outline-none focus:bg-secondary/90 focus:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className
     )}
     {...props}
   >
     <span className="absolute right-2 flex h-3.5 w-3.5 items-center justify-center">
       <SelectPrimitive.ItemIndicator>
-        <Check className="h-3.5 w-3.5 text-[#494949]" />
+        <Check className="h-3.5 w-3.5 text-foreground" />
       </SelectPrimitive.ItemIndicator>
     </span>
     <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>

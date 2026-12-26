@@ -9,14 +9,14 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default:
-          "bg-[#494949] text-[#FFFDF6] border border-[#3d3d3d] shadow-[inset_0_1px_0_rgba(255,253,246,0.16),0_1px_2px_rgba(45,42,35,0.18),0_6px_14px_-6px_rgba(45,42,35,0.28)] hover:bg-[#3c3c3c]",
+          "bg-primary text-primary-foreground border border-primary/80 shadow-[inset_0_1px_0_rgba(255,253,246,0.16),0_1px_2px_rgba(45,42,35,0.18),0_6px_14px_-6px_rgba(45,42,35,0.28)] hover:opacity-92",
         secondary:
-          "bg-[#ECE8D9]/85 text-[#494949] border border-[#494949]/12 shadow-[inset_0_1px_0_rgba(255,253,246,0.75),0_1px_2px_rgba(73,68,56,0.06)] hover:bg-[#ECE8D9]",
+          "bg-secondary/90 text-secondary-foreground border border-border shadow-[0_1px_2px_rgba(0,0,0,0.06)] hover:bg-secondary",
         outline:
-          "bg-[#FFFDF6]/75 text-[#494949] border border-[#494949]/14 backdrop-blur-md shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_1px_2px_rgba(73,68,56,0.05)] hover:bg-[#FFFDF6] hover:border-[#494949]/24",
-        ghost: "text-[#494949]/75 hover:text-[#494949] hover:bg-[#ECE8D9]/70",
+          "bg-card/75 text-foreground border border-border backdrop-blur-md shadow-[0_1px_2px_rgba(0,0,0,0.05)] hover:bg-card hover:border-foreground/25",
+        ghost: "text-foreground/72 hover:text-foreground hover:bg-secondary/75",
         destructive:
-          "bg-[#9F3A38] text-[#FFFDF6] border border-[#8A302E] shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(120,30,30,0.2)] hover:bg-[#8A302E]",
+          "bg-destructive text-destructive-foreground border border-destructive/80 shadow-[0_1px_2px_rgba(120,30,30,0.2)] hover:opacity-90",
       },
       size: {
         default: "h-9 px-4 py-2",
