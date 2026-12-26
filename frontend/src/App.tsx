@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Clapperboard, FolderOpen, PanelLeftOpen, Sparkles, Trash2 } from "lucide-react";
+import { Clapperboard, FolderOpen, Moon, PanelLeftOpen, Sparkles, Sun, Trash2 } from "lucide-react";
 import { ClipCard } from "@/components/ClipCard";
 import { ClipdotLogo } from "@/components/ClipdotLogo";
 import { ClipEditorDialog, type ClipEditPayload } from "@/components/ClipEditorDialog";
 import { HeroWorkspace } from "@/components/HeroWorkspace";
-import { Sidebar } from "@/components/Sidebar";
+import { FACE_CORNER_COORDS, Sidebar, type FaceCornerPreset } from "@/components/Sidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -13,19 +13,34 @@ import type {
   AiProvider,
   BootstrapResponse,
   ClipJobGroup,
+  LayoutMode,
   RenderedClip,
+  ThemeMode,
   UsageStats,
 } from "@/types";
+
+function getInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem("clipdot-theme");
+    if (saved === "dark" || saved === "light") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return "light";
+}
 
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
 
   // User controls
   const [url, setUrl] = useState("");
   const [aiProvider, setAiProvider] = useState<AiProvider>("ollama");
   const [ollamaModel, setOllamaModel] = useState("qwen2.5:3b");
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>("fill");
+  const [faceCorner, setFaceCorner] = useState<FaceCornerPreset>("top-right");
   const [clipCount, setClipCount] = useState(3);
   const [durationRange, setDurationRange] = useState<[number, number]>([30, 60]);
   const [whisperModel, setWhisperModel] = useState("base");
@@ -33,13 +48,18 @@ export function App() {
   const [geminiModel, setGeminiModel] = useState("gemini-3.8-flash");
   const [autoCleanTemp, setAutoCleanTemp] = useState(true);
 
-  // Active pipeline state
+  // Active pipeline & stopwatch state
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
   const [activeStage, setActiveStage] = useState(0);
   const [stageLabel, setStageLabel] = useState("");
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [lastRunElapsed, setLastRunElapsed] = useState<number | null>(null);
   const [activeMeta, setActiveMeta] = useState<ActiveVideoMeta | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [liveClips, setLiveClips] = useState<RenderedClip[]>([]);
   const [selectedJobSlug, setSelectedJobSlug] = useState<string | null>(null);
 
@@ -48,6 +68,35 @@ export function App() {
   const [confirmDeleteBatch, setConfirmDeleteBatch] = useState(false);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const runStartRef = useRef<number>(0);
+
+  // Apply Dark/Light class + sync native Windows 11 title bar color via pywebview bridge
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    try {
+      localStorage.setItem("clipdot-theme", theme);
+    } catch {
+      // ignore
+    }
+
+    const syncTitlebar = () => {
+      window.pywebview?.api?.set_titlebar_theme?.(theme).catch(() => {});
+    };
+    syncTitlebar();
+    window.addEventListener("pywebviewready", syncTitlebar);
+    return () => window.removeEventListener("pywebviewready", syncTitlebar);
+  }, [theme]);
+
+  // Live stopwatch interval while pipeline is running
+  useEffect(() => {
+    if (!isRunning) return;
+    runStartRef.current = Date.now();
+    setElapsedSeconds(0);
+    const id = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - runStartRef.current) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [isRunning]);
 
   const fetchBootstrap = useCallback(async () => {
     try {
@@ -57,6 +106,7 @@ export function App() {
       setBootstrap(data);
       setAiProvider(data.config.default_ai_provider);
       setOllamaModel(data.config.default_ollama_model);
+      setLayoutMode(data.config.default_layout_mode || "fill");
       setClipCount(data.config.default_clip_count);
       setDurationRange([data.config.default_min_duration, data.config.default_max_duration]);
       setWhisperModel(data.config.default_whisper_model);
@@ -77,6 +127,10 @@ export function App() {
       eventSourceRef.current?.close();
     };
   }, [fetchBootstrap]);
+
+  function toggleTheme() {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  }
 
   async function handleSaveApiKey(apiKey: string) {
     const res = await fetch("/api/config/api-key", {
@@ -225,6 +279,16 @@ export function App() {
     );
   }
 
+  async function handleCancelJob() {
+    if (!activeJobId) return;
+    setIsCancelling(true);
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}/cancel`, { method: "POST" });
+    } catch {
+      // ignore network error; SSE stream will close cleanly
+    }
+  }
+
   async function handleGenerate() {
     if (!bootstrap) return;
     const cleaned = url.trim();
@@ -247,22 +311,31 @@ export function App() {
 
     eventSourceRef.current?.close();
     setErrorMessage(null);
+    setStatusNotice(null);
+    setLastRunElapsed(null);
     setLogs([]);
     setLiveClips([]);
     setActiveMeta(null);
     setActiveStage(1);
     setStageLabel("Starting pipeline...");
+    setIsCancelling(false);
     setIsRunning(true);
+
+    const cornerCoords = FACE_CORNER_COORDS[faceCorner];
 
     try {
       const res = await fetch("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          source_type: "youtube",
           url: cleaned,
           ai_provider: aiProvider,
           ollama_model: ollamaModel,
           gemini_model: geminiModel,
+          layout_mode: layoutMode,
+          face_x: cornerCoords.x,
+          face_y: cornerCoords.y,
           clip_count: clipCount,
           min_duration: durationRange[0],
           max_duration: durationRange[1],
@@ -278,6 +351,7 @@ export function App() {
       }
 
       const { job_id } = await res.json();
+      setActiveJobId(job_id);
       const es = new EventSource(`/api/jobs/${job_id}/events`);
       eventSourceRef.current = es;
 
@@ -317,6 +391,10 @@ export function App() {
       es.addEventListener("complete", (ev) => {
         const data = JSON.parse((ev as MessageEvent).data);
         const completedJob: ClipJobGroup = data.job;
+        const finalSecs =
+          typeof data.elapsed_seconds === "number"
+            ? Math.round(data.elapsed_seconds)
+            : Math.floor((Date.now() - runStartRef.current) / 1000);
         setBootstrap((prev) => {
           if (!prev) return prev;
           const filtered = prev.recent_jobs.filter((j) => j.video_slug !== completedJob.video_slug);
@@ -330,8 +408,24 @@ export function App() {
         setSelectedJobSlug(completedJob.video_slug);
         setLiveClips([]);
         setActiveStage(6);
-        setStageLabel(`Done — ${completedJob.clips.length} vertical clips ready`);
+        setLastRunElapsed(finalSecs);
+        setStageLabel(`Done — ${completedJob.clips.length} clips ready`);
         setIsRunning(false);
+        setIsCancelling(false);
+        setActiveJobId(null);
+        es.close();
+      });
+
+      es.addEventListener("cancelled", (ev) => {
+        const data = JSON.parse((ev as MessageEvent).data);
+        setStatusNotice(
+          `Generation cancelled after ${Math.round(data.elapsed_seconds ?? 0)}s — ready for your adjustments.`
+        );
+        setActiveStage(0);
+        setLiveClips([]);
+        setIsRunning(false);
+        setIsCancelling(false);
+        setActiveJobId(null);
         es.close();
       });
 
@@ -348,11 +442,15 @@ export function App() {
           setErrorMessage("Lost connection to pipeline stream.");
         }
         setIsRunning(false);
+        setIsCancelling(false);
+        setActiveJobId(null);
         es.close();
       });
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Failed to start pipeline.");
       setIsRunning(false);
+      setIsCancelling(false);
+      setActiveJobId(null);
     }
   }
 
@@ -373,8 +471,8 @@ export function App() {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
         <div className="surface-elevated rounded-[24px] p-6 max-w-md w-full space-y-3 text-center">
-          <p className="text-sm font-semibold text-[#494949]">Unable to reach Clipdot backend</p>
-          <p className="text-xs text-[#494949]/65">{loadError}</p>
+          <p className="text-sm font-semibold text-foreground">Unable to reach Clipdot backend</p>
+          <p className="text-xs text-muted-foreground">{loadError}</p>
         </div>
       </div>
     );
@@ -383,8 +481,8 @@ export function App() {
   if (!bootstrap) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
-        <div className="surface-glass rounded-2xl px-5 py-3 text-xs text-[#494949]/70 flex items-center gap-2.5">
-          <ClipdotLogo className="h-4 w-4 text-[#494949]" />
+        <div className="surface-glass rounded-2xl px-5 py-3 text-xs text-muted-foreground flex items-center gap-2.5">
+          <ClipdotLogo className="h-4 w-4 text-foreground" />
           Loading Clipdot studio...
         </div>
       </div>
@@ -400,9 +498,17 @@ export function App() {
           hardware={bootstrap.hardware}
           ollama={bootstrap.ollama}
           usage={bootstrap.usage}
+          theme={theme}
+          onToggleTheme={toggleTheme}
           isRunning={isRunning}
           activeStage={activeStage}
+          elapsedSeconds={elapsedSeconds}
+          lastRunElapsed={lastRunElapsed}
           onCloseSidebar={() => setSidebarOpen(false)}
+          layoutMode={layoutMode}
+          onLayoutModeChange={setLayoutMode}
+          faceCorner={faceCorner}
+          onFaceCornerChange={setFaceCorner}
           clipCount={clipCount}
           onClipCountChange={setClipCount}
           durationRange={durationRange}
@@ -435,9 +541,9 @@ export function App() {
 
       {/* RIGHT MAIN WORKSPACE (Inter font, centered between sidebar and right screen edge) */}
       <div className="flex-1 min-w-0 w-full px-5 py-5 sm:px-8 lg:px-10 lg:py-7 flex flex-col items-center">
-        {/* Compact floating expand-sidebar trigger when sidebar is collapsed */}
+        {/* Compact floating expand-sidebar + theme trigger when sidebar is collapsed */}
         {!sidebarOpen && (
-          <div className="w-full max-w-[1040px] mb-4 flex items-center justify-start">
+          <div className="w-full max-w-[1040px] mb-4 flex items-center justify-between">
             <Button
               type="button"
               variant="outline"
@@ -446,8 +552,19 @@ export function App() {
               className="rounded-xl gap-2 h-9 px-3 text-xs"
             >
               <PanelLeftOpen className="h-3.5 w-3.5" />
-              <ClipdotLogo className="h-4 w-4 text-[#494949]" />
+              <ClipdotLogo className="h-4 w-4 text-foreground" />
               <span>Open Sidebar</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              onClick={toggleTheme}
+              className="h-9 w-9 rounded-xl"
+              title={theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+            >
+              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
           </div>
         )}
@@ -458,12 +575,17 @@ export function App() {
             url={url}
             onUrlChange={setUrl}
             onGenerate={handleGenerate}
+            onCancel={handleCancelJob}
             isRunning={isRunning}
+            isCancelling={isCancelling}
             activeStage={activeStage}
             stageLabel={stageLabel}
+            elapsedSeconds={elapsedSeconds}
+            lastRunElapsed={lastRunElapsed}
             activeMeta={activeMeta}
             logs={logs}
             errorMessage={errorMessage}
+            statusNotice={statusNotice}
             hardware={bootstrap.hardware}
             aiProvider={aiProvider}
             apiKeyConfigured={bootstrap.api_key_configured}
@@ -473,7 +595,7 @@ export function App() {
           <section className="flex flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-3 px-1">
               <div className="flex items-center gap-2.5">
-                <h2 className="text-[15px] font-semibold tracking-[-0.02em] text-[#494949]">
+                <h2 className="text-[15px] font-semibold tracking-[-0.02em] text-foreground">
                   Recent Generated Clips
                 </h2>
                 {displayedClips.length > 0 && (
@@ -488,7 +610,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => handleOpenOutputFolder(activeJobGroup.video_slug)}
-                    className="inline-flex items-center gap-1.5 text-xs text-[#494949]/62 hover:text-[#494949] transition-colors min-w-0 max-w-[260px] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors min-w-0 max-w-[260px] cursor-pointer"
                     title={`Open folder in Explorer: ${activeJobGroup.output_folder}`}
                   >
                     <FolderOpen className="h-3.5 w-3.5 shrink-0" />
@@ -521,7 +643,7 @@ export function App() {
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-7 px-2 text-[11px] text-[#494949]/55 hover:text-[#9F3A38]"
+                      className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive"
                       onClick={() => setConfirmDeleteBatch(true)}
                       disabled={isRunning}
                       title="Delete all clips in this video group"
@@ -551,8 +673,8 @@ export function App() {
                       }}
                       className={`rounded-full px-3.5 py-1.5 text-xs transition-all cursor-pointer truncate max-w-[260px] ${
                         selected
-                          ? "bg-[#494949] text-[#FFFDF6] font-medium shadow-[0_1px_3px_rgba(45,42,35,0.2)]"
-                          : "micro-pill text-[#494949]/72 hover:text-[#494949]"
+                          ? "bg-primary text-primary-foreground font-medium shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+                          : "micro-pill text-muted-foreground hover:text-foreground"
                       }`}
                     >
                       {job.video_title}
@@ -583,23 +705,23 @@ export function App() {
                     className="surface-glass rounded-[24px] p-3 flex flex-col gap-3 opacity-85"
                   >
                     <div className="surface-tray rounded-[18px] aspect-[9/12] flex flex-col items-center justify-center p-6 text-center gap-2.5">
-                      <div className="h-10 w-10 rounded-2xl bg-[#FFFDF6]/80 border border-[#494949]/10 flex items-center justify-center shadow-[0_1px_3px_rgba(73,68,56,0.08)]">
+                      <div className="h-10 w-10 rounded-2xl bg-card/85 border border-border flex items-center justify-center shadow-[0_1px_3px_rgba(0,0,0,0.08)]">
                         {slot === 1 ? (
-                          <Clapperboard className="h-4 w-4 text-[#494949]/55" />
+                          <Clapperboard className="h-4 w-4 text-muted-foreground" />
                         ) : (
-                          <Sparkles className="h-4 w-4 text-[#494949]/55" />
+                          <Sparkles className="h-4 w-4 text-muted-foreground" />
                         )}
                       </div>
-                      <p className="text-xs font-semibold text-[#494949]/75">
-                        {slot === 1 ? "9:16 Vertical Preview" : "Animated .ass Captions"}
+                      <p className="text-xs font-semibold text-foreground/80">
+                        {slot === 1 ? "9:16 & Split-Screen Ready" : "Non-Destructive Crop Studio"}
                       </p>
-                      <p className="text-xs leading-relaxed text-[#494949]/50 max-w-[200px]">
+                      <p className="text-xs leading-relaxed text-muted-foreground max-w-[205px]">
                         {slot === 1
-                          ? "Paste a YouTube link above to cut and crop viral moments locally."
-                          : "Generated shorts appear here with edit, crop, delete, and MP4 download."}
+                          ? "Paste a YouTube link above to cut viral moments locally in 9:16 or streamer split-screen."
+                          : "Edit crop, facecam layers, and duration anytime without re-running AI."}
                       </p>
                     </div>
-                    <div className="px-2 pb-1 flex items-center justify-between text-[11px] text-[#494949]/42">
+                    <div className="px-2 pb-1 flex items-center justify-between text-[11px] text-muted-foreground/70">
                       <span>#0{slot} · ready</span>
                       <span>1080×1920</span>
                     </div>
@@ -611,7 +733,7 @@ export function App() {
         </main>
       </div>
 
-      {/* Interactive Edit Clip Modal (Title, Description, Duration & Crop) */}
+      {/* Interactive Edit Clip Modal (Title, Description, Duration, Split-Screen & Crop) */}
       <ClipEditorDialog
         clip={editingClip}
         videoDuration={activeJobGroup?.video_duration ?? 0}

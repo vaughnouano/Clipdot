@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from faster_whisper import WhisperModel
 
-from src.config import DEFAULT_WHISPER_MODEL, FFMPEG_INSTALL_HINT, SUBPROCESS_FLAGS, detect_hardware
+from src.config import (
+    DEFAULT_WHISPER_MODEL,
+    FFMPEG_INSTALL_HINT,
+    SUBPROCESS_FLAGS,
+    JobCancelledError,
+    detect_hardware,
+)
 from src.downloader import TranscriptSegment, format_transcript_blocks
 
 logger = logging.getLogger(__name__)
@@ -87,8 +94,11 @@ def _run_word_transcription(
     device: str,
     compute_type: str,
     vad_filter: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> list[WordTimestamp]:
     """Execute faster-whisper word-level transcription and materialize all segments."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
     model = _get_whisper_model(model_size=model_size, device=device, compute_type=compute_type)
     segments_iter, _info = model.transcribe(
         audio_array,
@@ -99,6 +109,8 @@ def _run_word_transcription(
 
     words: list[WordTimestamp] = []
     for segment in segments_iter:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Cancelled by user.")
         if segment.words:
             for w in segment.words:
                 cleaned = (w.word or "").strip()
@@ -136,6 +148,7 @@ def _run_word_transcription(
 def transcribe_clip_words(
     clip_path: Path,
     model_size: str = DEFAULT_WHISPER_MODEL,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[WordTimestamp], str]:
     """
     Stage 4: Extract exact word-level timestamps on a single extracted 30-60s clip.
@@ -145,11 +158,15 @@ def transcribe_clip_words(
     """
     global _CUDA_RUNTIME_FAILED
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
     if not clip_path.exists():
         raise FileNotFoundError(f"Clip file not found for transcription: {clip_path}")
 
     device, compute_type = _select_device_and_compute()
     audio_array = _decode_audio_ffmpeg(clip_path)
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
     if audio_array.size == 0:
         logger.warning("Decoded 0 audio samples from %s; returning empty word list.", clip_path.name)
         return [], device
@@ -161,6 +178,7 @@ def transcribe_clip_words(
             device=target_device,
             compute_type=target_compute,
             vad_filter=True,
+            cancel_event=cancel_event,
         )
         if not words:
             logger.info("VAD filter produced 0 words on %s; retrying without VAD.", clip_path.name)
@@ -170,12 +188,15 @@ def transcribe_clip_words(
                 device=target_device,
                 compute_type=target_compute,
                 vad_filter=False,
+                cancel_event=cancel_event,
             )
         return words
 
     try:
         words = _transcribe_on(device, compute_type)
         return words, device
+    except JobCancelledError:
+        raise
     except Exception as exc:
         if device == "cuda":
             logger.warning(
@@ -192,6 +213,7 @@ def transcribe_clip_words(
 def transcribe_audio_fallback(
     audio_path: Path,
     model_size: str = "base",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str, str]:
     """
     Stage 1 Fallback: Transcribe audio-only track when a YouTube video has zero captions.
@@ -201,11 +223,15 @@ def transcribe_audio_fallback(
     """
     global _CUDA_RUNTIME_FAILED
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio file not found for fallback transcription: {audio_path}")
 
     device, compute_type = _select_device_and_compute()
     audio_array = _decode_audio_ffmpeg(audio_path)
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
     if audio_array.size == 0:
         return [], "", device
 
@@ -219,6 +245,8 @@ def transcribe_audio_fallback(
         )
         out: list[TranscriptSegment] = []
         for seg in seg_iter:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user.")
             text = (seg.text or "").strip()
             if text:
                 out.append(
@@ -233,6 +261,8 @@ def transcribe_audio_fallback(
     try:
         segments = _run_segments(device, compute_type)
         actual_device = device
+    except JobCancelledError:
+        raise
     except Exception as exc:
         if device == "cuda":
             logger.warning("Stage 1 Whisper CUDA fallback failed (%s); switching to CPU (int8).", exc)

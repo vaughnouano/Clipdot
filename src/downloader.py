@@ -6,13 +6,14 @@ import html
 import logging
 import re
 import shutil
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import yt_dlp
 
-from src.config import detect_hardware
+from src.config import JobCancelledError, detect_hardware
 
 logger = logging.getLogger(__name__)
 
@@ -332,10 +333,16 @@ def parse_subtitle_file(sub_path: Path, block_window_seconds: float = 8.0) -> li
     return merged
 
 
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
+
+
 def fetch_metadata_and_transcript(
     url: str,
     job_dir: Path,
     cookies_path: Path | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> VideoMetadata:
     """
     Stage 1: Fast metadata, heatmap, and YouTube caption pull (skip_download=True).
@@ -344,6 +351,7 @@ def fetch_metadata_and_transcript(
     will be empty and `transcript_source == "none"` so the caller can run the Stage 1
     audio-only Whisper fallback.
     """
+    _check_cancelled(cancel_event)
     job_dir.mkdir(parents=True, exist_ok=True)
     opts = _base_ydl_opts(cookies_path)
     opts["skip_download"] = True
@@ -351,8 +359,12 @@ def fetch_metadata_and_transcript(
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
+    except JobCancelledError:
+        raise
     except Exception as exc:
         raise _wrap_yt_dlp_error(exc) from exc
+
+    _check_cancelled(cancel_event)
 
     if not info:
         raise RuntimeError("Could not extract metadata for the provided URL.")
@@ -433,14 +445,63 @@ def fetch_metadata_and_transcript(
     )
 
 
+def load_local_video_metadata(video_path: Path, job_dir: Path) -> VideoMetadata:
+    """
+    Stage 1 (Local File Prep): Build unified VideoMetadata from a local MP4/MKV/MOV file.
+
+    Loads matching sidecar `.srt`/`.vtt` captions if present; otherwise sets `transcript_source='none'`
+    so Stage 1 automatically runs local faster-whisper transcription.
+    """
+    from src.renderer import probe_video
+
+    resolved = video_path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Local video file not found: {resolved}")
+
+    job_dir.mkdir(parents=True, exist_ok=True)
+    info = probe_video(resolved)
+    title = resolved.stem.replace("_", " ").replace("-", " ").strip() or "Local Video"
+    video_id = f"local_{abs(hash(str(resolved))) % 1000000:06d}"
+    video_slug = f"{slugify(title, max_len=40)}_{video_id[-6:]}"
+
+    segments: list[TranscriptSegment] = []
+    transcript_source = "none"
+    for ext in (".srt", ".vtt"):
+        sidecar = resolved.with_suffix(ext)
+        if sidecar.is_file():
+            segments = parse_subtitle_file(sidecar)
+            if segments:
+                transcript_source = "local_sidecar"
+                break
+
+    return VideoMetadata(
+        video_id=video_id,
+        title=title,
+        duration=info.duration,
+        thumbnail_url=None,
+        webpage_url=str(resolved),
+        uploader="Local File",
+        video_slug=video_slug,
+        transcript_segments=segments,
+        transcript_text=format_transcript_blocks(segments),
+        transcript_source=transcript_source,
+        heatmap_peaks=[],
+    )
+
+
 def download_audio_only(
     url: str,
     job_dir: Path,
     cookies_path: Path | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Stage 1 Fallback: Download audio-only (m4a/mp3) for Whisper transcription with 403 fallback."""
+    _check_cancelled(cancel_event)
     audio_dir = job_dir / "audio_fallback"
     audio_dir.mkdir(parents=True, exist_ok=True)
+
+    def _cancel_hook(_data: dict[str, Any]) -> None:
+        _check_cancelled(cancel_event)
 
     strategies: list[dict[str, Any]] = [
         {},
@@ -450,11 +511,13 @@ def download_audio_only(
 
     last_exc: Exception | None = None
     for idx, extra_opts in enumerate(strategies):
+        _check_cancelled(cancel_event)
         opts = _base_ydl_opts(cookies_path)
         opts.update(
             {
                 "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
                 "outtmpl": str(audio_dir / "source_audio.%(ext)s"),
+                "progress_hooks": [_cancel_hook],
             }
         )
         opts.update(extra_opts)
@@ -468,6 +531,8 @@ def download_audio_only(
                 if prepared.exists():
                     return prepared
             break
+        except JobCancelledError:
+            raise
         except Exception as exc:
             last_exc = exc
             if _is_http_403_error(exc) and idx + 1 < len(strategies):
@@ -488,6 +553,7 @@ def download_source_video(
     job_dir: Path,
     cookies_path: Path | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """
     Stage 3: Download source video up to 1080p MP4 (preferring H.264/AAC for fast NVENC/FFmpeg).
@@ -495,12 +561,14 @@ def download_source_video(
     Uses installed JS runtimes (Node/Deno/Bun) to solve YouTube EJS challenges and automatically
     falls back across alternate player clients + cache reset if YouTube returns HTTP 403.
     """
+    _check_cancelled(cancel_event)
     job_dir.mkdir(parents=True, exist_ok=True)
     target_template = str(job_dir / "source_video.%(ext)s")
 
     last_percent = {"val": -1}
 
     def _hook(data: dict[str, Any]) -> None:
+        _check_cancelled(cancel_event)
         if not progress_callback:
             return
         status = data.get("status")
@@ -543,6 +611,7 @@ def download_source_video(
 
     last_exc: Exception | None = None
     for idx, (label, extra_opts) in enumerate(strategies):
+        _check_cancelled(cancel_event)
         last_percent["val"] = -1
         opts = _base_ydl_opts(cookies_path)
         opts.update(
@@ -559,6 +628,7 @@ def download_source_video(
                 if idx == 1:
                     ydl.cache.remove()
                 info = ydl.extract_info(url, download=True)
+                _check_cancelled(cancel_event)
                 expected_mp4 = job_dir / "source_video.mp4"
                 if expected_mp4.exists():
                     return expected_mp4
@@ -566,6 +636,8 @@ def download_source_video(
                 if prepared.exists():
                     return prepared
             break
+        except JobCancelledError:
+            raise
         except Exception as exc:
             last_exc = exc
             if _is_http_403_error(exc) and idx + 1 < len(strategies):

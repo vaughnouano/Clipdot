@@ -36,12 +36,14 @@ from src.config import (
     DEFAULT_CAPTION_PRESET,
     DEFAULT_CLIP_COUNT,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_LAYOUT_MODE,
     DEFAULT_MAX_DURATION,
     DEFAULT_MIN_DURATION,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_WHISPER_MODEL,
     FFMPEG_INSTALL_HINT,
     GEMINI_MODELS,
+    LAYOUT_MODES,
     MAX_CLIP_COUNT,
     MIN_CLIP_COUNT,
     OUTPUT_DIR,
@@ -49,6 +51,7 @@ from src.config import (
     TEMP_DIR,
     WHISPER_MODELS,
     HardwareCapabilities,
+    JobCancelledError,
     detect_hardware,
     get_cookies_path,
     load_api_key,
@@ -63,11 +66,12 @@ from src.downloader import (
     download_source_video,
     fetch_metadata_and_transcript,
     format_mmss,
+    load_local_video_metadata,
     slugify,
 )
 from src.renderer import cut_raw_clip, extract_preview_frame, probe_video, render_vertical_clip
 from src.subtitles import generate_ass_file
-from src.transcriber import transcribe_audio_fallback, transcribe_clip_words
+from src.transcriber import WordTimestamp, transcribe_audio_fallback, transcribe_clip_words
 from src.viral_finder import (
     GeminiUsageMetadata,
     find_viral_clips,
@@ -197,17 +201,60 @@ def _serialize_hardware(hw: HardwareCapabilities) -> dict[str, Any]:
     }
 
 
+def _clip_workspace_dir(folder: Path, clip_index: int) -> Path:
+    return folder / ".workspace" / f"clip_{clip_index:02d}"
+
+
+def _save_workspace_words(ws_dir: Path, words: list[WordTimestamp]) -> None:
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    payload = [
+        {"word": w.word, "start": w.start, "end": w.end, "probability": w.probability}
+        for w in words
+    ]
+    (ws_dir / "words.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _load_workspace_words(ws_dir: Path) -> list[WordTimestamp] | None:
+    words_file = ws_dir / "words.json"
+    if not words_file.is_file():
+        return None
+    try:
+        raw = json.loads(words_file.read_text(encoding="utf-8"))
+        return [
+            WordTimestamp(
+                word=str(item["word"]),
+                start=float(item["start"]),
+                end=float(item["end"]),
+                probability=float(item.get("probability", 1.0)),
+            )
+            for item in raw
+        ]
+    except Exception:
+        return None
+
+
 def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
     file_path = Path(clip.get("file_path", ""))
     filename = file_path.name
     stat = file_path.stat() if file_path.exists() else None
     size_bytes = stat.st_size if stat else 0
     mtime_tag = int(stat.st_mtime) if stat else 0
+    ws_dir = _clip_workspace_dir(OUTPUT_DIR / folder_name, int(clip.get("index", 0)))
+    has_raw_workspace = (ws_dir / "raw_clip.mp4").is_file()
     return {
         **clip,
+        "layout_mode": str(clip.get("layout_mode") or DEFAULT_LAYOUT_MODE),
         "crop_zoom": float(clip.get("crop_zoom", 1.0)),
         "crop_x": float(clip.get("crop_x", 0.0)),
         "crop_y": float(clip.get("crop_y", 0.0)),
+        "split_ratio": float(clip.get("split_ratio", 0.36)),
+        "face_x": float(clip.get("face_x", 0.78)),
+        "face_y": float(clip.get("face_y", -0.75)),
+        "face_zoom": float(clip.get("face_zoom", 2.4)),
+        "game_x": float(clip.get("game_x", 0.0)),
+        "game_y": float(clip.get("game_y", 0.0)),
+        "game_zoom": float(clip.get("game_zoom", 1.1)),
+        "has_raw_workspace": has_raw_workspace,
         "filename": filename,
         "video_slug": folder_name,
         "size_mb": round(size_bytes / (1024 * 1024), 2),
@@ -319,10 +366,20 @@ class OpenFolderPayload(BaseModel):
 
 
 class StartJobRequest(BaseModel):
-    url: str = Field(..., min_length=5)
+    source_type: Literal["youtube", "local_file"] = "youtube"
+    url: str = Field(default="")
+    local_file_path: str | None = None
     ai_provider: Literal["ollama", "offline", "gemini"] = DEFAULT_AI_PROVIDER
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    layout_mode: Literal["fill", "split", "wide", "uncropped"] = DEFAULT_LAYOUT_MODE
+    split_ratio: float = Field(default=0.36, ge=0.24, le=0.56)
+    face_x: float = Field(default=0.78, ge=-1.0, le=1.0)
+    face_y: float = Field(default=-0.75, ge=-1.0, le=1.0)
+    face_zoom: float = Field(default=2.4, ge=1.2, le=4.5)
+    game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
     clip_count: int = Field(default=DEFAULT_CLIP_COUNT, ge=MIN_CLIP_COUNT, le=MAX_CLIP_COUNT)
     min_duration: int = Field(default=DEFAULT_MIN_DURATION, ge=10, le=120)
     max_duration: int = Field(default=DEFAULT_MAX_DURATION, ge=15, le=180)
@@ -336,22 +393,32 @@ class UpdateClipRequest(BaseModel):
     reason: str = Field(default="", max_length=500)
     start_seconds: float = Field(..., ge=0.0)
     end_seconds: float = Field(..., gt=0.0)
+    layout_mode: Literal["fill", "split", "wide", "uncropped"] = DEFAULT_LAYOUT_MODE
     crop_zoom: float = Field(default=1.0, ge=0.55, le=2.2)
     crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    split_ratio: float = Field(default=0.36, ge=0.24, le=0.56)
+    face_x: float = Field(default=0.78, ge=-1.0, le=1.0)
+    face_y: float = Field(default=-0.75, ge=-1.0, le=1.0)
+    face_zoom: float = Field(default=2.4, ge=1.2, le=4.5)
+    game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
 
 
 # ---------------------------------------------------------------------------
-# Job State & Pipeline Worker
+# Job State & Pipeline Worker (Cancelable)
 # ---------------------------------------------------------------------------
 @dataclass
 class PipelineJob:
     job_id: str
-    status: str = "running"  # "running" | "complete" | "error"
+    status: str = "running"  # "running" | "complete" | "cancelled" | "error"
     stage: int = 0
     stage_label: str = "Initializing..."
     logs: list[str] = field(default_factory=list)
     events: queue.Queue[dict[str, Any]] = field(default_factory=queue.Queue)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    started_at: float = field(default_factory=time.monotonic)
     result: dict[str, Any] | None = None
     error: str | None = None
 
@@ -360,6 +427,7 @@ class PipelineJob:
 
 
 _JOBS: dict[str, PipelineJob] = {}
+_EDIT_CANCEL_EVENTS: dict[str, threading.Event] = {}
 
 
 def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -> None:
@@ -367,8 +435,14 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
     job_dir.mkdir(parents=True, exist_ok=True)
     cookies_path = get_cookies_path()
     rendered_clips: list[dict[str, Any]] = []
+    cancel_ev = job.cancel_event
+    stage_t0 = time.monotonic()
 
     def push_stage(stage_num: int, label: str, detail: str | None = None) -> None:
+        nonlocal stage_t0
+        if cancel_ev.is_set():
+            raise JobCancelledError("Cancelled by user.")
+        stage_t0 = time.monotonic()
         job.stage = stage_num
         job.stage_label = label
         if detail:
@@ -380,30 +454,52 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         job.emit("log", {"message": message})
 
     try:
-        # Stage 1: Metadata & Transcript Pull
-        push_stage(1, "Fetching metadata, transcript & heatmap...", "Stage 1: Pulling YouTube metadata and captions...")
-        meta = fetch_metadata_and_transcript(url=req.url, job_dir=job_dir, cookies_path=cookies_path)
-
-        if not meta.transcript_text.strip():
-            push_log("No YouTube captions found — downloading audio-only track for faster-whisper fallback...")
-            audio_path = download_audio_only(
-                url=meta.webpage_url,
+        # Stage 1: Unified MediaSource (YouTube URL or Local Video File Prep)
+        if req.source_type == "local_file" and req.local_file_path:
+            local_video_path = Path(req.local_file_path).resolve()
+            push_stage(1, "Inspecting local video file...", f"Stage 1: Probing local video {local_video_path.name}...")
+            meta = load_local_video_metadata(local_video_path, job_dir)
+            if not meta.transcript_text.strip():
+                push_log("Transcribing local video audio with faster-whisper (base, int8)...")
+                segments, transcript_text, fb_device = transcribe_audio_fallback(
+                    audio_path=local_video_path,
+                    model_size="base",
+                    cancel_event=cancel_ev,
+                )
+                meta.transcript_segments = segments
+                meta.transcript_text = transcript_text
+                meta.transcript_source = f"whisper_local ({fb_device})"
+        else:
+            push_stage(1, "Fetching metadata, transcript & heatmap...", "Stage 1: Pulling YouTube metadata and captions...")
+            meta = fetch_metadata_and_transcript(
+                url=req.url,
                 job_dir=job_dir,
                 cookies_path=cookies_path,
+                cancel_event=cancel_ev,
             )
-            segments, transcript_text, fb_device = transcribe_audio_fallback(
-                audio_path=audio_path,
-                model_size="base",
-            )
-            meta.transcript_segments = segments
-            meta.transcript_text = transcript_text
-            meta.transcript_source = f"whisper_fallback ({fb_device})"
-            push_log(f"Fallback transcription complete ({len(segments)} blocks on {fb_device.upper()}).")
-        else:
-            push_log(
-                f"Loaded {len(meta.transcript_segments)} transcript blocks ({meta.transcript_source}) "
-                f"and {len(meta.heatmap_peaks)} heatmap peaks."
-            )
+
+            if not meta.transcript_text.strip():
+                push_log("No YouTube captions found — downloading audio-only track for faster-whisper fallback...")
+                audio_path = download_audio_only(
+                    url=meta.webpage_url,
+                    job_dir=job_dir,
+                    cookies_path=cookies_path,
+                    cancel_event=cancel_ev,
+                )
+                segments, transcript_text, fb_device = transcribe_audio_fallback(
+                    audio_path=audio_path,
+                    model_size="base",
+                    cancel_event=cancel_ev,
+                )
+                meta.transcript_segments = segments
+                meta.transcript_text = transcript_text
+                meta.transcript_source = f"whisper_fallback ({fb_device})"
+                push_log(f"Fallback transcription complete ({len(segments)} blocks on {fb_device.upper()}).")
+            else:
+                push_log(
+                    f"Loaded {len(meta.transcript_segments)} transcript blocks ({meta.transcript_source}) "
+                    f"and {len(meta.heatmap_peaks)} heatmap peaks ({time.monotonic() - stage_t0:.1f}s)."
+                )
 
         job.emit(
             "meta",
@@ -424,6 +520,7 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         # Stage 2: Viral Highlight Selection (Local Ollama / Offline Heatmap / Optional Gemini)
         captured_usage: list[GeminiUsageMetadata] = []
         active_model_label = req.gemini_model
+        s2_start = time.monotonic()
 
         if req.ai_provider == "ollama":
             active_model_label = f"ollama/{req.ollama_model}"
@@ -444,6 +541,7 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 max_duration=req.max_duration,
                 status_callback=push_log,
                 usage_callback=captured_usage.append,
+                cancel_event=cancel_ev,
             )
         elif req.ai_provider == "offline":
             active_model_label = "offline/heatmap"
@@ -480,8 +578,10 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 max_duration=req.max_duration,
                 status_callback=push_log,
                 usage_callback=captured_usage.append,
+                cancel_event=cancel_ev,
             )
 
+        s2_elapsed = time.monotonic() - s2_start
         token_meta = captured_usage[-1] if captured_usage else None
         usage_after_ai = _record_usage(
             active_model_label,
@@ -492,42 +592,57 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         job.emit("usage", usage_after_ai)
         if token_meta and token_meta.total_tokens > 0:
             push_log(
-                f"Selected {len(clips)} viral clips ({token_meta.total_tokens:,} tokens on {token_meta.model})."
+                f"Selected {len(clips)} viral clips in {s2_elapsed:.1f}s "
+                f"({token_meta.total_tokens:,} tokens on {token_meta.model})."
             )
         else:
-            push_log(f"Selected {len(clips)} viral highlight clips ({active_model_label}).")
+            push_log(f"Selected {len(clips)} viral highlight clips in {s2_elapsed:.1f}s ({active_model_label}).")
 
-        # Stage 3: Download Source Video
-        push_stage(3, "Downloading source video (up to 1080p MP4)...", "Stage 3: Downloading H.264/AAC source video...")
-        source_video = download_source_video(
-            url=meta.webpage_url,
-            job_dir=job_dir,
-            cookies_path=cookies_path,
-            progress_callback=push_log,
-        )
-        push_log(f"Downloaded source video: {source_video.name}")
+        # Stage 3: Source Video Acquisition
+        if req.source_type == "local_file" and req.local_file_path:
+            source_video = Path(req.local_file_path).resolve()
+            push_stage(3, "Using local source video...", f"Stage 3: Reading local source {source_video.name}")
+        else:
+            push_stage(3, "Downloading source video (up to 1080p MP4)...", "Stage 3: Downloading H.264/AAC source video...")
+            source_video = download_source_video(
+                url=meta.webpage_url,
+                job_dir=job_dir,
+                cookies_path=cookies_path,
+                progress_callback=push_log,
+                cancel_event=cancel_ev,
+            )
+            push_log(f"Downloaded source video: {source_video.name}")
 
         output_folder = OUTPUT_DIR / meta.video_slug
         output_folder.mkdir(parents=True, exist_ok=True)
 
         total = len(clips)
         for idx, clip in enumerate(clips, start=1):
+            if cancel_ev.is_set():
+                raise JobCancelledError("Cancelled by user.")
+
             clip_dir = job_dir / f"clip_{idx:02d}"
             clip_dir.mkdir(parents=True, exist_ok=True)
+            ws_dir = _clip_workspace_dir(output_folder, idx)
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            ws_raw_clip = ws_dir / "raw_clip.mp4"
 
             push_stage(3, f"Cutting raw clip {idx}/{total}...", f"Cutting clip {idx}/{total}: {clip.clip_title}")
-            raw_clip_path = cut_raw_clip(
+            cut_raw_clip(
                 source_video=source_video,
-                output_path=clip_dir / "raw_clip.mp4",
+                output_path=ws_raw_clip,
                 start_seconds=clip.start_seconds,
                 end_seconds=clip.end_seconds,
+                cancel_event=cancel_ev,
             )
 
             push_stage(4, f"Transcribing clip {idx}/{total} word timing ({req.whisper_model})...")
             words, whisper_device = transcribe_clip_words(
-                clip_path=raw_clip_path,
+                clip_path=ws_raw_clip,
                 model_size=req.whisper_model,
+                cancel_event=cancel_ev,
             )
+            _save_workspace_words(ws_dir, words)
 
             push_stage(5, f"Generating styled .ass captions for clip {idx}/{total}...")
             ass_path: Path | None = None
@@ -538,13 +653,28 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                     preset_name=req.caption_preset,
                 )
 
-            push_stage(6, f"Rendering 1080x1920 vertical MP4 ({idx}/{total})...")
+            render_label = (
+                "Saving uncropped 16:9 draft"
+                if req.layout_mode == "uncropped"
+                else f"Rendering {req.layout_mode} 1080x1920 MP4"
+            )
+            push_stage(6, f"{render_label} ({idx}/{total})...")
             clip_filename = f"{idx:02d}_{slugify(clip.clip_title, max_len=40)}.mp4"
             final_output_path = output_folder / clip_filename
             rendered_path, encoder_used = render_vertical_clip(
-                raw_clip_path=raw_clip_path,
+                raw_clip_path=ws_raw_clip,
                 output_path=final_output_path,
                 ass_path=ass_path,
+                layout_mode=req.layout_mode,
+                crop_zoom=0.58 if req.layout_mode == "wide" else 1.0,
+                split_ratio=req.split_ratio,
+                face_x=req.face_x,
+                face_y=req.face_y,
+                face_zoom=req.face_zoom,
+                game_x=req.game_x,
+                game_y=req.game_y,
+                game_zoom=req.game_zoom,
+                cancel_event=cancel_ev,
             )
 
             raw_clip_meta = {
@@ -558,21 +688,30 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 "word_count": len(words),
                 "encoder_used": encoder_used,
                 "whisper_device_used": whisper_device,
-                "crop_zoom": 1.0,
+                "layout_mode": req.layout_mode,
+                "crop_zoom": 0.58 if req.layout_mode == "wide" else 1.0,
                 "crop_x": 0.0,
                 "crop_y": 0.0,
+                "split_ratio": req.split_ratio,
+                "face_x": req.face_x,
+                "face_y": req.face_y,
+                "face_zoom": req.face_zoom,
+                "game_x": req.game_x,
+                "game_y": req.game_y,
+                "game_zoom": req.game_zoom,
             }
             rendered_clips.append(raw_clip_meta)
             enriched = _enrich_clip_dict(raw_clip_meta, meta.video_slug)
             push_log(
                 f"Clip {idx}/{total} ready: {clip.clip_title} "
-                f"({len(words)} words, {encoder_used}, whisper:{whisper_device})"
+                f"({len(words)} words, {req.layout_mode}, {encoder_used})"
             )
             job.emit("clip_done", {"clip": enriched})
 
         manifest = {
             "video_title": meta.title,
             "video_url": meta.webpage_url,
+            "source_type": req.source_type,
             "video_duration": meta.duration,
             "caption_preset": req.caption_preset,
             "whisper_model": req.whisper_model,
@@ -583,6 +722,7 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             encoding="utf-8",
         )
 
+        total_elapsed = round(time.monotonic() - job.started_at, 1)
         final_usage = _record_usage(active_model_label, clips_count=len(rendered_clips), increment_request=False)
         job_result = {
             "video_slug": meta.video_slug,
@@ -603,6 +743,17 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 "job": job_result,
                 "usage": final_usage,
                 "temp_items_count": _count_temp_items(),
+                "elapsed_seconds": total_elapsed,
+            },
+        )
+    except JobCancelledError:
+        logger.info("Pipeline job %s cancelled by user.", job.job_id)
+        job.status = "cancelled"
+        job.emit(
+            "cancelled",
+            {
+                "message": "Generation cancelled.",
+                "elapsed_seconds": round(time.monotonic() - job.started_at, 1),
             },
         )
     except Exception as exc:
@@ -611,7 +762,7 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         job.error = str(exc)
         job.emit("error", {"message": str(exc)})
     finally:
-        if req.auto_clean_temp and job_dir.exists():
+        if (req.auto_clean_temp or job.status == "cancelled") and job_dir.exists():
             shutil.rmtree(job_dir, ignore_errors=True)
         job.emit("eof", {})
 
@@ -647,6 +798,8 @@ def api_bootstrap() -> dict[str, Any]:
         "config": {
             "ai_providers": list(AI_PROVIDERS),
             "default_ai_provider": recommended_provider,
+            "layout_modes": list(LAYOUT_MODES),
+            "default_layout_mode": DEFAULT_LAYOUT_MODE,
             "default_ollama_model": default_ollama,
             "recommended_ollama_models": list(RECOMMENDED_OLLAMA_MODELS),
             "gemini_models": list(GEMINI_MODELS),
@@ -781,9 +934,13 @@ def api_start_job(req: StartJobRequest) -> dict[str, Any]:
     if not hw.ffmpeg_available:
         raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
 
-    cleaned_url = req.url.strip()
-    if not (cleaned_url.startswith("http://") or cleaned_url.startswith("https://")):
-        raise HTTPException(status_code=400, detail="Please enter a valid YouTube URL starting with https://")
+    if req.source_type == "local_file":
+        if not req.local_file_path or not Path(req.local_file_path).is_file():
+            raise HTTPException(status_code=400, detail="Selected local video file was not found.")
+    else:
+        cleaned_url = req.url.strip()
+        if not (cleaned_url.startswith("http://") or cleaned_url.startswith("https://")):
+            raise HTTPException(status_code=400, detail="Please enter a valid YouTube URL starting with https://")
 
     api_key = load_api_key()
     if req.ai_provider == "gemini" and not api_key:
@@ -821,6 +978,16 @@ def api_start_job(req: StartJobRequest) -> dict[str, Any]:
     return {"job_id": job_id}
 
 
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job(job_id: str) -> dict[str, Any]:
+    """Cancel an active generation job immediately (terminates FFmpeg/yt-dlp/Whisper cleanly)."""
+    job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    job.cancel_event.set()
+    return {"job_id": job_id, "cancelling": True}
+
+
 @app.get("/api/jobs/{job_id}/events")
 async def api_job_events(job_id: str) -> StreamingResponse:
     job = _JOBS.get(job_id)
@@ -833,7 +1000,7 @@ async def api_job_events(job_id: str) -> StreamingResponse:
                 item = await asyncio.to_thread(job.events.get, True, 15.0)
             except queue.Empty:
                 yield ": keepalive\n\n"
-                if job.status in ("complete", "error"):
+                if job.status in ("complete", "cancelled", "error"):
                     break
                 continue
 
@@ -882,6 +1049,9 @@ def api_delete_clip(video_slug: str, clip_index: int) -> dict[str, Any]:
     clip_file = Path(target.get("file_path", ""))
     if clip_file.exists() and str(clip_file.resolve()).startswith(str(folder.resolve())):
         clip_file.unlink(missing_ok=True)
+    ws_dir = _clip_workspace_dir(folder, clip_index)
+    if ws_dir.exists():
+        shutil.rmtree(ws_dir, ignore_errors=True)
 
     remaining = [c for c in clips if int(c.get("index", -1)) != clip_index]
     if remaining:
@@ -914,8 +1084,8 @@ def api_delete_job_group(video_slug: str) -> dict[str, Any]:
 
 @app.get("/api/clips/{video_slug}/{clip_index}/frame")
 def api_clip_preview_frame(video_slug: str, clip_index: int, load_source: bool = False) -> FileResponse:
-    """Return a JPEG preview frame for the interactive crop editor."""
-    _folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    """Return a JPEG preview frame for the interactive crop & split-screen editor (prefers uncropped raw_clip.mp4)."""
+    folder, _manifest_path, data = _load_manifest_or_404(video_slug)
     clips: list[dict[str, Any]] = data.get("clips", [])
     target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
     if target is None:
@@ -924,22 +1094,30 @@ def api_clip_preview_frame(video_slug: str, clip_index: int, load_source: bool =
     preview_dir = TEMP_DIR / "_previews" / video_slug
     preview_dir.mkdir(parents=True, exist_ok=True)
 
+    ws_raw = _clip_workspace_dir(folder, clip_index) / "raw_clip.mp4"
     source_cache_dir = TEMP_DIR / "_source_cache" / video_slug
     cached_source = source_cache_dir / "source_video.mp4"
     video_url = str(data.get("video_url") or "")
 
-    source_to_probe: Path | None = None
+    source_to_probe: Path
     sample_ts = 1.0
-    if cached_source.is_file() and cached_source.stat().st_size > 0:
+    tag = "out"
+    if ws_raw.is_file() and ws_raw.stat().st_size > 0:
+        source_to_probe = ws_raw
+        sample_ts = 1.2
+        tag = "raw"
+    elif cached_source.is_file() and cached_source.stat().st_size > 0:
         source_to_probe = cached_source
         start_s = float(target.get("start_seconds", 0.0))
         end_s = float(target.get("end_seconds", start_s + 5.0))
         sample_ts = start_s + min(2.0, max(0.5, (end_s - start_s) * 0.25))
+        tag = "src"
     elif load_source and video_url:
         source_to_probe = _ensure_source_video_cached(video_slug, video_url)
         start_s = float(target.get("start_seconds", 0.0))
         end_s = float(target.get("end_seconds", start_s + 5.0))
         sample_ts = start_s + min(2.0, max(0.5, (end_s - start_s) * 0.25))
+        tag = "src"
     else:
         clip_path = Path(target.get("file_path", ""))
         if not clip_path.is_file():
@@ -947,18 +1125,30 @@ def api_clip_preview_frame(video_slug: str, clip_index: int, load_source: bool =
         source_to_probe = clip_path
         sample_ts = 1.0
 
-    jpg_path = preview_dir / f"clip_{clip_index}_{'src' if source_to_probe == cached_source or load_source else 'out'}.jpg"
+    jpg_path = preview_dir / f"clip_{clip_index}_{tag}.jpg"
     extract_preview_frame(source_to_probe, sample_ts, jpg_path)
     return FileResponse(jpg_path, media_type="image/jpeg")
+
+
+@app.post("/api/clips/{video_slug}/{clip_index}/cancel-edit")
+def api_cancel_clip_edit(video_slug: str, clip_index: int) -> dict[str, Any]:
+    """Cancel an in-flight clip re-render inside Edit Clip."""
+    key = f"{video_slug}:{clip_index}"
+    ev = _EDIT_CANCEL_EVENTS.get(key)
+    if ev is not None:
+        ev.set()
+    return {"cancelled": ev is not None}
 
 
 @app.patch("/api/clips/{video_slug}/{clip_index}")
 def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest) -> dict[str, Any]:
     """
-    Edit a clip's title, description (reason), duration (start/end), and/or crop framing.
+    Edit a clip's title, description, duration, layout mode (fill/split/wide/uncropped), and crop/layer framing.
 
-    Metadata-only edits return instantly. Duration or crop changes re-render the single clip
-    using the cached (or re-fetched) source video and native FFmpeg.
+    - Metadata-only edits save instantaneously.
+    - Layout/crop/split edits WITHOUT duration changes reuse the saved uncropped `.workspace/clip_XX/raw_clip.mp4`
+      and `words.json` (ZERO download, ZERO LLM, ZERO Whisper — just one fast FFmpeg compose pass!).
+    - Duration changes re-cut & re-transcribe the clip and refresh `.workspace/clip_XX/`.
     """
     folder, manifest_path, data = _load_manifest_or_404(video_slug)
     clips: list[dict[str, Any]] = data.get("clips", [])
@@ -971,57 +1161,105 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
 
     old_start = float(target.get("start_seconds", 0.0))
     old_end = float(target.get("end_seconds", 0.0))
+    old_mode = str(target.get("layout_mode") or DEFAULT_LAYOUT_MODE)
     old_zoom = float(target.get("crop_zoom", 1.0))
     old_x = float(target.get("crop_x", 0.0))
     old_y = float(target.get("crop_y", 0.0))
+    old_ratio = float(target.get("split_ratio", 0.36))
+    old_fx = float(target.get("face_x", 0.78))
+    old_fy = float(target.get("face_y", -0.75))
+    old_fz = float(target.get("face_zoom", 2.4))
+    old_gx = float(target.get("game_x", 0.0))
+    old_gy = float(target.get("game_y", 0.0))
+    old_gz = float(target.get("game_zoom", 1.1))
 
     timing_changed = abs(payload.start_seconds - old_start) > 0.05 or abs(payload.end_seconds - old_end) > 0.05
-    crop_changed = (
-        abs(payload.crop_zoom - old_zoom) > 0.005
+    visual_changed = (
+        payload.layout_mode != old_mode
+        or abs(payload.crop_zoom - old_zoom) > 0.005
         or abs(payload.crop_x - old_x) > 0.005
         or abs(payload.crop_y - old_y) > 0.005
+        or abs(payload.split_ratio - old_ratio) > 0.005
+        or abs(payload.face_x - old_fx) > 0.005
+        or abs(payload.face_y - old_fy) > 0.005
+        or abs(payload.face_zoom - old_fz) > 0.005
+        or abs(payload.game_x - old_gx) > 0.005
+        or abs(payload.game_y - old_gy) > 0.005
+        or abs(payload.game_zoom - old_gz) > 0.005
     )
 
     target["clip_title"] = payload.clip_title.strip()
     target["reason"] = payload.reason.strip()
     rerendered = False
+    reused_workspace = False
 
-    if timing_changed or crop_changed:
+    if timing_changed or visual_changed:
         hw = detect_hardware()
         if not hw.ffmpeg_available:
             raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
 
-        video_url = str(data.get("video_url") or "")
-        source_video = _ensure_source_video_cached(video_slug, video_url)
-        src_info = probe_video(source_video)
-        if src_info.duration > 0:
-            data["video_duration"] = src_info.duration
+        edit_key = f"{video_slug}:{clip_index}"
+        cancel_ev = threading.Event()
+        _EDIT_CANCEL_EVENTS[edit_key] = cancel_ev
 
-        clamped_start = max(0.0, payload.start_seconds)
-        clamped_end = payload.end_seconds
-        if src_info.duration > 0:
-            clamped_end = min(clamped_end, src_info.duration)
-            if clamped_end <= clamped_start + 2.0:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Selected time range exceeds video duration ({src_info.duration:.1f}s).",
-                )
+        ws_dir = _clip_workspace_dir(folder, clip_index)
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        ws_raw_clip = ws_dir / "raw_clip.mp4"
+        saved_words = _load_workspace_words(ws_dir)
 
         edit_work_dir = TEMP_DIR / f"edit_{uuid.uuid4().hex[:8]}"
         edit_work_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            raw_clip = cut_raw_clip(
-                source_video=source_video,
-                output_path=edit_work_dir / "raw_clip.mp4",
-                start_seconds=clamped_start,
-                end_seconds=clamped_end,
-            )
+        temp_render: Path | None = None
 
+        try:
             whisper_model = str(data.get("whisper_model") or DEFAULT_WHISPER_MODEL)
             caption_preset = str(data.get("caption_preset") or DEFAULT_CAPTION_PRESET)
-            words, whisper_device = transcribe_clip_words(clip_path=raw_clip, model_size=whisper_model)
+            clamped_start = old_start
+            clamped_end = old_end
+
+            if not timing_changed and ws_raw_clip.is_file() and saved_words is not None:
+                # FAST PATH: Reuse uncropped raw_clip.mp4 + saved Whisper words (zero AI re-run!)
+                raw_clip = ws_raw_clip
+                words = saved_words
+                whisper_device = str(target.get("whisper_device_used") or "cached")
+                reused_workspace = True
+            else:
+                video_url = str(data.get("video_url") or "")
+                source_type = str(data.get("source_type") or "youtube")
+                if source_type == "local_file" and video_url and Path(video_url).is_file():
+                    source_video = Path(video_url)
+                else:
+                    source_video = _ensure_source_video_cached(video_slug, video_url)
+                src_info = probe_video(source_video)
+                if src_info.duration > 0:
+                    data["video_duration"] = src_info.duration
+
+                clamped_start = max(0.0, payload.start_seconds)
+                clamped_end = payload.end_seconds
+                if src_info.duration > 0:
+                    clamped_end = min(clamped_end, src_info.duration)
+                    if clamped_end <= clamped_start + 2.0:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Selected time range exceeds video duration ({src_info.duration:.1f}s).",
+                        )
+
+                raw_clip = cut_raw_clip(
+                    source_video=source_video,
+                    output_path=ws_raw_clip,
+                    start_seconds=clamped_start,
+                    end_seconds=clamped_end,
+                    cancel_event=cancel_ev,
+                )
+                words, whisper_device = transcribe_clip_words(
+                    clip_path=raw_clip,
+                    model_size=whisper_model,
+                    cancel_event=cancel_ev,
+                )
+                _save_workspace_words(ws_dir, words)
+
             ass_path: Path | None = None
-            if words:
+            if words and payload.layout_mode != "uncropped":
                 ass_path = generate_ass_file(
                     words=words,
                     output_path=edit_work_dir / "captions.ass",
@@ -1037,9 +1275,18 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
                 raw_clip_path=raw_clip,
                 output_path=temp_render,
                 ass_path=ass_path,
+                layout_mode=payload.layout_mode,
                 crop_zoom=payload.crop_zoom,
                 crop_x=payload.crop_x,
                 crop_y=payload.crop_y,
+                split_ratio=payload.split_ratio,
+                face_x=payload.face_x,
+                face_y=payload.face_y,
+                face_zoom=payload.face_zoom,
+                game_x=payload.game_x,
+                game_y=payload.game_y,
+                game_zoom=payload.game_zoom,
+                cancel_event=cancel_ev,
             )
 
             temp_render.replace(final_output)
@@ -1048,21 +1295,35 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
 
             target["start_seconds"] = round(clamped_start, 2)
             target["end_seconds"] = round(clamped_end, 2)
+            target["layout_mode"] = payload.layout_mode
             target["crop_zoom"] = round(payload.crop_zoom, 3)
             target["crop_x"] = round(payload.crop_x, 3)
             target["crop_y"] = round(payload.crop_y, 3)
+            target["split_ratio"] = round(payload.split_ratio, 3)
+            target["face_x"] = round(payload.face_x, 3)
+            target["face_y"] = round(payload.face_y, 3)
+            target["face_zoom"] = round(payload.face_zoom, 3)
+            target["game_x"] = round(payload.game_x, 3)
+            target["game_y"] = round(payload.game_y, 3)
+            target["game_zoom"] = round(payload.game_zoom, 3)
             target["file_path"] = str(final_output)
             target["word_count"] = len(words)
             target["encoder_used"] = encoder_used
             target["whisper_device_used"] = whisper_device
             rerendered = True
+        except JobCancelledError as exc:
+            if temp_render and temp_render.exists():
+                temp_render.unlink(missing_ok=True)
+            raise HTTPException(status_code=499, detail="Clip re-render cancelled.") from exc
         finally:
+            _EDIT_CANCEL_EVENTS.pop(edit_key, None)
             shutil.rmtree(edit_work_dir, ignore_errors=True)
 
     manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     return {
         "clip": _enrich_clip_dict(target, video_slug),
         "rerendered": rerendered,
+        "reused_workspace": reused_workspace,
         "recent_jobs": _load_recent_jobs(),
     }
 

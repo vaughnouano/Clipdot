@@ -23,6 +23,8 @@ export interface CaptionPresetInfo {
 }
 
 export type AiProvider = "ollama" | "offline" | "gemini";
+export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
+export type ThemeMode = "light" | "dark";
 
 export interface OllamaStatus {
   available: boolean;
@@ -36,6 +38,8 @@ export interface OllamaStatus {
 export interface AppConfig {
   ai_providers: AiProvider[];
   default_ai_provider: AiProvider;
+  layout_modes: LayoutMode[];
+  default_layout_mode: LayoutMode;
   default_ollama_model: string;
   recommended_ollama_models: string[];
   gemini_models: string[];
@@ -81,9 +85,18 @@ export interface RenderedClip {
   word_count: number;
   encoder_used: string;
   whisper_device_used: string;
+  layout_mode: LayoutMode;
   crop_zoom: number;
   crop_x: number;
   crop_y: number;
+  split_ratio: number;
+  face_x: number;
+  face_y: number;
+  face_zoom: number;
+  game_x: number;
+  game_y: number;
+  game_zoom: number;
+  has_raw_workspace: boolean;
 }
 
 export interface ClipJobGroup {

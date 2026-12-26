@@ -31,7 +31,7 @@
 }
 
 :root {
-  /* Strict user palette hierarchy: #FAF6E9 -> #ECE8D9 -> #FFFDF6 -> #494949 */
+  /* Light Mode — Warm Parchment Palette (#FAF6E9 -> #ECE8D9 -> #FFFDF6 -> #494949) */
   --palette-canvas: #faf6e9;
   --palette-linen: #ece8d9;
   --palette-ivory: #fffdf6;
@@ -59,6 +59,34 @@
   --radius: 1rem;
 }
 
+.dark {
+  /* Warm Editorial Charcoal Dark Mode (cohesive warm stone, zero harsh neon) */
+  --palette-canvas: #181715;
+  --palette-linen: #22201d;
+  --palette-ivory: #272521;
+  --palette-ink: #faf6e9;
+
+  --background: #181715;
+  --foreground: #faf6e9;
+  --card: #272521;
+  --card-foreground: #faf6e9;
+  --popover: #272521;
+  --popover-foreground: #faf6e9;
+  --primary: #faf6e9;
+  --primary-foreground: #181715;
+  --secondary: #22201d;
+  --secondary-foreground: #ece8d9;
+  --muted: #22201d;
+  --muted-foreground: rgba(236, 232, 217, 0.58);
+  --accent: #2c2924;
+  --accent-foreground: #faf6e9;
+  --destructive: #c4514e;
+  --destructive-foreground: #fffdf6;
+  --border: rgba(250, 246, 233, 0.1);
+  --input: rgba(250, 246, 233, 0.13);
+  --ring: rgba(250, 246, 233, 0.32);
+}
+
 @layer base {
   * {
     @apply border-border;
@@ -67,14 +95,15 @@
   html,
   body {
     font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    background-color: var(--palette-canvas);
-    color: var(--palette-ink);
+    background-color: var(--background);
+    color: var(--foreground);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
-  /* Calm, natural sunlit parchment backdrop so frosted glass refracts real tonal shifts */
+  /* Calm, sunlit parchment backdrop (Light) */
   body {
     min-height: 100vh;
     background-image:
@@ -85,13 +114,36 @@
     background-size: 100% 100%, 100% 100%, 100% 100%, 22px 22px;
     background-attachment: fixed;
   }
+
+  /* Subtle warm studio backdrop (Dark) */
+  .dark body {
+    background-image:
+      radial-gradient(ellipse 64% 50% at 16% 6%, rgba(62, 57, 48, 0.32) 0%, rgba(24, 23, 21, 0) 62%),
+      radial-gradient(ellipse 54% 44% at 86% 18%, rgba(50, 46, 40, 0.28) 0%, rgba(24, 23, 21, 0) 66%),
+      radial-gradient(rgba(250, 246, 233, 0.035) 0.75px, transparent 0.75px);
+    background-size: 100% 100%, 100% 100%, 22px 22px;
+  }
 }
 
 /* ============================================================================
-   Tactile Surfaces & Natural Multi-Layer Physical Depth (No Generic Glows)
+   Tactile Surfaces & Natural Multi-Layer Physical Depth (Light + Dark)
    ============================================================================ */
 
-/* Recessed warm-linen tray (outer grouped sidebar container, stepper track, subtle wells) */
+.sidebar-shell {
+  background: rgba(250, 246, 233, 0.72);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-color: rgba(73, 68, 56, 0.1);
+  box-shadow: 1px 0 0 rgba(255, 253, 246, 0.85);
+}
+
+.dark .sidebar-shell {
+  background: rgba(24, 23, 21, 0.8);
+  border-color: rgba(250, 246, 233, 0.085);
+  box-shadow: 1px 0 0 rgba(0, 0, 0, 0.35);
+}
+
+/* Recessed warm-linen tray */
 .surface-tray {
   background: rgba(236, 232, 217, 0.66);
   backdrop-filter: blur(14px) saturate(112%);
@@ -102,7 +154,15 @@
     0 1px 0 rgba(255, 253, 246, 0.85);
 }
 
-/* Frosted ivory elevated card with calibrated contact + ambient shadow stack */
+.dark .surface-tray {
+  background: rgba(28, 26, 23, 0.82);
+  border: 1px solid rgba(250, 246, 233, 0.07);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.42),
+    0 1px 0 rgba(255, 253, 246, 0.04);
+}
+
+/* Frosted elevated card */
 .surface-glass {
   background: rgba(255, 253, 246, 0.76);
   backdrop-filter: blur(18px) saturate(120%);
@@ -116,7 +176,16 @@
     0 14px 28px -16px rgba(73, 68, 56, 0.1);
 }
 
-/* Slightly denser crisp elevated card (hero & active popovers) */
+.dark .surface-glass {
+  background: rgba(39, 37, 33, 0.76);
+  border: 1px solid rgba(250, 246, 233, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 253, 246, 0.075),
+    0 1px 2px rgba(0, 0, 0, 0.38),
+    0 8px 20px -10px rgba(0, 0, 0, 0.45);
+}
+
+/* Denser elevated card (hero & dialogs) */
 .surface-elevated {
   background: rgba(255, 253, 246, 0.86);
   backdrop-filter: blur(20px) saturate(122%);
@@ -129,7 +198,16 @@
     0 18px 34px -20px rgba(73, 68, 56, 0.11);
 }
 
-/* Interactive clip card hover lift — gentle physical elevation */
+.dark .surface-elevated {
+  background: rgba(41, 39, 34, 0.88);
+  border: 1px solid rgba(250, 246, 233, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 253, 246, 0.09),
+    0 2px 4px rgba(0, 0, 0, 0.42),
+    0 16px 34px -16px rgba(0, 0, 0, 0.58);
+}
+
+/* Interactive clip card */
 .surface-clip-card {
   background: rgba(255, 253, 246, 0.78);
   backdrop-filter: blur(18px) saturate(118%);
@@ -155,22 +233,54 @@
     0 22px 38px -20px rgba(73, 68, 56, 0.13);
 }
 
-/* Modul.so-style micro tag pill */
+.dark .surface-clip-card {
+  background: rgba(39, 37, 33, 0.78);
+  border: 1px solid rgba(250, 246, 233, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 253, 246, 0.075),
+    0 2px 4px rgba(0, 0, 0, 0.4),
+    0 14px 26px -14px rgba(0, 0, 0, 0.5);
+}
+
+.dark .surface-clip-card:hover {
+  border-color: rgba(250, 246, 233, 0.17);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 253, 246, 0.11),
+    0 4px 10px rgba(0, 0, 0, 0.45),
+    0 22px 36px -16px rgba(0, 0, 0, 0.62);
+}
+
+/* Micro tag pill */
 .micro-pill {
   background: rgba(236, 232, 217, 0.72);
   border: 1px solid rgba(73, 68, 56, 0.09);
   box-shadow: inset 0 1px 0 rgba(255, 253, 246, 0.72);
 }
 
-/* Frosted floating pill over video media (inspired by modul.so media tags) */
+.dark .micro-pill {
+  background: rgba(30, 28, 25, 0.85);
+  border: 1px solid rgba(250, 246, 233, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 253, 246, 0.05);
+}
+
+/* Floating frosted pill over video media */
 .glass-media-pill {
-  background: rgba(255, 253, 246, 0.82);
+  background: rgba(255, 253, 246, 0.84);
   backdrop-filter: blur(14px) saturate(130%);
   -webkit-backdrop-filter: blur(14px) saturate(130%);
   border: 1px solid rgba(255, 255, 255, 0.75);
+  color: #494949;
   box-shadow:
     0 1px 2px rgba(45, 42, 35, 0.14),
     0 4px 12px -4px rgba(45, 42, 35, 0.18);
+}
+
+.dark .glass-media-pill {
+  background: rgba(24, 23, 21, 0.78);
+  border: 1px solid rgba(250, 246, 233, 0.16);
+  color: #faf6e9;
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.42);
 }
 
 /* Tactile carved input / select well */
@@ -182,7 +292,15 @@
     0 1px 0 rgba(255, 253, 246, 0.78);
 }
 
-/* Subtle hairline scrollbar matching warm palette */
+.dark .surface-well {
+  background: rgba(24, 23, 21, 0.82);
+  border: 1px solid rgba(250, 246, 233, 0.11);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.45),
+    0 1px 0 rgba(255, 253, 246, 0.04);
+}
+
+/* Scrollbar */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -193,10 +311,18 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(73, 68, 56, 0.18);
+  background: rgba(73, 68, 56, 0.2);
   border-radius: 999px;
 }
 
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(250, 246, 233, 0.18);
+}
+
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(73, 68, 56, 0.32);
+  background: rgba(73, 68, 56, 0.34);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(250, 246, 233, 0.32);
 }
