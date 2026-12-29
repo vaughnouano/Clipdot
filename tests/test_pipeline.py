@@ -2387,6 +2387,385 @@ def test_render_stitched_mixed_hard_cut_then_xfade_timebase_regression(tmp_path:
     assert 5.3 <= info.duration <= 6.1
 
 
+def test_title_rename_per_clip_volume_mute_and_independent_thumbnail_zoom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify title-only save updates metadata & filename, per-clip volume/mute works on MAIN &
+    inserted clips, and thumbnail zoom persists independently of video crop_zoom."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "title_vol_thumb_321"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_old_title.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    manifest = {
+        "video_title": "Title Vol Thumb Test",
+        "video_url": "https://www.youtube.com/watch?v=321",
+        "video_duration": 3.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Old Title",
+                "start_seconds": 0.0,
+                "end_seconds": 3.0,
+                "virality_score": 8,
+                "reason": "Testing title, volume, and thumbnail zoom.",
+                "file_path": str(out_mp4),
+                "word_count": 0,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+                "crop_zoom": 1.0,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Title-only save updates clip_title AND renames the MP4 filename on disk cleanly
+    t_resp = client.patch(
+        "/api/clips/title_vol_thumb_321/1",
+        json={
+            "clip_title": "Brand New Ferrari Hook",
+            "reason": "Testing title, volume, and thumbnail zoom.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "fill",
+        },
+    )
+    assert t_resp.status_code == 200, t_resp.text
+    tbody = t_resp.json()
+    assert tbody["clip"]["clip_title"] == "Brand New Ferrari Hook"
+    assert tbody["clip"]["filename"] == "01_brand_new_ferrari_hook.mp4"
+    assert (slug_dir / "01_brand_new_ferrari_hook.mp4").is_file()
+
+    # 2. Independent thumbnail zoom (0.28x) persists without altering video's crop_zoom (1.0x)
+    th_resp = client.post(
+        "/api/clips/title_vol_thumb_321/1/thumbnail",
+        json={
+            "timestamp_seconds": 1.0,
+            "text_enabled": False,
+            "layout_mode": "wide",
+            "crop_zoom": 0.28,
+            "crop_x": 0.1,
+            "crop_y": -0.2,
+        },
+    )
+    assert th_resp.status_code == 200, th_resp.text
+    th_clip = th_resp.json()["clip"]
+    assert abs(th_clip["thumbnail_zoom"] - 0.28) < 0.01
+    assert abs(th_clip["crop_zoom"] - 1.0) < 0.01
+
+    # 3. Per-clip volume (0.35) & mute on split MAIN slices -> instant save + clean export
+    v_resp = client.patch(
+        "/api/clips/title_vol_thumb_321/1",
+        json={
+            "clip_title": "Brand New Ferrari Hook",
+            "reason": "Testing title, volume, and thumbnail zoom.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "fill",
+            "timeline_segments": [
+                {
+                    "id": "main_1",
+                    "kind": "main",
+                    "label": "Part 1",
+                    "duration": 3.0,
+                    "trim_start": 0.0,
+                    "trim_end": 1.5,
+                    "fit_mode": "cover",
+                    "muted": True,
+                    "volume": 0.0,
+                },
+                {
+                    "id": "main_2",
+                    "kind": "main",
+                    "label": "Part 2",
+                    "duration": 3.0,
+                    "trim_start": 1.5,
+                    "trim_end": 3.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "volume": 0.35,
+                },
+            ],
+        },
+    )
+    assert v_resp.status_code == 200, v_resp.text
+    vbody = v_resp.json()
+    assert vbody["instant_saved"] is True
+    assert vbody["clip"]["timeline_segments"][0]["muted"] is True
+    assert abs(vbody["clip"]["timeline_segments"][1]["volume"] - 0.35) < 0.01
+
+    exp_resp = client.post("/api/clips/title_vol_thumb_321/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked.width == 1080 and baked.height == 1920
+
+
+def test_numpy_zncc_tracker_follows_moving_object() -> None:
+    """Lightweight pure-NumPy ZNCC tracker follows a moving textured object accurately."""
+    import numpy as np
+
+    from src import tracker
+
+    h, w, n = 240, 160, 12
+    rng = np.random.default_rng(42)
+    frames = np.full((n, h, w), 35, dtype=np.uint8)
+    # Build a distinct textured 28x24 patch (e.g., license plate / logo)
+    patch = rng.integers(140, 250, size=(24, 28), dtype=np.uint8)
+    patch[8:16, 6:22] = 20
+
+    true_xs: list[float] = []
+    true_ys: list[float] = []
+    for i in range(n):
+        cx = 44 + i * 5
+        cy = 60 + i * 7
+        true_xs.append(cx / w)
+        true_ys.append(cy / h)
+        frames[i, cy - 12 : cy + 12, cx - 14 : cx + 14] = patch
+
+    timestamps = [i * 0.2 for i in range(n)]
+    kfs, conf = tracker.track_region_in_frames(
+        frames=frames,
+        timestamps=timestamps,
+        anchor_index=0,
+        init_x=true_xs[0],
+        init_y=true_ys[0],
+        init_w=28 / w,
+        init_h=24 / h,
+    )
+    assert len(kfs) >= 2
+    assert conf >= 0.75
+
+    # Verify interpolated end position matches actual moving object within 3%
+    spec = tracker.ShapeTrackSpec(
+        id="s1",
+        start_seconds=0.0,
+        end_seconds=timestamps[-1],
+        keyframes=tuple(kfs),
+    )
+    end_pos = tracker.interpolate_shape_at_time(spec, timestamps[-1])
+    assert end_pos is not None
+    assert abs(end_pos[0] - true_xs[-1]) < 0.03
+    assert abs(end_pos[1] - true_ys[-1]) < 0.03
+
+
+def test_fastapi_shape_tracking_instant_save_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shapes with changeable colors, keyframes, and object tracking save instantly and export cleanly."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    import server
+
+    hw = config.detect_hardware()
+    if not hw.ffmpeg_available:
+        pytest.skip("FFmpeg not installed")
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "shape_track_demo_555"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+    fake_temp.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.5:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    out_mp4 = slug_dir / "01_shape_demo.mp4"
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Track", "start": 0.2, "end": 0.9, "probability": 0.99}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Shape Demo",
+        "video_url": "https://www.youtube.com/watch?v=shape555",
+        "video_duration": 20.0,
+        "caption_preset": "Clean Bold White",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Shape Demo",
+                "start_seconds": 0.0,
+                "end_seconds": 2.5,
+                "virality_score": 9,
+                "reason": "Shape tracking test.",
+                "file_path": str(out_mp4),
+                "word_count": 1,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+                "crop_zoom": 1.0,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Run lightweight object tracker on the clip
+    tr_resp = client.post(
+        "/api/clips/shape_track_demo_555/1/track-shape",
+        json={
+            "anchor_time": 0.2,
+            "start_seconds": 0.0,
+            "end_seconds": 2.5,
+            "x": 0.5,
+            "y": 0.5,
+            "width": 0.24,
+            "height": 0.14,
+            "segment_kind": "main",
+            "segment_trim_start": 0.0,
+            "segment_trim_end": 2.5,
+            "segment_timeline_start": 0.0,
+            "segment_timeline_end": 2.5,
+            "layout_mode": "fill",
+            "crop_zoom": 1.0,
+        },
+    )
+    assert tr_resp.status_code == 200, tr_resp.text
+    tr_data = tr_resp.json()
+    assert len(tr_data["keyframes"]) >= 2
+    assert tr_data["sampled_frames"] >= 4
+
+    # 2. Save colored rounded shape with tracked keyframes -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/shape_track_demo_555/1",
+        json={
+            "clip_title": "Shape Demo",
+            "reason": "Shape tracking test.",
+            "start_seconds": 0.0,
+            "end_seconds": 2.5,
+            "layout_mode": "fill",
+            "shape_items": [
+                {
+                    "id": "shape_plate",
+                    "label": "Plate Mask",
+                    "shape": "rounded",
+                    "start_seconds": 0.0,
+                    "end_seconds": 2.5,
+                    "x": 0.5,
+                    "y": 0.5,
+                    "width": 0.24,
+                    "height": 0.14,
+                    "color": "#EF4444",
+                    "opacity": 0.9,
+                    "border_color": "#FFFFFF",
+                    "border_width": 2,
+                    "corner_radius": 0.2,
+                    "keyframes": tr_data["keyframes"],
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert pbody["clip"]["shape_items"][0]["color"] == "#EF4444"
+    assert len(pbody["clip"]["shape_items"][0]["keyframes"]) == len(tr_data["keyframes"])
+
+    # 3. Export MP4 bakes the animated keyframed shape cleanly into 1080x1920 MP4
+    exp_resp = client.post("/api/clips/shape_track_demo_555/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked.width == 1080 and baked.height == 1920
+
+    # 4. Free tier gates shape tracking cleanly with 403
+    monkeypatch.setenv("CLIPDOT_TIER", "free")
+    free_tr = client.post(
+        "/api/clips/shape_track_demo_555/1/track-shape",
+        json={
+            "anchor_time": 0.2,
+            "start_seconds": 0.0,
+            "end_seconds": 2.0,
+            "x": 0.5,
+            "y": 0.5,
+            "width": 0.2,
+            "height": 0.12,
+        },
+    )
+    assert free_tr.status_code == 403
+
+
+
+
 
 
 

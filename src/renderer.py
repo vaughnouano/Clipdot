@@ -313,6 +313,7 @@ def render_vertical_clip(
     game_y: float = 0.0,
     game_zoom: float = 1.1,
     audio_tracks: list[AudioTrackSpec] | None = None,
+    shape_overlay_path: Path | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[Path, str]:
     """
@@ -368,8 +369,11 @@ def render_vertical_clip(
         work_dir = ass_abs.parent
         ass_filter = f"ass={ass_abs.name}"
 
+    has_shape_overlay = bool(shape_overlay_path and shape_overlay_path.exists())
     vf_filter: str | None = None
     filter_complex: str | None = None
+    base_v_label = "basev" if has_shape_overlay else "outv"
+    inline_ass = None if has_shape_overlay else ass_filter
 
     if mode == "split":
         ratio = max(0.24, min(0.56, float(split_ratio)))
@@ -377,12 +381,12 @@ def render_vertical_clip(
         bot_h = OUTPUT_HEIGHT - top_h
         top_chain = _pane_crop_expr(OUTPUT_WIDTH, top_h, face_zoom, face_x, face_y)
         bot_chain = _pane_crop_expr(OUTPUT_WIDTH, bot_h, game_zoom, game_x, game_y)
-        post_chain = f",{ass_filter}" if ass_filter else ""
+        post_chain = f",{inline_ass}" if inline_ass else ""
         filter_complex = (
             f"[0:v]split=2[facesrc][gamesrc];"
             f"[facesrc]{top_chain}[top];"
             f"[gamesrc]{bot_chain}[bot];"
-            f"[top][bot]vstack=inputs=2,setsar=1{post_chain}[outv]"
+            f"[top][bot]vstack=inputs=2,setsar=1{post_chain}[{base_v_label}]"
         )
     else:
         zoom = max(0.15, min(2.2, float(crop_zoom)))
@@ -407,8 +411,8 @@ def render_vertical_clip(
                 f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos",
                 "setsar=1",
             ]
-            if ass_filter:
-                vf_parts.append(ass_filter)
+            if inline_ass:
+                vf_parts.append(inline_ass)
             vf_filter = ",".join(vf_parts)
         else:
             fg_crop = _build_wide_fg_crop(zoom, x_factor)
@@ -420,16 +424,41 @@ def render_vertical_clip(
                 f"eq=brightness=-0.08"
             )
             overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
-            post_chain = f",setsar=1,{ass_filter}" if ass_filter else ",setsar=1"
+            post_chain = f",setsar=1,{inline_ass}" if inline_ass else ",setsar=1"
             filter_complex = (
                 f"[0:v]split=2[bgsrc][fgsrc];"
                 f"[bgsrc]{bg_chain}[bg];"
                 f"[fgsrc]{fg_crop}[fg];"
-                f"[bg][fg]overlay=(W-w)/2:'{overlay_y}'{post_chain}[outv]"
+                f"[bg][fg]overlay=(W-w)/2:'{overlay_y}'{post_chain}[{base_v_label}]"
             )
 
+    extra_input_args: list[str] = []
+    next_input_idx = 1
+
+    if has_shape_overlay and shape_overlay_path is not None:
+        shape_idx = next_input_idx
+        extra_input_args.extend(["-i", str(shape_overlay_path.resolve())])
+        next_input_idx += 1
+        fc_shape: list[str] = []
+        if filter_complex:
+            fc_shape.append(filter_complex)
+        elif vf_filter:
+            fc_shape.append(f"[0:v]{vf_filter}[{base_v_label}]")
+            vf_filter = None
+        else:
+            fc_shape.append(f"[0:v]null[{base_v_label}]")
+        fc_shape.append(f"[{shape_idx}:v]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear[shov]")
+        if ass_filter:
+            fc_shape.append(
+                f"[{base_v_label}][shov]overlay=0:0:shortest=1:format=auto,format=yuv420p,{ass_filter}[outv]"
+            )
+        else:
+            fc_shape.append(
+                f"[{base_v_label}][shov]overlay=0:0:shortest=1:format=auto,format=yuv420p[outv]"
+            )
+        filter_complex = ";".join(fc_shape)
+
     active_music = [t for t in (audio_tracks or []) if not t.muted and t.path.exists()]
-    music_input_args: list[str] = []
     audio_map_label = "0:a?"
     if active_music:
         fc_parts: list[str] = []
@@ -454,10 +483,10 @@ def render_vertical_clip(
         mix_inputs, mix_filters, next_audio_lbl = _build_audio_mix_graph(
             base_audio_label="basea",
             audio_tracks=active_music,
-            start_input_index=1,
+            start_input_index=next_input_idx,
             total_video_duration=raw_dur,
         )
-        music_input_args.extend(mix_inputs)
+        extra_input_args.extend(mix_inputs)
         fc_parts.extend(mix_filters)
         filter_complex = ";".join(fc_parts)
         audio_map_label = f"[{next_audio_lbl}]"
@@ -475,7 +504,7 @@ def render_vertical_clip(
             "-i",
             str(raw_clip_abs),
         ]
-        cmd.extend(music_input_args)
+        cmd.extend(extra_input_args)
         if filter_complex:
             cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]", "-map", audio_map_label])
         elif vf_filter:
@@ -753,6 +782,7 @@ class TimelineSegmentSpec:
     trim_end: float | None = None
     fit_mode: str = "cover"  # "cover" | "contain" (for inserted clips)
     muted: bool = False
+    volume: float = 1.0
     crop_zoom: float = 1.0
     crop_x: float = 0.0
     crop_y: float = 0.0
@@ -853,6 +883,7 @@ def render_stitched_clip(
     game_y: float = 0.0,
     game_zoom: float = 1.1,
     audio_tracks: list[AudioTrackSpec] | None = None,
+    shape_overlay_path: Path | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[Path, str]:
     """
@@ -975,10 +1006,12 @@ def render_stitched_clip(
                     f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
 
-        if not seg.muted and has_audio_stream(seg_abs):
+        seg_vol = max(0.0, min(2.0, float(seg.volume)))
+        if not seg.muted and seg_vol > 0.005 and has_audio_stream(seg_abs):
+            vol_filter = f",volume={seg_vol:.3f}" if abs(seg_vol - 1.0) > 0.01 else ""
             filter_parts.append(
                 f"[{idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{seg_dur:.3f},asetpts=PTS-STARTPTS[{a_out}]"
+                f"atrim=0:{seg_dur:.3f},asetpts=PTS-STARTPTS{vol_filter}[{a_out}]"
             )
         else:
             filter_parts.append(
@@ -1038,6 +1071,17 @@ def render_stitched_clip(
         final_v = cur_v
         final_a = cur_a
 
+    next_inp_idx = n_segs
+    if shape_overlay_path is not None and shape_overlay_path.exists():
+        shape_inp_idx = next_inp_idx
+        input_args.extend(["-i", str(shape_overlay_path.resolve())])
+        next_inp_idx += 1
+        filter_parts.append(f"[{shape_inp_idx}:v]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear[shov]")
+        filter_parts.append(
+            f"[{final_v}][shov]overlay=0:0:shortest=1:format=auto,format=yuv420p[vshaped]"
+        )
+        final_v = "vshaped"
+
     if ass_filter:
         filter_parts.append(f"[{final_v}]{ass_filter}[outv]")
         out_v_label = "[outv]"
@@ -1051,7 +1095,7 @@ def render_stitched_clip(
         mix_inputs, mix_filters, mixed_a_lbl = _build_audio_mix_graph(
             base_audio_label=final_a,
             audio_tracks=active_music,
-            start_input_index=n_segs,
+            start_input_index=next_inp_idx,
             total_video_duration=total_out_dur,
         )
         input_args.extend(mix_inputs)

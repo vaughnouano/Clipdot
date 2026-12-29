@@ -286,6 +286,13 @@ export function App() {
           }
         : prev
     );
+    if (data.clip) {
+      setEditingClip((prev) =>
+        prev && prev.video_slug === data.clip.video_slug && prev.index === data.clip.index
+          ? (data.clip as RenderedClip)
+          : prev
+      );
+    }
   }
 
   async function handleExportClip(clip: RenderedClip): Promise<RenderedClip> {

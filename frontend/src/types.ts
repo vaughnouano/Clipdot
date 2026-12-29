@@ -48,6 +48,7 @@ export interface EntitlementsInfo {
 export type AiProvider = "ollama" | "offline" | "gemini";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
 export type HookStyle = "pill" | "dark" | "highlight" | "bold";
+export type ShapeKind = "rect" | "rounded" | "ellipse";
 export type TransitionType =
   | "none"
   | "fade"
@@ -100,6 +101,32 @@ export interface AudioTrackItem {
   muted: boolean;
 }
 
+export interface ShapeKeyframe {
+  t: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ShapeTrackItem {
+  id: string;
+  label: string;
+  shape: ShapeKind;
+  start_seconds: number;
+  end_seconds: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  opacity: number;
+  border_color: string;
+  border_width: number;
+  corner_radius: number;
+  keyframes: ShapeKeyframe[];
+}
+
 export interface TimelineSegment {
   id: string;
   kind: "main" | "attachment" | "library_clip" | "source_range";
@@ -112,6 +139,7 @@ export interface TimelineSegment {
   trim_end: number;
   fit_mode: "cover" | "contain";
   muted: boolean;
+  volume?: number;
   crop_zoom?: number;
   crop_x?: number;
   crop_y?: number;
@@ -213,10 +241,14 @@ export interface RenderedClip {
   thumbnail_y?: number;
   thumbnail_scale?: number;
   thumbnail_vibrancy?: boolean;
+  thumbnail_zoom?: number;
+  thumbnail_crop_x?: number;
+  thumbnail_crop_y?: number;
   timeline_segments?: TimelineSegment[];
   hook_items?: HookTrackItem[] | null;
   caption_items?: CaptionTrackItem[] | null;
   audio_items?: AudioTrackItem[] | null;
+  shape_items?: ShapeTrackItem[] | null;
   total_timeline_duration?: number;
   inserted_clip_count?: number;
   has_raw_workspace: boolean;

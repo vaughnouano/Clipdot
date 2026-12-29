@@ -57,6 +57,12 @@ PRO_FEATURES: dict[str, ProFeatureSpec] = {
         version="v1",
         description="Insert local or library clips before/after generated shorts with instant zero-render timeline editing.",
     ),
+    "pro_shape_tracking": ProFeatureSpec(
+        key="pro_shape_tracking",
+        name="Keyframed Shapes & Object Tracking",
+        version="v1",
+        description="Add customizable colored shapes with keyframes and lightweight automatic area tracking.",
+    ),
     "pro_local_video_upload": ProFeatureSpec(
         key="pro_local_video_upload",
         name="Local Video Upload",

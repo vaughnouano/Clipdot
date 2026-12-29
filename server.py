@@ -97,6 +97,12 @@ from src.subtitles import (
     generate_ass_file,
     remap_words_for_timeline,
 )
+from src.tracker import (
+    ShapeKeyframe,
+    ShapeTrackSpec,
+    render_shapes_overlay_video,
+    track_region_in_video,
+)
 from src.transcriber import WordTimestamp, transcribe_audio_fallback, transcribe_clip_words
 from src.viral_finder import (
     GeminiUsageMetadata,
@@ -344,6 +350,7 @@ def _enrich_timeline_segments(
             "trim_end": main_dur,
             "fit_mode": "cover",
             "muted": False,
+            "volume": 1.0,
             "transition_type": "none",
             "transition_duration": 0.4,
             "media_url": main_media_url,
@@ -381,6 +388,7 @@ def _enrich_timeline_segments(
                 "trim_end": round(t_end, 2),
                 "fit_mode": "cover",
                 "muted": bool(raw_seg.get("muted", False)),
+                "volume": round(max(0.0, min(2.0, float(raw_seg.get("volume", 1.0)))), 2),
                 "transition_type": t_type,
                 "transition_duration": t_dur,
                 "media_url": main_media_url,
@@ -442,6 +450,7 @@ def _enrich_timeline_segments(
                 "trim_end": round(t_end, 2),
                 "fit_mode": "contain" if str(raw_seg.get("fit_mode")) == "contain" else "cover",
                 "muted": bool(raw_seg.get("muted", False)),
+                "volume": round(max(0.0, min(2.0, float(raw_seg.get("volume", 1.0)))), 2),
                 "crop_zoom": round(max(0.15, min(2.2, float(raw_seg.get("crop_zoom", 0.32 if str(raw_seg.get("fit_mode")) == "contain" else 1.0)))), 3),
                 "crop_x": round(max(-1.0, min(1.0, float(raw_seg.get("crop_x", 0.0)))), 3),
                 "crop_y": round(max(-1.0, min(1.0, float(raw_seg.get("crop_y", 0.0)))), 3),
@@ -593,10 +602,26 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "thumbnail_y": float(clip.get("thumbnail_y", 0.2)),
         "thumbnail_scale": float(clip.get("thumbnail_scale", 1.15)),
         "thumbnail_vibrancy": bool(clip.get("thumbnail_vibrancy", True)),
+        "thumbnail_zoom": (
+            float(clip["thumbnail_zoom"])
+            if clip.get("thumbnail_zoom") is not None
+            else float(clip.get("crop_zoom", 1.0))
+        ),
+        "thumbnail_crop_x": (
+            float(clip["thumbnail_crop_x"])
+            if clip.get("thumbnail_crop_x") is not None
+            else float(clip.get("crop_x", 0.0))
+        ),
+        "thumbnail_crop_y": (
+            float(clip["thumbnail_crop_y"])
+            if clip.get("thumbnail_crop_y") is not None
+            else float(clip.get("crop_y", 0.0))
+        ),
         "timeline_segments": timeline_segments,
         "hook_items": clip.get("hook_items"),
         "caption_items": clip.get("caption_items"),
         "audio_items": _enrich_audio_items(clip, folder_name, clip_idx),
+        "shape_items": clip.get("shape_items") or [],
         "total_timeline_duration": total_timeline_duration,
         "inserted_clip_count": inserted_clip_count,
         "has_raw_workspace": has_raw_workspace,
@@ -754,6 +779,7 @@ class TimelineSegmentPayload(BaseModel):
     trim_end: float | None = Field(default=None, ge=0.1)
     fit_mode: Literal["cover", "contain"] = "cover"
     muted: bool = False
+    volume: float = Field(default=1.0, ge=0.0, le=2.0)
     crop_zoom: float = Field(default=1.0, ge=0.15, le=2.2)
     crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
@@ -803,6 +829,62 @@ class AudioTrackItemPayload(BaseModel):
     muted: bool = False
 
 
+class ShapeKeyframePayload(BaseModel):
+    t: float = Field(..., ge=0.0)
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    width: float = Field(..., ge=0.02, le=1.0)
+    height: float = Field(..., ge=0.02, le=1.0)
+
+
+class ShapeTrackItemPayload(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    label: str = Field(default="Shape", max_length=120)
+    shape: Literal["rect", "rounded", "ellipse"] = "rounded"
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    end_seconds: float = Field(default=4.0, gt=0.0)
+    x: float = Field(default=0.5, ge=0.0, le=1.0)
+    y: float = Field(default=0.5, ge=0.0, le=1.0)
+    width: float = Field(default=0.28, ge=0.02, le=1.0)
+    height: float = Field(default=0.14, ge=0.02, le=1.0)
+    color: str = Field(default="#181715", max_length=16)
+    opacity: float = Field(default=0.92, ge=0.05, le=1.0)
+    border_color: str = Field(default="#FFFFFF", max_length=16)
+    border_width: float = Field(default=0.0, ge=0.0, le=12.0)
+    corner_radius: float = Field(default=0.22, ge=0.0, le=0.5)
+    keyframes: list[ShapeKeyframePayload] = Field(default_factory=list)
+
+
+class TrackShapeRequest(BaseModel):
+    anchor_time: float = Field(..., ge=0.0)
+    start_seconds: float = Field(..., ge=0.0)
+    end_seconds: float = Field(..., gt=0.0)
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    width: float = Field(..., ge=0.02, le=1.0)
+    height: float = Field(..., ge=0.02, le=1.0)
+    segment_kind: Literal["main", "attachment", "library_clip", "source_range"] = "main"
+    segment_source_filename: str | None = None
+    segment_source_video_slug: str | None = None
+    segment_source_clip_index: int | None = None
+    segment_trim_start: float = Field(default=0.0, ge=0.0)
+    segment_trim_end: float | None = Field(default=None, ge=0.1)
+    segment_timeline_start: float = Field(default=0.0, ge=0.0)
+    segment_timeline_end: float = Field(default=10.0, gt=0.0)
+    segment_fit_mode: Literal["cover", "contain"] = "cover"
+    layout_mode: Literal["fill", "split", "wide", "uncropped"] = DEFAULT_LAYOUT_MODE
+    crop_zoom: float = Field(default=1.0, ge=0.15, le=2.2)
+    crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    split_ratio: float = Field(default=0.36, ge=0.24, le=0.56)
+    face_x: float = Field(default=0.78, ge=-1.0, le=1.0)
+    face_y: float = Field(default=-0.75, ge=-1.0, le=1.0)
+    face_zoom: float = Field(default=2.4, ge=1.2, le=4.5)
+    game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
+
+
 class UpdateClipRequest(BaseModel):
     clip_title: str = Field(..., min_length=1, max_length=160)
     reason: str = Field(default="", max_length=500)
@@ -832,6 +914,7 @@ class UpdateClipRequest(BaseModel):
     hook_items: list[HookTrackItemPayload] | None = None
     caption_items: list[CaptionTrackItemPayload] | None = None
     audio_items: list[AudioTrackItemPayload] | None = None
+    shape_items: list[ShapeTrackItemPayload] | None = None
     clear_caption_items: bool = False
     bake_now: bool = False
 
@@ -1782,6 +1865,9 @@ def api_generate_clip_thumbnail(
         target["thumbnail_y"] = round(payload.text_y, 3)
         target["thumbnail_scale"] = round(payload.text_scale, 3)
         target["thumbnail_vibrancy"] = bool(payload.enhance_vibrancy)
+        target["thumbnail_zoom"] = round(crop_zoom, 3)
+        target["thumbnail_crop_x"] = round(crop_x, 3)
+        target["thumbnail_crop_y"] = round(crop_y, 3)
 
         manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         enriched = _enrich_clip_dict(target, video_slug)
@@ -2154,6 +2240,7 @@ def _bake_clip_from_workspace(
                         trim_end=te,
                         fit_mode="cover",
                         muted=bool(seg.get("muted", False)),
+                        volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                         transition_type=t_type,
                         transition_duration=t_dur,
                     )
@@ -2174,6 +2261,7 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                             crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
                             crop_x=float(seg.get("crop_x", 0.0)),
                             crop_y=float(seg.get("crop_y", 0.0)),
@@ -2198,6 +2286,7 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                             crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
                             crop_x=float(seg.get("crop_x", 0.0)),
                             crop_y=float(seg.get("crop_y", 0.0)),
@@ -2227,6 +2316,7 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                             crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
                             crop_x=float(seg.get("crop_x", 0.0)),
                             crop_y=float(seg.get("crop_y", 0.0)),
@@ -2235,15 +2325,17 @@ def _bake_clip_from_workspace(
                         )
                     )
 
-    single_main_trimmed = (
+    single_main_modified = (
         len(resolved_specs) == 1
         and resolved_specs[0].kind == "main"
         and (
             resolved_specs[0].trim_start > 0.05
             or (resolved_specs[0].trim_end is not None and resolved_specs[0].trim_end < clip_dur - 0.05)
+            or resolved_specs[0].muted
+            or abs(resolved_specs[0].volume - 1.0) > 0.01
         )
     )
-    use_stitched = len(resolved_specs) > 1 or single_main_trimmed
+    use_stitched = len(resolved_specs) > 1 or single_main_modified
 
     # Compute exact output timeline coordinates for every kept Main slice (accounting for xfade overlaps!)
     effective_words = words
@@ -2396,6 +2488,59 @@ def _bake_clip_from_workspace(
                     )
                 )
 
+        # Render optional keyframed shapes into a lightweight RGBA overlay video
+        shape_overlay_path: Path | None = None
+        raw_shapes = target.get("shape_items")
+        if isinstance(raw_shapes, list) and raw_shapes and (layout_mode != "uncropped" or use_stitched):
+            shape_specs: list[ShapeTrackSpec] = []
+            for s_item in raw_shapes:
+                if not isinstance(s_item, dict):
+                    continue
+                raw_kfs = s_item.get("keyframes") or []
+                parsed_kfs = tuple(
+                    sorted(
+                        (
+                            ShapeKeyframe(
+                                t=max(0.0, float(k.get("t", 0.0))),
+                                x=max(0.0, min(1.0, float(k.get("x", 0.5)))),
+                                y=max(0.0, min(1.0, float(k.get("y", 0.5)))),
+                                width=max(0.02, min(1.0, float(k.get("width", 0.25)))),
+                                height=max(0.02, min(1.0, float(k.get("height", 0.14)))),
+                            )
+                            for k in raw_kfs
+                            if isinstance(k, dict)
+                        ),
+                        key=lambda kf: kf.t,
+                    )
+                )
+                shape_specs.append(
+                    ShapeTrackSpec(
+                        id=str(s_item.get("id") or "shape"),
+                        label=str(s_item.get("label") or "Shape"),
+                        shape=str(s_item.get("shape") or "rounded"),
+                        start_seconds=max(0.0, float(s_item.get("start_seconds", 0.0))),
+                        end_seconds=max(0.1, float(s_item.get("end_seconds", clip_dur))),
+                        x=max(0.0, min(1.0, float(s_item.get("x", 0.5)))),
+                        y=max(0.0, min(1.0, float(s_item.get("y", 0.5)))),
+                        width=max(0.02, min(1.0, float(s_item.get("width", 0.28)))),
+                        height=max(0.02, min(1.0, float(s_item.get("height", 0.14)))),
+                        color=str(s_item.get("color") or "#181715"),
+                        opacity=max(0.05, min(1.0, float(s_item.get("opacity", 0.92)))),
+                        border_color=str(s_item.get("border_color") or "#FFFFFF"),
+                        border_width=max(0.0, min(12.0, float(s_item.get("border_width", 0.0)))),
+                        corner_radius=max(0.0, min(0.5, float(s_item.get("corner_radius", 0.22)))),
+                        keyframes=parsed_kfs,
+                    )
+                )
+            if shape_specs:
+                total_shape_dur = acc_dur if (use_stitched and resolved_specs) else clip_dur
+                shape_overlay_path = render_shapes_overlay_video(
+                    shapes=shape_specs,
+                    total_duration=max(0.5, total_shape_dur),
+                    output_mov=edit_work_dir / "shapes_overlay.mov",
+                    cancel_event=cancel_ev,
+                )
+
         if use_stitched:
             _rendered_path, encoder_used = render_stitched_clip(
                 segments=resolved_specs,
@@ -2413,6 +2558,7 @@ def _bake_clip_from_workspace(
                 game_y=float(target.get("game_y", 0.0)),
                 game_zoom=float(target.get("game_zoom", 1.1)),
                 audio_tracks=resolved_audio or None,
+                shape_overlay_path=shape_overlay_path,
                 cancel_event=cancel_ev,
             )
         else:
@@ -2432,6 +2578,7 @@ def _bake_clip_from_workspace(
                 game_y=float(target.get("game_y", 0.0)),
                 game_zoom=float(target.get("game_zoom", 1.1)),
                 audio_tracks=resolved_audio or None,
+                shape_overlay_path=shape_overlay_path,
                 cancel_event=cancel_ev,
             )
 
@@ -2446,6 +2593,104 @@ def _bake_clip_from_workspace(
         raise
     finally:
         shutil.rmtree(edit_work_dir, ignore_errors=True)
+
+
+@app.post("/api/clips/{video_slug}/{clip_index}/track-shape")
+def api_track_shape_region(
+    video_slug: str, clip_index: int, payload: TrackShapeRequest
+) -> dict[str, Any]:
+    """Run lightweight bidirectional NumPy ZNCC object tracking on the selected shape area."""
+    if not has_feature("pro_shape_tracking"):
+        raise HTTPException(status_code=403, detail="Shape object tracking requires Clipdot Pro.")
+
+    folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    ws_dir = _clip_workspace_dir(folder, clip_index)
+    ws_raw_clip = ws_dir / "raw_clip.mp4"
+    existing_clip_file = Path(str(target.get("file_path") or ""))
+
+    video_path: Path | None = None
+    if payload.segment_kind == "main":
+        video_path = ws_raw_clip if ws_raw_clip.is_file() else existing_clip_file
+    elif payload.segment_kind == "attachment" and payload.segment_source_filename:
+        att_dir = _clip_attachments_dir(folder, clip_index).resolve()
+        cand = (att_dir / payload.segment_source_filename).resolve()
+        if str(cand).startswith(str(att_dir)) and cand.is_file():
+            video_path = cand
+    elif payload.segment_kind == "library_clip" and payload.segment_source_video_slug and payload.segment_source_clip_index:
+        video_path = _resolve_library_clip_path(
+            payload.segment_source_video_slug, int(payload.segment_source_clip_index)
+        )
+    elif payload.segment_kind == "source_range":
+        src_slug = payload.segment_source_video_slug or video_slug
+        video_path = _resolve_cached_source_video(src_slug)
+
+    if not video_path or not video_path.is_file():
+        raise HTTPException(status_code=404, detail="Source video segment not found for tracking.")
+
+    seg_tl_start = max(0.0, float(payload.segment_timeline_start))
+    seg_tl_end = max(seg_tl_start + 0.2, float(payload.segment_timeline_end))
+    track_tl_start = max(seg_tl_start, float(payload.start_seconds))
+    track_tl_end = min(seg_tl_end, float(payload.end_seconds))
+    if track_tl_end <= track_tl_start + 0.15:
+        track_tl_start = seg_tl_start
+        track_tl_end = seg_tl_end
+
+    # Cap single tracking run at 25s around anchor for instant <1s responsiveness
+    if track_tl_end - track_tl_start > 25.0:
+        half = 12.5
+        track_tl_start = max(seg_tl_start, min(track_tl_end - 25.0, payload.anchor_time - half))
+        track_tl_end = min(seg_tl_end, track_tl_start + 25.0)
+
+    local_start = max(0.0, float(payload.segment_trim_start) + (track_tl_start - seg_tl_start))
+    local_end = local_start + max(0.2, track_tl_end - track_tl_start)
+    if payload.segment_trim_end is not None:
+        local_end = min(float(payload.segment_trim_end), local_end)
+    if local_end <= local_start + 0.1:
+        local_end = local_start + 0.25
+
+    try:
+        res = track_region_in_video(
+            video_path=video_path,
+            local_start=local_start,
+            local_end=local_end,
+            timeline_offset=track_tl_start,
+            anchor_time_timeline=max(track_tl_start, min(track_tl_end, float(payload.anchor_time))),
+            init_x=payload.x,
+            init_y=payload.y,
+            init_w=payload.width,
+            init_h=payload.height,
+            seg_kind=payload.segment_kind,
+            seg_fit_mode=payload.segment_fit_mode,
+            layout_mode=payload.layout_mode,
+            crop_zoom=payload.crop_zoom,
+            crop_x=payload.crop_x,
+            crop_y=payload.crop_y,
+            split_ratio=payload.split_ratio,
+            face_x=payload.face_x,
+            face_y=payload.face_y,
+            face_zoom=payload.face_zoom,
+            game_x=payload.game_x,
+            game_y=payload.game_y,
+            game_zoom=payload.game_zoom,
+        )
+    except Exception as exc:
+        logger.exception("Object tracking failed for %s #%d", video_slug, clip_index)
+        raise HTTPException(status_code=500, detail=f"Object tracking failed: {exc}") from exc
+
+    return {
+        "keyframes": [
+            {"t": kf.t, "x": kf.x, "y": kf.y, "width": kf.width, "height": kf.height}
+            for kf in res.keyframes
+        ],
+        "sampled_frames": res.sampled_frames,
+        "confidence": res.confidence,
+        "elapsed_ms": res.elapsed_ms,
+    }
 
 
 @app.post("/api/clips/{video_slug}/{clip_index}/export")
@@ -2587,6 +2832,14 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     )
     audio_items_changed = payload.audio_items is not None and new_audio_items_dicts != old_audio_items
 
+    old_shape_items = target.get("shape_items") or []
+    new_shape_items_dicts = (
+        [item.model_dump() for item in payload.shape_items]
+        if payload.shape_items is not None
+        else old_shape_items
+    )
+    shape_items_changed = payload.shape_items is not None and new_shape_items_dicts != old_shape_items
+
     timing_changed = abs(payload.start_seconds - old_start) > 0.1 or abs(payload.end_seconds - old_end) > 0.1
     visual_changed = (
         payload.layout_mode != old_mode
@@ -2613,10 +2866,23 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or hook_items_changed
         or caption_items_changed
         or audio_items_changed
+        or shape_items_changed
     )
 
-    target["clip_title"] = payload.clip_title.strip()
+    old_title = str(target.get("clip_title") or "").strip()
+    new_title = payload.clip_title.strip()
+    target["clip_title"] = new_title
     target["reason"] = payload.reason.strip()
+    # If the clip title changed without needing a re-render, keep the on-disk filename synced so Save As uses the new title
+    if new_title != old_title and not timing_changed and not visual_changed:
+        existing_fp = Path(str(target.get("file_path") or ""))
+        desired_fp = folder / f"{clip_index:02d}_{slugify(new_title, max_len=40)}.mp4"
+        if existing_fp.is_file() and existing_fp.resolve() != desired_fp.resolve():
+            try:
+                existing_fp.replace(desired_fp)
+                target["file_path"] = str(desired_fp)
+            except OSError:
+                pass
     rerendered = False
     reused_workspace = False
     instant_saved = False
@@ -2660,6 +2926,8 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
             target["caption_items"] = new_caption_items_dicts
         if payload.audio_items is not None:
             target["audio_items"] = new_audio_items_dicts
+        if payload.shape_items is not None:
+            target["shape_items"] = new_shape_items_dicts
         target["render_dirty"] = True
         reused_workspace = True
         instant_saved = True

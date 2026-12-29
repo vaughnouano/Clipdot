@@ -8,6 +8,8 @@ import {
   Clock,
   Copy,
   Crop,
+  Crosshair,
+  Diamond,
   Download,
   Film,
   FolderPlus,
@@ -21,6 +23,7 @@ import {
   RotateCcw,
   Save,
   Scissors,
+  Shapes,
   SkipBack,
   Sparkles,
   Square,
@@ -53,11 +56,14 @@ import {
   computeTimelineSpans,
   findActiveCaptionItem,
   findActiveHookItems,
+  findActiveShapes,
   getHookBannerStyle,
   getWidePreviewStyle,
   HOOK_STYLE_OPTIONS,
+  interpolateShapeAtTime,
   remapCaptionItemWords,
   resolveCaptionPreset,
+  upsertShapeKeyframe,
   type ComputedTimelineSpan,
 } from "@/lib/overlays";
 import type {
@@ -69,10 +75,24 @@ import type {
   HookTrackItem,
   LayoutMode,
   RenderedClip,
+  ShapeKeyframe,
+  ShapeKind,
+  ShapeTrackItem,
   TimelineSegment,
   TransitionType,
   WordCue,
 } from "@/types";
+
+const SHAPE_COLOR_SWATCHES = [
+  "#181715",
+  "#FFFFFF",
+  "#EF4444",
+  "#F59E0B",
+  "#22C55E",
+  "#3B82F6",
+  "#8B5CF6",
+  "#EC4899",
+];
 
 const TRANSITION_OPTIONS: { id: TransitionType; label: string; desc: string }[] = [
   { id: "none", label: "Cut (None)", desc: "Instant clean jump cut" },
@@ -122,6 +142,7 @@ export interface ClipEditPayload {
     trim_end: number;
     fit_mode: "cover" | "contain";
     muted: boolean;
+    volume: number;
     crop_zoom: number;
     crop_x: number;
     crop_y: number;
@@ -131,6 +152,7 @@ export interface ClipEditPayload {
   hook_items?: HookTrackItem[];
   caption_items?: CaptionTrackItem[];
   audio_items?: AudioTrackItem[];
+  shape_items?: ShapeTrackItem[];
   clear_caption_items?: boolean;
 }
 
@@ -228,6 +250,34 @@ function serializeAudioItemsForCompare(items: AudioTrackItem[]) {
   }));
 }
 
+function serializeShapeItemsForCompare(items: ShapeTrackItem[]) {
+  return items.map((s) => ({
+    id: s.id,
+    label: s.label.trim() || "Shape",
+    shape: s.shape,
+    start_seconds: Number(s.start_seconds.toFixed(2)),
+    end_seconds: Number(s.end_seconds.toFixed(2)),
+    x: Number(s.x.toFixed(4)),
+    y: Number(s.y.toFixed(4)),
+    width: Number(s.width.toFixed(4)),
+    height: Number(s.height.toFixed(4)),
+    color: s.color || "#181715",
+    opacity: Number(s.opacity.toFixed(2)),
+    border_color: s.border_color || "#FFFFFF",
+    border_width: Number(s.border_width.toFixed(1)),
+    corner_radius: Number(s.corner_radius.toFixed(2)),
+    keyframes: [...(s.keyframes || [])]
+      .sort((a, b) => a.t - b.t)
+      .map((k) => ({
+        t: Number(k.t.toFixed(3)),
+        x: Number(k.x.toFixed(4)),
+        y: Number(k.y.toFixed(4)),
+        width: Number(k.width.toFixed(4)),
+        height: Number(k.height.toFixed(4)),
+      })),
+  }));
+}
+
 function serializeSegmentsForCompare(segs: TimelineSegment[]) {
   return segs.map((s) => ({
     id: s.id,
@@ -241,6 +291,7 @@ function serializeSegmentsForCompare(segs: TimelineSegment[]) {
     trim_end: Number((s.trim_end ?? s.duration).toFixed(2)),
     fit_mode: s.fit_mode || "cover",
     muted: Boolean(s.muted),
+    volume: Number(Math.max(0, Math.min(2, s.volume ?? 1.0)).toFixed(2)),
     crop_zoom: Number((s.crop_zoom ?? (s.fit_mode === "contain" ? 0.32 : 1.0)).toFixed(3)),
     crop_x: Number((s.crop_x ?? 0).toFixed(3)),
     crop_y: Number((s.crop_y ?? 0).toFixed(3)),
@@ -311,8 +362,38 @@ export function ClipEditorDialog({
   const [thumbY, setThumbY] = useState(0.2);
   const [thumbScale, setThumbScale] = useState(1.15);
   const [thumbVibrancy, setThumbVibrancy] = useState(true);
+  const [thumbZoom, setThumbZoom] = useState(1.0);
+  const [thumbCropX, setThumbCropX] = useState(0.0);
+  const [thumbCropY, setThumbCropY] = useState(0.0);
   const [generatingThumb, setGeneratingThumb] = useState(false);
   const [thumbSavedFlash, setThumbSavedFlash] = useState(false);
+
+  // Resizable Studio Panels (Left Media Bin, Right Inspector, Bottom Timeline) persisted in localStorage
+  const [leftPaneWidth, setLeftPaneWidth] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(196, Math.min(520, Number(saved.left) || 272));
+    } catch {
+      return 272;
+    }
+  });
+  const [rightPaneWidth, setRightPaneWidth] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(240, Math.min(560, Number(saved.right) || 340));
+    } catch {
+      return 340;
+    }
+  });
+  const [bottomPaneHeight, setBottomPaneHeight] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(176, Math.min(520, Number(saved.bottom) || 256));
+    } catch {
+      return 256;
+    }
+  });
+  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | "bottom" | null>(null);
 
   // CapCut Multi-Segment Timeline State
   const [segments, setSegments] = useState<TimelineSegment[]>([]);
@@ -336,6 +417,13 @@ export function ClipEditorDialog({
   const [initialAudioItemsJson, setInitialAudioItemsJson] = useState("[]");
   const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
   const [uploadingAudio, setUploadingAudio] = useState(false);
+
+  // Keyframed Shapes & Lightweight Object Tracking (instant zero-render save + live 60fps interpolation)
+  const [shapeItems, setShapeItems] = useState<ShapeTrackItem[]>([]);
+  const [initialShapeItemsJson, setInitialShapeItemsJson] = useState("[]");
+  const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null);
+  const [trackingShapeId, setTrackingShapeId] = useState<string | null>(null);
+  const [trackStatusMsg, setTrackStatusMsg] = useState<string | null>(null);
 
   // Timeline Zoom, Scrub & Drag-and-Drop Visual Feedback State
   const [timelineZoom, setTimelineZoom] = useState(1);
@@ -369,10 +457,32 @@ export function ClipEditorDialog({
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const timelineCanvasRef = useRef<HTMLDivElement | null>(null);
   const desiredLocalSeekRef = useRef<number | null>(null);
+  const hydratedClipKeyRef = useRef<string | null>(null);
 
-  // Initialize studio state whenever clip opens
+  // Persist resizable studio panel dimensions cleanly across sessions
   useEffect(() => {
-    if (!clip || !open) return;
+    try {
+      localStorage.setItem(
+        "clipdot_studio_layout_v1",
+        JSON.stringify({ left: leftPaneWidth, right: rightPaneWidth, bottom: bottomPaneHeight })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [leftPaneWidth, rightPaneWidth, bottomPaneHeight]);
+
+  // Initialize studio state ONLY when opening a clip (never wipe unsaved Title or edits on thumbnail/bootstrap refresh!)
+  useEffect(() => {
+    if (!clip || !open) {
+      hydratedClipKeyRef.current = null;
+      return;
+    }
+    const clipKey = `${clip.video_slug}:${clip.index}`;
+    if (hydratedClipKeyRef.current === clipKey) {
+      return;
+    }
+    hydratedClipKeyRef.current = clipKey;
+
     setActiveTab(initialTab);
     setLeftBinTab("source");
     setTitle(clip.clip_title);
@@ -414,6 +524,9 @@ export function ClipEditorDialog({
     setThumbY(Number((clip.thumbnail_y ?? 0.2).toFixed(2)));
     setThumbScale(Number((clip.thumbnail_scale ?? 1.15).toFixed(2)));
     setThumbVibrancy(clip.thumbnail_vibrancy ?? true);
+    setThumbZoom(Number((clip.thumbnail_zoom ?? clip.crop_zoom ?? 1.0).toFixed(2)));
+    setThumbCropX(Number((clip.thumbnail_crop_x ?? clip.crop_x ?? 0.0).toFixed(2)));
+    setThumbCropY(Number((clip.thumbnail_crop_y ?? clip.crop_y ?? 0.0).toFixed(2)));
     setThumbSavedFlash(false);
     setThumbFrameSrc(
       `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=${initThumbT}&v=${Date.now()}`
@@ -421,7 +534,7 @@ export function ClipEditorDialog({
 
     const initSegs: TimelineSegment[] =
       clip.timeline_segments && clip.timeline_segments.length > 0
-        ? clip.timeline_segments
+        ? clip.timeline_segments.map((s) => ({ ...s, volume: s.volume ?? 1.0 }))
         : [
             {
               id: "main",
@@ -432,6 +545,7 @@ export function ClipEditorDialog({
               trim_end: mainDur,
               fit_mode: "cover",
               muted: false,
+              volume: 1.0,
               transition_type: "none",
               transition_duration: 0.4,
               media_url: clip.raw_video_url || clip.media_url,
@@ -490,6 +604,18 @@ export function ClipEditorDialog({
     setInitialAudioItemsJson(JSON.stringify(serializeAudioItemsForCompare(initAudios)));
     setSelectedAudioId(null);
     setUploadingAudio(false);
+
+    const initShapes: ShapeTrackItem[] = Array.isArray(clip.shape_items)
+      ? clip.shape_items.map((s) => ({
+          ...s,
+          keyframes: Array.isArray(s.keyframes) ? s.keyframes.map((k) => ({ ...k })) : [],
+        }))
+      : [];
+    setShapeItems(initShapes);
+    setInitialShapeItemsJson(JSON.stringify(serializeShapeItemsForCompare(initShapes)));
+    setSelectedShapeId(null);
+    setTrackingShapeId(null);
+    setTrackStatusMsg(null);
     setTimelineZoom(1);
     setIsScrubbingPlayhead(false);
     setDragReorderState(null);
@@ -579,7 +705,7 @@ export function ClipEditorDialog({
   const activeSegId = activeSpan?.segment.id || "main";
   const isOnMainSegment = activeSpan?.segment.kind === "main";
 
-  // Live Hook Banners & Captions visible at the exact current playhead across ALL clips
+  // Live Hook Banners, Captions & Keyframed Shapes visible at the exact current playhead across ALL clips
   const activeHookItems = useMemo(
     () => findActiveHookItems(hookItems, playhead),
     [hookItems, playhead]
@@ -588,6 +714,10 @@ export function ClipEditorDialog({
     if (!captionEnabled) return null;
     return findActiveCaptionItem(displayedCaptionItems, playhead);
   }, [captionEnabled, displayedCaptionItems, playhead]);
+  const activeShapes = useMemo(
+    () => findActiveShapes(shapeItems, playhead),
+    [shapeItems, playhead]
+  );
 
   // Compute live CSS transition effect when playhead crosses an active transition seam!
   const liveTransitionFx = useMemo(() => {
@@ -679,6 +809,15 @@ export function ClipEditorDialog({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSegId, activeMediaUrl, activeTab]);
+
+  // Apply per-clip live volume & mute to the active video preview element
+  useEffect(() => {
+    const vid = mainVideoRef.current;
+    if (!vid || !activeSpan) return;
+    const segVol = activeSpan.segment.volume ?? 1.0;
+    vid.volume = Math.max(0, Math.min(1, segVol));
+    vid.muted = monitorMuted || Boolean(activeSpan.segment.muted) || segVol <= 0.005;
+  }, [activeSpan?.segment.id, activeSpan?.segment.volume, activeSpan?.segment.muted, monitorMuted, activeMediaUrl]);
 
   // Drive smooth playhead clock + auto-advance across stitched/split segments
   useEffect(() => {
@@ -804,6 +943,8 @@ export function ClipEditorDialog({
           deleteHookBanner(selectedHookId);
         } else if (selectedCaptionId) {
           deleteCaptionBlock(selectedCaptionId);
+        } else if (selectedShapeId) {
+          deleteShapeItem(selectedShapeId);
         } else if (selectedAudioId) {
           deleteAudioItem(selectedAudioId);
         } else if (segments.length > 1 && selectedSegId) {
@@ -832,6 +973,8 @@ export function ClipEditorDialog({
     segments,
     selectedHookId,
     selectedCaptionId,
+    selectedShapeId,
+    selectedAudioId,
     selectedSegId,
   ]);
 
@@ -872,6 +1015,8 @@ export function ClipEditorDialog({
     : initialCaptionItemsJson !== "null";
   const audioItemsChanged =
     JSON.stringify(serializeAudioItemsForCompare(audioItems)) !== initialAudioItemsJson;
+  const shapeItemsChanged =
+    JSON.stringify(serializeShapeItemsForCompare(shapeItems)) !== initialShapeItemsJson;
   const visualChanged =
     layoutMode !== (clip.layout_mode || "fill") ||
     Math.abs(cropZoom - (clip.crop_zoom ?? 1.0)) > 0.005 ||
@@ -896,7 +1041,8 @@ export function ClipEditorDialog({
     segmentsChanged ||
     hookItemsChanged ||
     captionItemsChanged ||
-    audioItemsChanged;
+    audioItemsChanged ||
+    shapeItemsChanged;
 
   const needsCompose = timingChanged || visualChanged;
   const instantSaveReady = !timingChanged && visualChanged;
@@ -1189,10 +1335,14 @@ export function ClipEditorDialog({
     );
   }
 
-  function updateSelectedSegment(patch: Partial<TimelineSegment>) {
+  function updateSegmentById(segId: string, patch: Partial<TimelineSegment>) {
     setSegments((prev) =>
-      prev.map((seg) => (seg.id === selectedSegId ? { ...seg, ...patch } : seg))
+      prev.map((seg) => (seg.id === segId ? { ...seg, ...patch } : seg))
     );
+  }
+
+  function updateSelectedSegment(patch: Partial<TimelineSegment>) {
+    updateSegmentById(selectedSegId, patch);
   }
 
   function moveSegment(segId: string, dir: -1 | 1) {
@@ -1299,6 +1449,8 @@ export function ClipEditorDialog({
     setSelectedTransitionSegId(null);
     setSelectedHookId(null);
     setSelectedCaptionId(null);
+    setSelectedShapeId(null);
+    setSelectedAudioId(null);
 
     let lastTrimS = origTrimS;
     let lastTrimE = origTrimE;
@@ -1419,12 +1571,16 @@ export function ClipEditorDialog({
         setSelectedTransitionSegId(null);
         setSelectedHookId(null);
         setSelectedCaptionId(null);
+        setSelectedShapeId(null);
+        setSelectedAudioId(null);
       } else {
         // Crisp single click: select clip & scrub playhead to exact clicked second!
         setSelectedSegId(sp.segment.id);
         setSelectedTransitionSegId(null);
         setSelectedHookId(null);
         setSelectedCaptionId(null);
+        setSelectedShapeId(null);
+        setSelectedAudioId(null);
         const rect = canvas.getBoundingClientRect();
         if (rect.width > 0) {
           const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
@@ -1506,6 +1662,8 @@ export function ClipEditorDialog({
     setIsPlaying(false);
     setSelectedHookId(item.id);
     setSelectedCaptionId(null);
+    setSelectedShapeId(null);
+    setSelectedAudioId(null);
     setSelectedTransitionSegId(null);
 
     const onMove = (ev: PointerEvent) => {
@@ -1635,6 +1793,8 @@ export function ClipEditorDialog({
     setIsPlaying(false);
     setSelectedCaptionId(item.id);
     setSelectedHookId(null);
+    setSelectedShapeId(null);
+    setSelectedAudioId(null);
     setSelectedTransitionSegId(null);
 
     const onMove = (ev: PointerEvent) => {
@@ -1809,6 +1969,332 @@ export function ClipEditorDialog({
     window.addEventListener("pointerup", onUp);
   }
 
+  // Keyframed Shapes CRUD, Direct 9:16 Preview Drag/Resize, Timeline Drag & 1-Click Object Tracking
+  function addShapeAt(atSec: number, kind: ShapeKind = "rounded") {
+    const startT = Math.max(0, Math.min(Math.max(0, totalDuration - 0.4), Number(atSec.toFixed(2))));
+    const segEnd = activeSpan ? activeSpan.timelineEnd : totalDuration;
+    const endT = Math.min(
+      totalDuration,
+      Number(Math.max(startT + 0.6, Math.min(segEnd, startT + 4.0)).toFixed(2))
+    );
+    const nextIdx = shapeItems.length + 1;
+    const newShape: ShapeTrackItem = {
+      id: `shape_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      label: `Shape ${nextIdx}`,
+      shape: kind,
+      start_seconds: startT,
+      end_seconds: Math.max(startT + 0.3, endT),
+      x: 0.5,
+      y: 0.46,
+      width: 0.3,
+      height: 0.12,
+      color: "#181715",
+      opacity: 0.92,
+      border_color: "#FFFFFF",
+      border_width: 0,
+      corner_radius: 0.22,
+      keyframes: [],
+    };
+    setShapeItems((prev) => [...prev, newShape]);
+    setSelectedShapeId(newShape.id);
+    setSelectedHookId(null);
+    setSelectedCaptionId(null);
+    setSelectedAudioId(null);
+    setSelectedTransitionSegId(null);
+    setTrackStatusMsg(null);
+    setIsPlaying(false);
+    seekToPlayhead(startT + 0.02);
+  }
+
+  function updateShapeItem(id: string, patch: Partial<ShapeTrackItem>) {
+    setShapeItems((prev) =>
+      prev.map((s) => {
+        if (s.id !== id) return s;
+        const next = { ...s, ...patch };
+        if (next.end_seconds < next.start_seconds + 0.25) {
+          next.end_seconds = Number((next.start_seconds + 0.25).toFixed(2));
+        }
+        return next;
+      })
+    );
+  }
+
+  function deleteShapeItem(id: string) {
+    setShapeItems((prev) => prev.filter((s) => s.id !== id));
+    if (selectedShapeId === id) {
+      setSelectedShapeId(null);
+      setTrackStatusMsg(null);
+    }
+  }
+
+  function addShapeKeyframeAtPlayhead(shapeId: string) {
+    setShapeItems((prev) =>
+      prev.map((s) => {
+        if (s.id !== shapeId) return s;
+        const clampedT = Math.max(s.start_seconds, Math.min(s.end_seconds, playhead));
+        const cur = interpolateShapeAtTime(s, clampedT) ?? {
+          x: s.x,
+          y: s.y,
+          width: s.width,
+          height: s.height,
+        };
+        return upsertShapeKeyframe(s, { t: clampedT, ...cur });
+      })
+    );
+  }
+
+  function removeShapeKeyframeAtPlayhead(shapeId: string) {
+    setShapeItems((prev) =>
+      prev.map((s) => {
+        if (s.id !== shapeId) return s;
+        const next = s.keyframes.filter((k) => Math.abs(k.t - playhead) > 0.12);
+        return { ...s, keyframes: next };
+      })
+    );
+  }
+
+  function jumpToShapeKeyframe(item: ShapeTrackItem, dir: -1 | 1) {
+    if (!item.keyframes.length) return;
+    const sorted = [...item.keyframes].sort((a, b) => a.t - b.t);
+    if (dir < 0) {
+      const prevKf = [...sorted].reverse().find((k) => k.t < playhead - 0.06);
+      if (prevKf) seekToPlayhead(prevKf.t);
+    } else {
+      const nextKf = sorted.find((k) => k.t > playhead + 0.06);
+      if (nextKf) seekToPlayhead(nextKf.t);
+    }
+  }
+
+  function startShapePreviewDrag(
+    e: React.PointerEvent,
+    item: ShapeTrackItem,
+    mode: "move" | "nw" | "ne" | "sw" | "se"
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const box = previewContainerRef.current;
+    if (!box) return;
+
+    const rect = box.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    setIsPlaying(false);
+    setSelectedShapeId(item.id);
+    setSelectedHookId(null);
+    setSelectedCaptionId(null);
+    setSelectedAudioId(null);
+    setSelectedTransitionSegId(null);
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const anchorT = Math.max(item.start_seconds, Math.min(item.end_seconds, playhead));
+    const initGeom = interpolateShapeAtTime(item, anchorT) ?? {
+      x: item.x,
+      y: item.y,
+      width: item.width,
+      height: item.height,
+    };
+    const origLeft = initGeom.x - initGeom.width * 0.5;
+    const origRight = initGeom.x + initGeom.width * 0.5;
+    const origTop = initGeom.y - initGeom.height * 0.5;
+    const origBottom = initGeom.y + initGeom.height * 0.5;
+    const hasKeyframes = item.keyframes.length > 0;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startX) / rect.width;
+      const dy = (ev.clientY - startY) / rect.height;
+      let nx = initGeom.x;
+      let ny = initGeom.y;
+      let nw = initGeom.width;
+      let nh = initGeom.height;
+
+      if (mode === "move") {
+        nx = Math.max(0.02, Math.min(0.98, initGeom.x + dx));
+        ny = Math.max(0.02, Math.min(0.98, initGeom.y + dy));
+      } else {
+        let l = origLeft;
+        let r = origRight;
+        let t = origTop;
+        let b = origBottom;
+        if (mode === "nw" || mode === "sw") l = Math.max(0.0, Math.min(r - 0.04, origLeft + dx));
+        if (mode === "ne" || mode === "se") r = Math.min(1.0, Math.max(l + 0.04, origRight + dx));
+        if (mode === "nw" || mode === "ne") t = Math.max(0.0, Math.min(b - 0.03, origTop + dy));
+        if (mode === "sw" || mode === "se") b = Math.min(1.0, Math.max(t + 0.03, origBottom + dy));
+        nw = Math.max(0.04, Math.min(1.0, r - l));
+        nh = Math.max(0.03, Math.min(1.0, b - t));
+        nx = l + nw * 0.5;
+        ny = t + nh * 0.5;
+      }
+
+      setShapeItems((prev) =>
+        prev.map((s) => {
+          if (s.id !== item.id) return s;
+          if (hasKeyframes) {
+            return upsertShapeKeyframe(s, { t: anchorT, x: nx, y: ny, width: nw, height: nh });
+          }
+          return {
+            ...s,
+            x: Number(nx.toFixed(4)),
+            y: Number(ny.toFixed(4)),
+            width: Number(nw.toFixed(4)),
+            height: Number(nh.toFixed(4)),
+          };
+        })
+      );
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function startShapeTrackDrag(
+    e: React.PointerEvent,
+    item: ShapeTrackItem,
+    mode: "move" | "left" | "right"
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const canvas = timelineCanvasRef.current;
+    if (!canvas) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const pxPerSec = rect.width / Math.max(0.5, totalDuration);
+    const startX = e.clientX;
+    const origS = item.start_seconds;
+    const origE = item.end_seconds;
+    const origKfs = item.keyframes.map((k) => ({ ...k }));
+    const dur = Math.max(0.25, origE - origS);
+
+    setIsPlaying(false);
+    setSelectedShapeId(item.id);
+    setSelectedHookId(null);
+    setSelectedCaptionId(null);
+    setSelectedAudioId(null);
+    setSelectedTransitionSegId(null);
+
+    const onMove = (ev: PointerEvent) => {
+      const deltaSec = (ev.clientX - startX) / Math.max(1, pxPerSec);
+      let nextS = origS;
+      let nextE = origE;
+      let nextKfs = origKfs;
+      if (mode === "move") {
+        const rawS = Math.max(0, Math.min(totalDuration - dur, origS + deltaSec));
+        const snappedS = snapTime(rawS, pxPerSec, ev.altKey);
+        nextS = Math.max(0, Math.min(totalDuration - dur, snappedS));
+        nextE = Math.min(totalDuration, nextS + dur);
+        const shift = nextS - origS;
+        nextKfs = origKfs.map((k) => ({ ...k, t: Number(Math.max(0, k.t + shift).toFixed(3)) }));
+      } else if (mode === "left") {
+        const rawS = Math.max(0, Math.min(origE - 0.25, origS + deltaSec));
+        nextS = Math.max(0, Math.min(origE - 0.25, snapTime(rawS, pxPerSec, ev.altKey)));
+      } else {
+        const rawE = Math.max(origS + 0.25, Math.min(totalDuration, origE + deltaSec));
+        nextE = Math.max(origS + 0.25, Math.min(totalDuration, snapTime(rawE, pxPerSec, ev.altKey)));
+      }
+      nextS = Number(nextS.toFixed(2));
+      nextE = Number(nextE.toFixed(2));
+
+      setShapeItems((prev) =>
+        prev.map((s) =>
+          s.id === item.id ? { ...s, start_seconds: nextS, end_seconds: nextE, keyframes: nextKfs } : s
+        )
+      );
+      const tipTime = mode === "right" ? nextE : nextS;
+      setActiveTrimTip({
+        label: `${item.label} ${formatTimecode(nextS)}–${formatTimecode(nextE)} (${(nextE - nextS).toFixed(1)}s)`,
+        pct: Math.max(2, Math.min(98, (tipTime / totalDuration) * 100)),
+      });
+    };
+
+    const onUp = () => {
+      setActiveTrimTip(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  async function handleTrackSelectedShape(item: ShapeTrackItem) {
+    if (!clip || !activeSpan) return;
+    setIsPlaying(false);
+    setTrackingShapeId(item.id);
+    setTrackStatusMsg(null);
+    setError(null);
+
+    const anchorT = Math.max(
+      activeSpan.timelineStart,
+      Math.min(activeSpan.timelineEnd, Math.max(item.start_seconds, Math.min(item.end_seconds, playhead)))
+    );
+    const curGeom = interpolateShapeAtTime(item, anchorT) ?? {
+      x: item.x,
+      y: item.y,
+      width: item.width,
+      height: item.height,
+    };
+    const seg = activeSpan.segment;
+    const isMain = seg.kind === "main";
+
+    try {
+      const res = await fetch(
+        `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/track-shape`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            anchor_time: anchorT,
+            start_seconds: item.start_seconds,
+            end_seconds: item.end_seconds,
+            x: curGeom.x,
+            y: curGeom.y,
+            width: curGeom.width,
+            height: curGeom.height,
+            segment_kind: seg.kind,
+            segment_source_filename: seg.source_filename ?? null,
+            segment_source_video_slug: seg.source_video_slug ?? null,
+            segment_source_clip_index: seg.source_clip_index ?? null,
+            segment_trim_start: seg.trim_start ?? 0,
+            segment_trim_end: seg.trim_end ?? seg.duration,
+            segment_timeline_start: activeSpan.timelineStart,
+            segment_timeline_end: activeSpan.timelineEnd,
+            segment_fit_mode: seg.fit_mode || "cover",
+            layout_mode: layoutMode,
+            crop_zoom: isMain ? cropZoom : (seg.crop_zoom ?? (seg.fit_mode === "contain" ? 0.32 : 1.0)),
+            crop_x: isMain ? cropX : (seg.crop_x ?? 0),
+            crop_y: isMain ? cropY : (seg.crop_y ?? 0),
+            split_ratio: splitRatio,
+            face_x: faceX,
+            face_y: faceY,
+            face_zoom: faceZoom,
+            game_x: gameX,
+            game_y: gameY,
+            game_zoom: gameZoom,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Object tracking failed (${res.status})`);
+      }
+      const data = await res.json();
+      const kfs: ShapeKeyframe[] = Array.isArray(data.keyframes) ? data.keyframes : [];
+      if (kfs.length > 0) {
+        updateShapeItem(item.id, { keyframes: kfs });
+        const pct = Math.round((Number(data.confidence) || 0) * 100);
+        const secLabel = ((Number(data.elapsed_ms) || 0) / 1000).toFixed(2);
+        setTrackStatusMsg(`Tracked ${kfs.length} keyframes (${pct}% lock · ${secLabel}s)`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Object tracking failed.");
+    } finally {
+      setTrackingShapeId(null);
+    }
+  }
+
   // Direct Vertical Drag on the 9:16 Video Preview for Hook Banners & Captions!
   function startPreviewOverlayDrag(
     e: React.PointerEvent,
@@ -1899,6 +2385,57 @@ export function ClipEditorDialog({
     resetCaptionsToAutoSync();
   }
 
+  function startPanelResize(e: React.PointerEvent, panel: "left" | "right" | "bottom") {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = panel === "left" ? leftPaneWidth : rightPaneWidth;
+    const origH = bottomPaneHeight;
+    setResizingPanel(panel);
+
+    const onMove = (ev: PointerEvent) => {
+      if (panel === "left") {
+        setLeftPaneWidth(Math.max(196, Math.min(520, Math.round(origW + (ev.clientX - startX)))));
+      } else if (panel === "right") {
+        setRightPaneWidth(Math.max(240, Math.min(560, Math.round(origW - (ev.clientX - startX)))));
+      } else {
+        setBottomPaneHeight(Math.max(176, Math.min(520, Math.round(origH - (ev.clientY - startY)))));
+      }
+    };
+    const onUp = () => {
+      setResizingPanel(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function toggleSegmentMute(segId: string) {
+    setSegments((prev) =>
+      prev.map((s) => {
+        if (s.id !== segId) return s;
+        const currentlyMuted = Boolean(s.muted) || (s.volume ?? 1) <= 0.005;
+        if (currentlyMuted) {
+          return { ...s, muted: false, volume: (s.volume ?? 1) <= 0.005 ? 1.0 : s.volume };
+        }
+        return { ...s, muted: true };
+      })
+    );
+  }
+
+  function toggleMuteAllSegments() {
+    setSegments((prev) => {
+      const allMuted = prev.every((s) => Boolean(s.muted) || (s.volume ?? 1) <= 0.005);
+      return prev.map((s) =>
+        allMuted
+          ? { ...s, muted: false, volume: (s.volume ?? 1) <= 0.005 ? 1.0 : s.volume }
+          : { ...s, muted: true }
+      );
+    });
+  }
+
   function applyCornerPreset(corner: FaceCornerPreset) {
     setFaceX(FACE_CORNER_COORDS[corner].x);
     setFaceY(FACE_CORNER_COORDS[corner].y);
@@ -1909,6 +2446,8 @@ export function ClipEditorDialog({
     setGeneratingThumb(true);
     setError(null);
     try {
+      const thumbLayoutMode: LayoutMode =
+        layoutMode === "split" ? "split" : thumbZoom < 0.995 ? "wide" : "fill";
       const updated = await onGenerateThumbnail(clip, {
         timestamp_seconds: thumbTime,
         text_enabled: thumbTextEnabled,
@@ -1917,10 +2456,10 @@ export function ClipEditorDialog({
         text_y: thumbY,
         text_scale: thumbScale,
         enhance_vibrancy: thumbVibrancy,
-        layout_mode: layoutMode,
-        crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.92) : cropZoom,
-        crop_x: cropX,
-        crop_y: cropY,
+        layout_mode: thumbLayoutMode,
+        crop_zoom: thumbZoom,
+        crop_x: thumbCropX,
+        crop_y: thumbCropY,
         split_ratio: splitRatio,
         face_x: faceX,
         face_y: faceY,
@@ -1975,7 +2514,7 @@ export function ClipEditorDialog({
         start_seconds: startSec,
         end_seconds: endSec,
         layout_mode: layoutMode,
-        crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.92) : cropZoom,
+        crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.98) : cropZoom,
         crop_x: cropX,
         crop_y: cropY,
         split_ratio: splitRatio,
@@ -1997,6 +2536,7 @@ export function ClipEditorDialog({
         timeline_segments: serializeSegmentsForCompare(segments),
         hook_items: serializeHookItemsForCompare(hookItems),
         audio_items: serializeAudioItemsForCompare(audioItems),
+        shape_items: serializeShapeItemsForCompare(shapeItems),
         ...(captionsCustomized
           ? { caption_items: serializeCaptionItemsForCompare(captionItems) }
           : { clear_caption_items: true }),
@@ -2024,7 +2564,18 @@ export function ClipEditorDialog({
   const selectedAudioItem = selectedAudioId
     ? audioItems.find((a) => a.id === selectedAudioId) ?? null
     : null;
+  const selectedShapeItem = selectedShapeId
+    ? shapeItems.find((s) => s.id === selectedShapeId) ?? null
+    : null;
   const widePreviewStyle = getWidePreviewStyle(cropZoom, cropX, cropY);
+  const thumbIsWideMode = layoutMode !== "split" && (thumbZoom < 0.995 || layoutMode === "wide");
+  const thumbWidePreviewStyle = getWidePreviewStyle(
+    thumbZoom >= 0.995 ? 0.58 : thumbZoom,
+    thumbCropX,
+    thumbCropY
+  );
+  const thumbObjPosX = `${Math.round((0.5 + 0.5 * thumbCropX) * 100)}%`;
+  const thumbObjPosY = `${Math.round((0.5 + 0.5 * thumbCropY) * 100)}%`;
   const selectedTransitionIdx = selectedTransitionSegId
     ? spans.findIndex((sp) => sp.segment.id === selectedTransitionSegId)
     : -1;
@@ -2127,7 +2678,9 @@ export function ClipEditorDialog({
               onChange={(e) => setTitle(e.target.value)}
               disabled={saving}
               aria-label="Clip Title"
-              className="bg-transparent text-sm font-semibold tracking-[-0.02em] text-foreground focus:outline-none focus:bg-secondary/60 rounded-lg px-2 py-1 min-w-[140px] max-w-[340px] truncate transition-colors"
+              placeholder="Enter clip title..."
+              title="Click to rename clip title"
+              className="bg-transparent border border-transparent hover:border-border focus:border-primary/50 focus:bg-secondary/60 text-sm font-semibold tracking-[-0.02em] text-foreground focus:outline-none rounded-lg px-2.5 py-1 min-w-[160px] max-w-[380px] truncate transition-colors"
             />
             <Badge variant="secondary" className="hidden sm:inline-flex text-[10.5px] font-medium gap-1 shrink-0">
               <Zap className="h-3 w-3" />
@@ -2212,11 +2765,14 @@ export function ClipEditorDialog({
         )}
 
         {/* ============================================================
-            2. UPPER 3-PANE CAPCUT WORKSPACE (Media Bin | Live Monitor | Inspector)
+            2. UPPER 3-PANE RESIZABLE CAPCUT WORKSPACE (Media Bin | Live Monitor | Inspector)
            ============================================================ */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[264px_1fr_340px] overflow-hidden">
-          {/* LEFT PANE: Media, Full Video Clipper & Insert Bin */}
-          <aside className="hidden lg:flex flex-col border-r border-border bg-card/55 min-h-0 overflow-hidden">
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          {/* LEFT PANE: Resizable Media, Full Video Clipper & Insert Bin */}
+          <aside
+            style={{ width: `${leftPaneWidth}px` }}
+            className="hidden lg:flex flex-col bg-card/55 min-h-0 overflow-hidden shrink-0"
+          >
             <div className="p-2.5 border-b border-border shrink-0">
               <div className="surface-tray rounded-xl p-1 grid grid-cols-3 gap-1">
                 <button
@@ -2460,8 +3016,9 @@ export function ClipEditorDialog({
                     <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
                       Clip Sequence ({segments.length})
                     </span>
-                    {spans.map((sp) => {
+                    {spans.map((sp, idx) => {
                       const isSel = sp.segment.id === selectedSegId;
+                      const isSegMuted = Boolean(sp.segment.muted) || (sp.segment.volume ?? 1) <= 0.005;
                       return (
                         <div
                           key={sp.segment.id}
@@ -2477,15 +3034,14 @@ export function ClipEditorDialog({
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1">
-                              <span
-                                className={`text-[9px] font-semibold uppercase px-1.5 rounded ${
-                                  sp.role === "main"
-                                    ? "bg-primary text-primary-foreground"
-                                    : "bg-secondary text-foreground/80"
-                                }`}
-                              >
-                                {sp.role}
+                              <span className="text-[9px] font-mono font-semibold px-1.5 rounded bg-secondary text-foreground/85">
+                                #{idx + 1}
                               </span>
+                              {isSegMuted && (
+                                <span className="text-[8.5px] font-mono px-1 rounded bg-red-600/90 text-white">
+                                  MUTE
+                                </span>
+                              )}
                               <span className="text-[10px] text-muted-foreground tabular-nums ml-auto">
                                 {sp.effectiveDuration.toFixed(1)}s
                               </span>
@@ -2494,6 +3050,21 @@ export function ClipEditorDialog({
                               {sp.segment.label}
                             </p>
                           </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSegmentMute(sp.segment.id);
+                            }}
+                            title={isSegMuted ? "Unmute clip" : "Mute clip"}
+                            className={`h-6 w-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                              isSegMuted
+                                ? "bg-red-600/90 text-white hover:bg-red-600"
+                                : "bg-secondary/80 text-muted-foreground hover:text-foreground hover:bg-secondary"
+                            }`}
+                          >
+                            {isSegMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                          </button>
                         </div>
                       );
                     })}
@@ -2562,8 +3133,9 @@ export function ClipEditorDialog({
                       Clip Sequence ({segments.length})
                     </span>
                     <div className="space-y-1.5">
-                      {spans.map((sp) => {
+                      {spans.map((sp, idx) => {
                         const isSel = sp.segment.id === selectedSegId;
+                        const isSegMuted = Boolean(sp.segment.muted) || (sp.segment.volume ?? 1) <= 0.005;
                         return (
                           <div
                             key={sp.segment.id}
@@ -2592,15 +3164,14 @@ export function ClipEditorDialog({
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1">
-                                <span
-                                  className={`text-[9px] font-semibold uppercase px-1.5 py-0.2 rounded ${
-                                    sp.role === "main"
-                                      ? "bg-primary text-primary-foreground"
-                                      : "bg-secondary text-foreground/80"
-                                  }`}
-                                >
-                                  {sp.role}
+                                <span className="text-[9px] font-mono font-semibold px-1.5 py-0.2 rounded bg-secondary text-foreground/85">
+                                  #{idx + 1}
                                 </span>
+                                {isSegMuted && (
+                                  <span className="text-[8.5px] font-mono px-1 rounded bg-red-600/90 text-white">
+                                    MUTE
+                                  </span>
+                                )}
                                 <span className="text-[10px] text-muted-foreground tabular-nums ml-auto">
                                   {sp.effectiveDuration.toFixed(1)}s
                                 </span>
@@ -2609,6 +3180,21 @@ export function ClipEditorDialog({
                                 {sp.segment.label}
                               </p>
                             </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleSegmentMute(sp.segment.id);
+                              }}
+                              title={isSegMuted ? "Unmute clip" : "Mute clip"}
+                              className={`h-6 w-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                                isSegMuted
+                                  ? "bg-red-600/90 text-white hover:bg-red-600"
+                                  : "bg-secondary/80 text-muted-foreground hover:text-foreground hover:bg-secondary"
+                              }`}
+                            >
+                              {isSegMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                            </button>
                           </div>
                         );
                       })}
@@ -2681,8 +3267,20 @@ export function ClipEditorDialog({
             </div>
           </aside>
 
+          {/* LEFT RESIZE SPLITTER (Drag horizontally, double-click to reset) */}
+          <div
+            onPointerDown={(e) => startPanelResize(e, "left")}
+            onDoubleClick={() => setLeftPaneWidth(272)}
+            title="Drag to resize left panel · double-click to reset"
+            className={`hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-r border-border transition-colors group ${
+              resizingPanel === "left" ? "bg-amber-500/45" : "hover:bg-amber-500/30"
+            }`}
+          >
+            <div className="w-[2px] h-8 rounded-full bg-border group-hover:bg-amber-400 transition-colors" />
+          </div>
+
           {/* CENTER STAGE: Live Playable 9:16 Video Monitor */}
-          <section className="flex flex-col items-center justify-center p-3 sm:p-4 bg-muted/25 dark:bg-[#131210] min-h-0 overflow-hidden relative">
+          <section className="flex-1 min-w-0 flex flex-col items-center justify-center p-3 sm:p-4 bg-muted/25 dark:bg-[#131210] min-h-0 overflow-hidden relative">
             {/* Monitor Viewport */}
             <div
               ref={previewContainerRef}
@@ -2740,7 +3338,7 @@ export function ClipEditorDialog({
                         />
                       </div>
                     </div>
-                  ) : thumbFrameSrc && isWideMode ? (
+                  ) : thumbFrameSrc && thumbIsWideMode ? (
                     <div className="relative h-full w-full overflow-hidden">
                       <img
                         src={thumbFrameSrc}
@@ -2750,7 +3348,7 @@ export function ClipEditorDialog({
                       <img
                         src={thumbFrameSrc}
                         alt="Cover wide fg"
-                        style={widePreviewStyle}
+                        style={thumbWidePreviewStyle}
                         className="z-10 shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
                       />
                     </div>
@@ -2759,9 +3357,9 @@ export function ClipEditorDialog({
                       src={thumbFrameSrc}
                       alt="Cover preview"
                       style={{
-                        objectPosition: `${objPosX} ${objPosY}`,
-                        transform: `scale(${Math.max(1, cropZoom)})`,
-                        transformOrigin: `${objPosX} ${objPosY}`,
+                        objectPosition: `${thumbObjPosX} ${thumbObjPosY}`,
+                        transform: `scale(${Math.max(1, thumbZoom)})`,
+                        transformOrigin: `${thumbObjPosX} ${thumbObjPosY}`,
                       }}
                       className="h-full w-full object-cover"
                     />
@@ -2809,14 +3407,24 @@ export function ClipEditorDialog({
                         key={`main_split_${activeMediaUrl}`}
                         ref={mainVideoRef}
                         src={activeMediaUrl}
-                        muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                        muted={
+                          monitorMuted ||
+                          Boolean(activeSpan?.segment.muted) ||
+                          (activeSpan?.segment.volume ?? 1) <= 0.005
+                        }
                         playsInline
                         preload="auto"
                         onClick={togglePlayPause}
                         onLoadedMetadata={() => {
-                          if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                            mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
-                            if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                          if (mainVideoRef.current) {
+                            const segVol = activeSpan?.segment.volume ?? 1;
+                            mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                            mainVideoRef.current.muted =
+                              monitorMuted || Boolean(activeSpan?.segment.muted) || segVol <= 0.005;
+                            if (desiredLocalSeekRef.current !== null) {
+                              mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                              if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                            }
                           }
                           if (isPlaying) {
                             mainVideoRef.current?.play().catch(() => {});
@@ -2847,14 +3455,24 @@ export function ClipEditorDialog({
                       key={`main_wide_${activeMediaUrl}`}
                       ref={mainVideoRef}
                       src={activeMediaUrl}
-                      muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                      muted={
+                        monitorMuted ||
+                        Boolean(activeSpan?.segment.muted) ||
+                        (activeSpan?.segment.volume ?? 1) <= 0.005
+                      }
                       playsInline
                       preload="auto"
                       onClick={togglePlayPause}
                       onLoadedMetadata={() => {
-                        if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
-                          if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        if (mainVideoRef.current) {
+                          const segVol = activeSpan?.segment.volume ?? 1;
+                          mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                          mainVideoRef.current.muted =
+                            monitorMuted || Boolean(activeSpan?.segment.muted) || segVol <= 0.005;
+                          if (desiredLocalSeekRef.current !== null) {
+                            mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                            if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                          }
                         }
                         if (isPlaying) {
                           mainVideoRef.current?.play().catch(() => {});
@@ -2870,13 +3488,23 @@ export function ClipEditorDialog({
                     key={`main_fill_${activeMediaUrl}`}
                     ref={mainVideoRef}
                     src={activeMediaUrl}
-                    muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                    muted={
+                      monitorMuted ||
+                      Boolean(activeSpan?.segment.muted) ||
+                      (activeSpan?.segment.volume ?? 1) <= 0.005
+                    }
                     playsInline
                     preload="auto"
                     onClick={togglePlayPause}
                     onLoadedMetadata={() => {
-                      if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                        mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                      if (mainVideoRef.current) {
+                        const segVol = activeSpan?.segment.volume ?? 1;
+                        mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                        mainVideoRef.current.muted =
+                          monitorMuted || Boolean(activeSpan?.segment.muted) || segVol <= 0.005;
+                        if (desiredLocalSeekRef.current !== null) {
+                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        }
                       }
                       if (isPlaying) mainVideoRef.current?.play().catch(() => {});
                     }}
@@ -2924,14 +3552,24 @@ export function ClipEditorDialog({
                       key={`ins_contain_${activeSegId}_${activeMediaUrl}`}
                       ref={mainVideoRef}
                       src={activeMediaUrl}
-                      muted={monitorMuted || Boolean(insSeg?.muted)}
+                      muted={
+                        monitorMuted ||
+                        Boolean(insSeg?.muted) ||
+                        (insSeg?.volume ?? 1) <= 0.005
+                      }
                       playsInline
                       preload="auto"
                       onClick={togglePlayPause}
                       onLoadedMetadata={() => {
-                        if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
-                          if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        if (mainVideoRef.current) {
+                          const segVol = insSeg?.volume ?? 1;
+                          mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                          mainVideoRef.current.muted =
+                            monitorMuted || Boolean(insSeg?.muted) || segVol <= 0.005;
+                          if (desiredLocalSeekRef.current !== null) {
+                            mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                            if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                          }
                         }
                         if (isPlaying) {
                           mainVideoRef.current?.play().catch(() => {});
@@ -2947,13 +3585,23 @@ export function ClipEditorDialog({
                     key={`ins_cover_${activeSegId}_${activeMediaUrl}`}
                     ref={mainVideoRef}
                     src={activeMediaUrl}
-                    muted={monitorMuted || Boolean(insSeg?.muted)}
+                    muted={
+                      monitorMuted ||
+                      Boolean(insSeg?.muted) ||
+                      (insSeg?.volume ?? 1) <= 0.005
+                    }
                     playsInline
                     preload="auto"
                     onClick={togglePlayPause}
                     onLoadedMetadata={() => {
-                      if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                        mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                      if (mainVideoRef.current) {
+                        const segVol = insSeg?.volume ?? 1;
+                        mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                        mainVideoRef.current.muted =
+                          monitorMuted || Boolean(insSeg?.muted) || segVol <= 0.005;
+                        if (desiredLocalSeekRef.current !== null) {
+                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        }
                       }
                       if (isPlaying) mainVideoRef.current?.play().catch(() => {});
                     }}
@@ -2966,6 +3614,69 @@ export function ClipEditorDialog({
                   />
                 );
               })()}
+
+              {/* LIVE KEYFRAMED & OBJECT-TRACKED SHAPES LAYER (directly draggable & corner-resizable on 9:16 preview!) */}
+              {activeTab !== "thumbnail" &&
+                layoutMode !== "uncropped" &&
+                activeShapes.map(({ item: sItem, x, y, width, height }) => {
+                  const isShapeSel = selectedShapeId === sItem.id;
+                  const borderRadius =
+                    sItem.shape === "ellipse"
+                      ? "9999px"
+                      : sItem.shape === "rounded"
+                        ? `${Math.round(Math.max(0, Math.min(0.5, sItem.corner_radius)) * 100)}%`
+                        : "0px";
+                  return (
+                    <div
+                      key={sItem.id}
+                      style={{
+                        left: `${(x - width * 0.5) * 100}%`,
+                        top: `${(y - height * 0.5) * 100}%`,
+                        width: `${width * 100}%`,
+                        height: `${height * 100}%`,
+                      }}
+                      onPointerDown={(e) => startShapePreviewDrag(e, sItem, "move")}
+                      title={`${sItem.label} · Drag to move, drag corners to resize`}
+                      className={`absolute z-[15] cursor-move select-none ${
+                        isShapeSel
+                          ? "ring-2 ring-violet-400 shadow-[0_0_0_2px_rgba(139,92,246,0.3)]"
+                          : "hover:ring-1 hover:ring-violet-300/80"
+                      }`}
+                    >
+                      <div
+                        style={{
+                          backgroundColor: sItem.color,
+                          opacity: sItem.opacity,
+                          borderRadius,
+                          border:
+                            sItem.border_width > 0
+                              ? `${sItem.border_width}px solid ${sItem.border_color}`
+                              : "none",
+                        }}
+                        className="w-full h-full pointer-events-none"
+                      />
+                      {isShapeSel && (
+                        <>
+                          {(["nw", "ne", "sw", "se"] as const).map((corner) => (
+                            <div
+                              key={corner}
+                              onPointerDown={(e) => startShapePreviewDrag(e, sItem, corner)}
+                              className={`absolute h-3 w-3 rounded-full bg-white border-2 border-violet-500 shadow-sm z-30 ${
+                                corner === "nw"
+                                  ? "-top-1.5 -left-1.5 cursor-nwse-resize"
+                                  : corner === "ne"
+                                    ? "-top-1.5 -right-1.5 cursor-nesw-resize"
+                                    : corner === "sw"
+                                      ? "-bottom-1.5 -left-1.5 cursor-nesw-resize"
+                                      : "-bottom-1.5 -right-1.5 cursor-nwse-resize"
+                              }`}
+                            />
+                          ))}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
 
               {/* LIVE TIMED HOOK BANNERS OVERLAY (visible on ANY clip & directly draggable up/down!) */}
               {activeTab !== "thumbnail" &&
@@ -3043,14 +3754,10 @@ export function ClipEditorDialog({
 
               {/* Active segment floating tag */}
               <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-20">
-                <span className="rounded-full bg-black/55 backdrop-blur-md px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white/95">
+                <span className="rounded-full bg-black/55 backdrop-blur-md px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-white/95 max-w-[82%] truncate">
                   {activeTab === "thumbnail"
                     ? `Cover · ${thumbTime.toFixed(1)}s`
-                    : activeSpan?.role === "before"
-                      ? `Before · ${activeSpan.segment.label}`
-                      : activeSpan?.role === "after"
-                        ? `After · ${activeSpan.segment.label}`
-                        : "Main Clip"}
+                    : activeSpan?.segment.label || title || "Clip"}
                 </span>
                 {activeTab === "thumbnail" && (
                   <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] text-white/90 tabular-nums">
@@ -3111,8 +3818,23 @@ export function ClipEditorDialog({
             </div>
           </section>
 
-          {/* RIGHT PANE: Context-Aware CapCut Inspector (Hook | Caption | Transition | Inserted | Main) */}
-          <aside className="border-l border-border bg-card/65 flex flex-col min-h-0 overflow-hidden">
+          {/* RIGHT RESIZE SPLITTER (Drag horizontally, double-click to reset) */}
+          <div
+            onPointerDown={(e) => startPanelResize(e, "right")}
+            onDoubleClick={() => setRightPaneWidth(340)}
+            title="Drag to resize right inspector · double-click to reset"
+            className={`hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-l border-border transition-colors group ${
+              resizingPanel === "right" ? "bg-amber-500/45" : "hover:bg-amber-500/30"
+            }`}
+          >
+            <div className="w-[2px] h-8 rounded-full bg-border group-hover:bg-amber-400 transition-colors" />
+          </div>
+
+          {/* RIGHT PANE: Resizable Context-Aware CapCut Inspector (Hook | Caption | Music | Transition | Inserted | Main) */}
+          <aside
+            style={{ width: `${rightPaneWidth}px` }}
+            className="bg-card/65 flex flex-col min-h-0 overflow-hidden shrink-0"
+          >
             {selectedHookItem ? (
               /* SELECTED HOOK BANNER INSPECTOR */
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
@@ -3612,6 +4334,357 @@ export function ClipEditorDialog({
                   </Button>
                 </div>
               </div>
+            ) : selectedShapeItem ? (
+              /* SELECTED SHAPE, COLOR, KEYFRAME & OBJECT TRACKING INSPECTOR */
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Shapes className="h-4 w-4 text-violet-500 shrink-0" />
+                    <span className="text-xs font-semibold text-foreground truncate">
+                      Shape &amp; Tracking Inspector
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px] rounded-lg"
+                    onClick={() => {
+                      setSelectedShapeId(null);
+                      setTrackStatusMsg(null);
+                    }}
+                  >
+                    Done
+                  </Button>
+                </div>
+
+                {/* 1-CLICK OBJECT TRACKING & KEYFRAMES */}
+                {(() => {
+                  const hasKfAtPlayhead = selectedShapeItem.keyframes.some(
+                    (k) => Math.abs(k.t - playhead) <= 0.12
+                  );
+                  const isTrackingThis = trackingShapeId === selectedShapeItem.id;
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2.5 border border-violet-500/25">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Crosshair className="h-3.5 w-3.5 text-violet-500" />
+                          <span className="text-xs font-semibold text-foreground">
+                            Object Tracking
+                          </span>
+                        </div>
+                        <Badge variant="secondary" className="text-[9.5px] font-mono px-1.5 py-0">
+                          {selectedShapeItem.keyframes.length} kf
+                        </Badge>
+                      </div>
+
+                      <p className="text-[10.5px] text-muted-foreground leading-relaxed">
+                        Place the shape over any area (license plate, face, logo) and click{" "}
+                        <span className="font-semibold text-foreground">Track Area</span> to auto-follow it with keyframes.
+                      </p>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="w-full h-8 rounded-xl text-xs bg-violet-600 hover:bg-violet-500 text-white"
+                        onClick={() => handleTrackSelectedShape(selectedShapeItem)}
+                        disabled={isTrackingThis || saving}
+                      >
+                        {isTrackingThis ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Tracking area...
+                          </>
+                        ) : (
+                          <>
+                            <Crosshair className="h-3.5 w-3.5" />
+                            Track Selected Area
+                          </>
+                        )}
+                      </Button>
+
+                      {trackStatusMsg && (
+                        <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                          {trackStatusMsg}
+                        </p>
+                      )}
+
+                      <div className="grid grid-cols-4 gap-1 pt-1 border-t border-border">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={hasKfAtPlayhead ? "default" : "outline"}
+                          className="col-span-2 h-7 text-[10.5px] rounded-lg px-2"
+                          onClick={() =>
+                            hasKfAtPlayhead
+                              ? removeShapeKeyframeAtPlayhead(selectedShapeItem.id)
+                              : addShapeKeyframeAtPlayhead(selectedShapeItem.id)
+                          }
+                          title="Add or remove a keyframe at the current playhead time"
+                        >
+                          <Diamond className="h-3 w-3" />
+                          {hasKfAtPlayhead ? "Remove ◆" : "+ Keyframe"}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[10.5px] rounded-lg px-1"
+                          onClick={() => jumpToShapeKeyframe(selectedShapeItem, -1)}
+                          disabled={selectedShapeItem.keyframes.length === 0}
+                          title="Jump to previous keyframe"
+                        >
+                          <ArrowLeft className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[10.5px] rounded-lg px-1"
+                          onClick={() => jumpToShapeKeyframe(selectedShapeItem, 1)}
+                          disabled={selectedShapeItem.keyframes.length === 0}
+                          title="Jump to next keyframe"
+                        >
+                          <ArrowRight className="h-3 w-3" />
+                        </Button>
+                      </div>
+
+                      {selectedShapeItem.keyframes.length > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="w-full h-6 text-[10px] text-muted-foreground hover:text-foreground"
+                          onClick={() => {
+                            updateShapeItem(selectedShapeItem.id, { keyframes: [] });
+                            setTrackStatusMsg(null);
+                          }}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Clear All Keyframes (Make Static)
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* SHAPE TYPE */}
+                <div className="space-y-1.5">
+                  <Label className="text-[11px]">Shape Style</Label>
+                  <div className="surface-tray rounded-xl p-1 grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: "rect", label: "Rectangle" },
+                        { id: "rounded", label: "Rounded" },
+                        { id: "ellipse", label: "Circle" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateShapeItem(selectedShapeItem.id, { shape: opt.id })}
+                        className={`rounded-lg py-1.5 text-[11px] font-medium cursor-pointer transition-all ${
+                          selectedShapeItem.shape === opt.id
+                            ? "bg-primary text-primary-foreground shadow-[0_1px_2px_rgba(0,0,0,0.2)]"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* COLOR SWATCHES, CUSTOM COLOR PICKER & OPACITY */}
+                <div className="surface-tray rounded-2xl p-3.5 space-y-3">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <Label>Fill Color</Label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer text-[10.5px] font-mono text-muted-foreground hover:text-foreground">
+                        <span>{selectedShapeItem.color.toUpperCase()}</span>
+                        <input
+                          type="color"
+                          value={selectedShapeItem.color}
+                          onChange={(e) =>
+                            updateShapeItem(selectedShapeItem.id, { color: e.target.value })
+                          }
+                          className="h-5 w-6 rounded border border-border bg-transparent cursor-pointer p-0"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-8 gap-1.5">
+                      {SHAPE_COLOR_SWATCHES.map((hex) => {
+                        const active =
+                          selectedShapeItem.color.toLowerCase() === hex.toLowerCase();
+                        return (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => updateShapeItem(selectedShapeItem.id, { color: hex })}
+                            style={{ backgroundColor: hex }}
+                            title={hex}
+                            className={`h-6 w-full rounded-lg border cursor-pointer transition-transform ${
+                              active
+                                ? "ring-2 ring-violet-500 scale-110 border-white"
+                                : "border-border hover:scale-105"
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <Label>Opacity</Label>
+                      <span className="tabular-nums text-muted-foreground">
+                        {Math.round(selectedShapeItem.opacity * 100)}%
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.1}
+                      max={1}
+                      step={0.02}
+                      value={[selectedShapeItem.opacity]}
+                      onValueChange={(v) =>
+                        updateShapeItem(selectedShapeItem.id, {
+                          opacity: Number(v[0].toFixed(2)),
+                        })
+                      }
+                    />
+                  </div>
+
+                  <div className="space-y-1 pt-1 border-t border-border">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <Label>Border Thickness</Label>
+                      <div className="flex items-center gap-2">
+                        <span className="tabular-nums text-muted-foreground">
+                          {selectedShapeItem.border_width.toFixed(0)}px
+                        </span>
+                        <input
+                          type="color"
+                          value={selectedShapeItem.border_color}
+                          onChange={(e) =>
+                            updateShapeItem(selectedShapeItem.id, {
+                              border_color: e.target.value,
+                            })
+                          }
+                          title="Border color"
+                          className="h-4 w-5 rounded border border-border bg-transparent cursor-pointer p-0"
+                        />
+                      </div>
+                    </div>
+                    <Slider
+                      min={0}
+                      max={10}
+                      step={1}
+                      value={[selectedShapeItem.border_width]}
+                      onValueChange={(v) =>
+                        updateShapeItem(selectedShapeItem.id, { border_width: v[0] })
+                      }
+                    />
+                  </div>
+
+                  {selectedShapeItem.shape === "rounded" && (
+                    <div className="space-y-1 pt-1 border-t border-border">
+                      <div className="flex justify-between text-[11px]">
+                        <Label>Corner Roundness</Label>
+                        <span className="tabular-nums text-muted-foreground">
+                          {Math.round(selectedShapeItem.corner_radius * 100)}%
+                        </span>
+                      </div>
+                      <Slider
+                        min={0.04}
+                        max={0.5}
+                        step={0.02}
+                        value={[selectedShapeItem.corner_radius]}
+                        onValueChange={(v) =>
+                          updateShapeItem(selectedShapeItem.id, {
+                            corner_radius: Number(v[0].toFixed(2)),
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* TIMELINE DURATION & LABEL */}
+                <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                  <div className="space-y-1">
+                    <Label className="text-[10.5px]">Label</Label>
+                    <Input
+                      value={selectedShapeItem.label}
+                      onChange={(e) =>
+                        updateShapeItem(selectedShapeItem.id, { label: e.target.value })
+                      }
+                      maxLength={80}
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">Start (s)</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={Math.max(0, selectedShapeItem.end_seconds - 0.25)}
+                        step={0.1}
+                        value={Number(selectedShapeItem.start_seconds.toFixed(2))}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          updateShapeItem(selectedShapeItem.id, {
+                            start_seconds: Math.min(v, selectedShapeItem.end_seconds - 0.25),
+                          });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">End (s)</Label>
+                      <Input
+                        type="number"
+                        min={selectedShapeItem.start_seconds + 0.25}
+                        max={totalDuration}
+                        step={0.1}
+                        value={Number(selectedShapeItem.end_seconds.toFixed(2))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) || selectedShapeItem.end_seconds;
+                          updateShapeItem(selectedShapeItem.id, {
+                            end_seconds: Math.max(
+                              selectedShapeItem.start_seconds + 0.25,
+                              Math.min(totalDuration, v)
+                            ),
+                          });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => addShapeAt(playhead, selectedShapeItem.shape)}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add Shape
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => deleteShapeItem(selectedShapeItem.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Shape
+                  </Button>
+                </div>
+              </div>
             ) : selectedTransitionSpan && nextAfterTransitionSpan ? (
               /* CAPCUT TRANSITION INSPECTOR (between adjacent clips on the timeline) */
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
@@ -3735,13 +4808,13 @@ export function ClipEditorDialog({
                 </p>
               </div>
             ) : isInsertedSelected && selectedSegment ? (
-              /* INSERTED CLIP (BEFORE / AFTER) INSPECTOR */
+              /* CLIP INSPECTOR (Per-Clip Audio, Framing, Trim & Order) */
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
                 <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
                   <div className="flex items-center gap-2 min-w-0">
                     <Scissors className="h-4 w-4 text-foreground/80 shrink-0" />
                     <span className="text-xs font-semibold text-foreground truncate">
-                      Inserted Clip Inspector
+                      Clip Inspector
                     </span>
                   </div>
                   <Button
@@ -3752,7 +4825,7 @@ export function ClipEditorDialog({
                     onClick={() => setSelectedSegId("main")}
                   >
                     <ArrowLeft className="h-3 w-3" />
-                    Main Clip
+                    All Tabs
                   </Button>
                 </div>
 
@@ -3764,6 +4837,59 @@ export function ClipEditorDialog({
                     className="h-9 text-xs"
                   />
                 </div>
+
+                {/* Per-Clip Audio Volume (0%–200%) & Mute — pinned at top for instant access! */}
+                {(() => {
+                  const segMuted =
+                    Boolean(selectedSegment.muted) || (selectedSegment.volume ?? 1) <= 0.005;
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {segMuted ? (
+                            <VolumeX className="h-3.5 w-3.5 text-destructive" />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5 text-foreground/80" />
+                          )}
+                          <span className="text-xs font-semibold text-foreground">Clip Audio</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                            {segMuted ? "Muted" : `${Math.round((selectedSegment.volume ?? 1) * 100)}%`}
+                          </span>
+                          <Switch
+                            checked={!segMuted}
+                            onCheckedChange={(on) =>
+                              updateSelectedSegment(
+                                on
+                                  ? {
+                                      muted: false,
+                                      volume:
+                                        (selectedSegment.volume ?? 1) <= 0.005
+                                          ? 1.0
+                                          : selectedSegment.volume,
+                                    }
+                                  : { muted: true }
+                              )
+                            }
+                            title="Toggle clip audio on/off"
+                          />
+                        </div>
+                      </div>
+                      <Slider
+                        min={0}
+                        max={2}
+                        step={0.05}
+                        disabled={Boolean(selectedSegment.muted)}
+                        value={[selectedSegment.volume ?? 1]}
+                        onValueChange={(v) => {
+                          const nextV = Number(v[0].toFixed(2));
+                          updateSelectedSegment({ volume: nextV, muted: nextV <= 0.005 });
+                        }}
+                      />
+                    </div>
+                  );
+                })()}
 
                 <div className="space-y-1.5">
                   <Label className="text-[11px]">Timeline Order</Label>
@@ -3999,19 +5125,6 @@ export function ClipEditorDialog({
                       />
                     </div>
                   </div>
-                </div>
-
-                <div className="surface-tray rounded-2xl p-3.5 flex items-center justify-between">
-                  <div>
-                    <p className="text-xs font-medium text-foreground">Mute This Clip</p>
-                    <p className="text-[10.5px] text-muted-foreground">
-                      Silence audio on this inserted clip during preview &amp; export.
-                    </p>
-                  </div>
-                  <Switch
-                    checked={Boolean(selectedSegment.muted)}
-                    onCheckedChange={(v) => updateSelectedSegment({ muted: v })}
-                  />
                 </div>
 
                 <Separator />
@@ -4582,6 +5695,101 @@ export function ClipEditorDialog({
                         />
                       </div>
 
+                      {/* Thumbnail Zoom & Pan Studio (Independent from video crop!) */}
+                      {layoutMode !== "split" && (
+                        <div className="surface-tray rounded-2xl p-3 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-semibold text-foreground">Thumbnail Zoom &amp; Pan</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setThumbZoom(cropZoom);
+                                setThumbCropX(cropX);
+                                setThumbCropY(cropY);
+                              }}
+                              className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+                              title="Match clip framing"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              Match Clip
+                            </button>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex justify-between text-[10.5px]">
+                              <Label>Zoom</Label>
+                              <span className="tabular-nums font-medium">{thumbZoom.toFixed(2)}x</span>
+                            </div>
+                            <Slider
+                              min={0.15}
+                              max={2.2}
+                              step={0.01}
+                              value={[thumbZoom]}
+                              onValueChange={(v) => setThumbZoom(Number(v[0].toFixed(2)))}
+                            />
+                            <div className="grid grid-cols-4 gap-1 pt-0.5">
+                              {(
+                                [
+                                  { z: 0.22, label: "0.22x Card" },
+                                  { z: 0.32, label: "Full 16:9" },
+                                  { z: 0.56, label: "0.56x" },
+                                  { z: 1.0, label: "1.0x Fill" },
+                                ] as const
+                              ).map((preset) => {
+                                const active = Math.abs(thumbZoom - preset.z) < 0.015;
+                                return (
+                                  <button
+                                    key={preset.z}
+                                    type="button"
+                                    onClick={() => setThumbZoom(preset.z)}
+                                    className={`rounded-lg py-1 px-1 text-[9.5px] font-medium border transition-all cursor-pointer ${
+                                      active
+                                        ? "bg-primary text-primary-foreground border-primary"
+                                        : "bg-card/80 text-muted-foreground border-border hover:text-foreground"
+                                    }`}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div className="space-y-1">
+                              <div className="flex justify-between text-[10.5px]">
+                                <Label>Pan X</Label>
+                                <span className="tabular-nums text-muted-foreground">
+                                  {Math.round(thumbCropX * 100)}%
+                                </span>
+                              </div>
+                              <Slider
+                                min={-1}
+                                max={1}
+                                step={0.05}
+                                value={[thumbCropX]}
+                                onValueChange={(v) => setThumbCropX(Number(v[0].toFixed(2)))}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex justify-between text-[10.5px]">
+                                <Label>Pan Y</Label>
+                                <span className="tabular-nums text-muted-foreground">
+                                  {Math.round(thumbCropY * 100)}%
+                                </span>
+                              </div>
+                              <Slider
+                                min={-1}
+                                max={1}
+                                step={0.05}
+                                value={[thumbCropY]}
+                                onValueChange={(v) => setThumbCropY(Number(v[0].toFixed(2)))}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="surface-tray rounded-2xl p-3 space-y-2.5">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-semibold text-foreground">Cover Headline</span>
@@ -4670,9 +5878,84 @@ export function ClipEditorDialog({
                     </div>
                   )}
 
-                  {/* TAB: DETAILS & MAIN SOURCE TRIM */}
+                  {/* TAB: DETAILS, AUDIO & MAIN SOURCE TRIM */}
                   {activeTab === "details" && (
                     <div className="space-y-3.5">
+                      <div className="space-y-1">
+                        <Label className="text-[11px]">Clip Title</Label>
+                        <Input
+                          value={title}
+                          onChange={(e) => setTitle(e.target.value)}
+                          maxLength={160}
+                          placeholder="Enter clip title..."
+                          className="h-8 text-xs"
+                          disabled={saving}
+                        />
+                      </div>
+
+                      {/* Active Clip Under Playhead (or Selected Clip) Audio Volume & Mute */}
+                      {(() => {
+                        const audioSeg = activeSpan?.segment ?? selectedSegment;
+                        if (!audioSeg) return null;
+                        const segMuted =
+                          Boolean(audioSeg.muted) || (audioSeg.volume ?? 1) <= 0.005;
+                        return (
+                          <div className="surface-tray rounded-2xl p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {segMuted ? (
+                                  <VolumeX className="h-3.5 w-3.5 text-destructive shrink-0" />
+                                ) : (
+                                  <Volume2 className="h-3.5 w-3.5 text-foreground/80 shrink-0" />
+                                )}
+                                <span className="text-xs font-semibold text-foreground truncate">
+                                  Clip Audio ({audioSeg.label})
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[10.5px] font-mono tabular-nums text-muted-foreground">
+                                  {segMuted
+                                    ? "Muted"
+                                    : `${Math.round((audioSeg.volume ?? 1) * 100)}%`}
+                                </span>
+                                <Switch
+                                  checked={!segMuted}
+                                  onCheckedChange={(on) =>
+                                    updateSegmentById(
+                                      audioSeg.id,
+                                      on
+                                        ? {
+                                            muted: false,
+                                            volume:
+                                              (audioSeg.volume ?? 1) <= 0.005
+                                                ? 1.0
+                                                : audioSeg.volume,
+                                          }
+                                        : { muted: true }
+                                    )
+                                  }
+                                  title="Mute or unmute the current clip's audio"
+                                />
+                              </div>
+                            </div>
+                            <Slider
+                              min={0}
+                              max={2}
+                              step={0.05}
+                              disabled={Boolean(audioSeg.muted)}
+                              value={[audioSeg.volume ?? 1]}
+                              onValueChange={(v) => {
+                                const nextV = Number(v[0].toFixed(2));
+                                updateSegmentById(audioSeg.id, {
+                                  volume: nextV,
+                                  muted: nextV <= 0.005,
+                                });
+                              }}
+                            />
+                          </div>
+                        );
+                      })()}
+
                       <div className="space-y-1">
                         <Label className="text-[11px]">Description / Virality Hook</Label>
                         <textarea
@@ -4747,10 +6030,25 @@ export function ClipEditorDialog({
           </aside>
         </div>
 
+        {/* BOTTOM RESIZE SPLITTER (Drag vertically to resize timeline, double-click to reset) */}
+        <div
+          onPointerDown={(e) => startPanelResize(e, "bottom")}
+          onDoubleClick={() => setBottomPaneHeight(256)}
+          title="Drag up/down to resize timeline · double-click to reset"
+          className={`h-1.5 w-full shrink-0 cursor-row-resize flex items-center justify-center border-t border-border transition-colors group ${
+            resizingPanel === "bottom" ? "bg-amber-500/45" : "hover:bg-amber-500/30"
+          }`}
+        >
+          <div className="h-[2px] w-12 rounded-full bg-border group-hover:bg-amber-400 transition-colors" />
+        </div>
+
         {/* ============================================================
-            3. BOTTOM CAPCUT PRECISION MULTI-TRACK DRAG-AND-DROP TIMELINE
+            3. BOTTOM CAPCUT PRECISION MULTI-TRACK DRAG-AND-DROP TIMELINE (RESIZABLE)
            ============================================================ */}
-        <footer className="h-[256px] border-t border-border bg-card/90 flex flex-col shrink-0 select-none">
+        <footer
+          style={{ height: `${bottomPaneHeight}px` }}
+          className="bg-card/90 flex flex-col shrink-0 select-none"
+        >
           {/* Timeline Action & Zoom Toolbar */}
           <div className="h-9 px-3 border-b border-border flex items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -4767,7 +6065,7 @@ export function ClipEditorDialog({
                 Split (S)
               </Button>
 
-              {(selectedHookItem || selectedCaptionItem || selectedAudioItem || (segments.length > 1 && selectedSegment)) && (
+              {(selectedHookItem || selectedCaptionItem || selectedShapeItem || selectedAudioItem || (segments.length > 1 && selectedSegment)) && (
                 <Button
                   type="button"
                   size="sm"
@@ -4776,6 +6074,7 @@ export function ClipEditorDialog({
                   onClick={() => {
                     if (selectedHookItem) deleteHookBanner(selectedHookItem.id);
                     else if (selectedCaptionItem) deleteCaptionBlock(selectedCaptionItem.id);
+                    else if (selectedShapeItem) deleteShapeItem(selectedShapeItem.id);
                     else if (selectedAudioItem) deleteAudioItem(selectedAudioItem.id);
                     else if (selectedSegment && segments.length > 1) removeSegment(selectedSegment.id);
                   }}
@@ -4786,6 +6085,32 @@ export function ClipEditorDialog({
                   Delete
                 </Button>
               )}
+
+              <Button
+                type="button"
+                size="sm"
+                variant={
+                  segments.every((s) => Boolean(s.muted) || (s.volume ?? 1) <= 0.005)
+                    ? "destructive"
+                    : "outline"
+                }
+                className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
+                onClick={toggleMuteAllSegments}
+                disabled={saving}
+                title="Mute or unmute audio on ALL video clips at once"
+              >
+                {segments.every((s) => Boolean(s.muted) || (s.volume ?? 1) <= 0.005) ? (
+                  <>
+                    <VolumeX className="h-3 w-3" />
+                    Unmute All
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-3 w-3" />
+                    Mute All
+                  </>
+                )}
+              </Button>
 
               <Separator orientation="vertical" className="h-4 mx-0.5" />
 
@@ -4847,6 +6172,18 @@ export function ClipEditorDialog({
               >
                 <Plus className="h-3 w-3 text-sky-500" />
                 Caption
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
+                onClick={() => addShapeAt(playhead, "rounded")}
+                disabled={saving || layoutMode === "uncropped"}
+                title="Add a customizable Shape with keyframes & object tracking at the playhead"
+              >
+                <Shapes className="h-3 w-3 text-violet-500" />
+                Shape
               </Button>
               <Button
                 type="button"
@@ -4953,6 +6290,21 @@ export function ClipEditorDialog({
                   onClick={() => addCaptionBlockAt(playhead)}
                   disabled={saving || layoutMode === "uncropped"}
                   title="Add Caption block at playhead"
+                  className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="h-7 border-b border-border/60 px-1.5 flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <Shapes className="h-3 w-3 text-violet-500/90" />
+                  Shape
+                </span>
+                <button
+                  type="button"
+                  onClick={() => addShapeAt(playhead, "rounded")}
+                  disabled={saving || layoutMode === "uncropped"}
+                  title="Add keyframed Shape at playhead"
                   className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
                 >
                   <Plus className="h-3 w-3" />
@@ -5229,6 +6581,111 @@ export function ClipEditorDialog({
                     })}
                 </div>
 
+                {/* TRACK 2.5: DRAGGABLE / KEYFRAMED SHAPES TRACK */}
+                <div
+                  onDoubleClick={(e) => {
+                    if (layoutMode === "uncropped") return;
+                    const rect = timelineCanvasRef.current?.getBoundingClientRect();
+                    if (!rect || rect.width <= 0) return;
+                    const t = Math.max(
+                      0,
+                      Math.min(totalDuration, ((e.clientX - rect.left) / rect.width) * totalDuration)
+                    );
+                    addShapeAt(t, "rounded");
+                  }}
+                  title="Double-click or press + Shape to add a tracked/keyframed shape"
+                  className="h-7 border-b border-border/50 relative flex items-center z-10"
+                >
+                  {shapeItems.length === 0 && (
+                    <span className="pointer-events-none text-[9.5px] text-muted-foreground/50 pl-2">
+                      Double-click or press + Shape to add color shapes with object tracking
+                    </span>
+                  )}
+                  {shapeItems.map((sItem) => {
+                    const leftP = Math.max(0, Math.min(100, (sItem.start_seconds / totalDuration) * 100));
+                    const widthP = Math.max(
+                      1.2,
+                      Math.min(100 - leftP, ((sItem.end_seconds - sItem.start_seconds) / totalDuration) * 100)
+                    );
+                    const spanDur = Math.max(0.1, sItem.end_seconds - sItem.start_seconds);
+                    const isSel = selectedShapeId === sItem.id;
+                    return (
+                      <div
+                        key={sItem.id}
+                        style={{ left: `${leftP}%`, width: `${widthP}%` }}
+                        onPointerDown={(e) => startShapeTrackDrag(e, sItem, "move")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedShapeId(sItem.id);
+                          setSelectedHookId(null);
+                          setSelectedCaptionId(null);
+                          setSelectedAudioId(null);
+                          setSelectedTransitionSegId(null);
+                        }}
+                        title={`${sItem.label} (${sItem.keyframes.length} keyframes) · Drag to move or trim`}
+                        className={`group absolute h-5 rounded-md border flex items-center overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
+                          isSel
+                            ? "bg-violet-500/35 border-violet-400 ring-1 ring-violet-400/75 z-20"
+                            : "bg-violet-500/20 border-violet-500/45 hover:bg-violet-500/30 z-10"
+                        }`}
+                      >
+                        <div
+                          onPointerDown={(e) => startShapeTrackDrag(e, sItem, "left")}
+                          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-violet-400/80 z-20"
+                        />
+
+                        {/* Color swatch dot + label */}
+                        <span
+                          style={{ backgroundColor: sItem.color }}
+                          className="ml-2 h-2.5 w-2.5 rounded-sm border border-white/50 shrink-0 pointer-events-none"
+                        />
+                        <span className="px-1 text-[9.5px] font-medium text-foreground truncate flex-1 pointer-events-none">
+                          {sItem.label}
+                          {sItem.keyframes.length > 0 ? ` · ${sItem.keyframes.length}◆` : ""}
+                        </span>
+
+                        {/* Live Keyframe Diamond Markers along the block */}
+                        {sItem.keyframes.map((kf, ki) => {
+                          const kfFrac = (kf.t - sItem.start_seconds) / spanDur;
+                          if (kfFrac < -0.02 || kfFrac > 1.02) return null;
+                          return (
+                            <span
+                              key={`${sItem.id}_kf_${ki}`}
+                              style={{ left: `${Math.max(2, Math.min(98, kfFrac * 100))}%` }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedShapeId(sItem.id);
+                                seekToPlayhead(kf.t);
+                              }}
+                              title={`Keyframe @ ${formatTimecode(kf.t)}`}
+                              className="absolute bottom-0.5 -translate-x-1/2 h-1.5 w-1.5 rotate-45 bg-amber-300 border border-black/50 cursor-pointer z-25"
+                            />
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteShapeItem(sItem.id);
+                          }}
+                          title="Delete shape"
+                          className="opacity-0 group-hover:opacity-100 mr-1.5 h-3.5 w-3.5 rounded bg-black/55 hover:bg-red-600 text-white flex items-center justify-center shrink-0 cursor-pointer z-30"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+
+                        <div
+                          onPointerDown={(e) => startShapeTrackDrag(e, sItem, "right")}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-violet-400/80 z-20"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+
                 {/* TRACK 3: EXACT 1:1 VIDEO SEQUENCE TRACK WITH DRAGGABLE TRIM HANDLES, DRAG REORDER & FLOATING SEAMS */}
                 <div className="flex-1 py-1.5 relative z-10">
                   <div className="relative h-full w-full">
@@ -5242,12 +6699,17 @@ export function ClipEditorDialog({
                         sp.segment.id === selectedSegId &&
                         !selectedTransitionSegId &&
                         !selectedHookId &&
-                        !selectedCaptionId;
+                        !selectedCaptionId &&
+                        !selectedShapeId &&
+                        !selectedAudioId;
                       const isBeingDragged = dragReorderState?.segId === sp.segment.id;
                       const hasNext = idx < spans.length - 1;
                       const tType = sp.segment.transition_type || "none";
                       const hasActiveTrans = tType !== "none";
                       const isTransSel = selectedTransitionSegId === sp.segment.id;
+
+                      const isClipMuted =
+                        Boolean(sp.segment.muted) || (sp.segment.volume ?? 1) <= 0.005;
 
                       return (
                         <React.Fragment key={sp.segment.id}>
@@ -5255,14 +6717,12 @@ export function ClipEditorDialog({
                           <div
                             style={{ left: `${leftP}%`, width: `${widthP}%` }}
                             onPointerDown={(e) => startVideoBlockPointer(e, sp)}
-                            className={`group absolute top-0 bottom-0 rounded-xl overflow-hidden border-2 transition-[border-color,opacity,box-shadow] cursor-grab active:cursor-grabbing flex flex-col justify-between px-2.5 py-1.5 ${
+                            className={`group absolute top-0 bottom-0 rounded-xl overflow-hidden border-2 transition-[border-color,opacity,box-shadow] cursor-grab active:cursor-grabbing flex flex-col justify-between px-3.5 py-1.5 ${
                               isBeingDragged ? "opacity-55 scale-[0.98]" : ""
                             } ${
                               isSel
                                 ? "border-primary ring-2 ring-primary/25 z-20"
-                                : sp.role === "main"
-                                  ? "border-foreground/30 hover:border-foreground/55 z-10"
-                                  : "border-amber-500/50 hover:border-amber-500/85 z-10"
+                                : "border-foreground/30 hover:border-foreground/55 z-10"
                             }`}
                           >
                             {sp.segment.thumb_url && (
@@ -5293,32 +6753,64 @@ export function ClipEditorDialog({
                               <div className="w-[2px] h-5 rounded-full bg-white/75 group-hover/rh:bg-[#181715]" />
                             </div>
 
-                            {/* Header Row: Role Tag + Delete X */}
-                            <div className="relative z-10 flex items-center justify-between gap-1 pointer-events-none">
-                              <span
-                                className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded truncate ${
-                                  sp.role === "main"
-                                    ? "bg-white text-[#181715]"
-                                    : "bg-amber-400 text-[#181715]"
-                                }`}
-                              >
-                                {sp.role}
-                              </span>
+                            {/* Header Row: Clip # + Audio Status + Always-Clickable 1-Click Mute + Delete X */}
+                            <div className="relative z-30 flex items-center justify-between gap-1 pointer-events-none">
+                              <div className="flex items-center gap-1 min-w-0">
+                                <span className="text-[9px] font-mono font-bold px-1.5 py-0.2 rounded bg-black/65 text-white/90 shrink-0">
+                                  #{idx + 1}
+                                </span>
+                                {(isClipMuted || Math.abs((sp.segment.volume ?? 1) - 1) > 0.02) && (
+                                  <span
+                                    className={`text-[8.5px] font-mono px-1 rounded shrink-0 ${
+                                      isClipMuted
+                                        ? "bg-red-600/95 text-white"
+                                        : "bg-black/65 text-white/90"
+                                    }`}
+                                  >
+                                    {isClipMuted
+                                      ? "MUTE"
+                                      : `${Math.round((sp.segment.volume ?? 1) * 100)}%`}
+                                  </span>
+                                )}
+                              </div>
 
-                              {segments.length > 1 && (
+                              <div className="flex items-center gap-1 shrink-0">
                                 <button
                                   type="button"
                                   onPointerDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    removeSegment(sp.segment.id);
+                                    toggleSegmentMute(sp.segment.id);
                                   }}
-                                  title="Delete this cut"
-                                  className="pointer-events-auto opacity-0 group-hover:opacity-100 h-4 w-4 rounded bg-red-600/85 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer transition-opacity shrink-0"
+                                  title={isClipMuted ? "Unmute this clip" : "Mute this clip"}
+                                  className={`pointer-events-auto h-4.5 w-4.5 rounded flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                                    isClipMuted
+                                      ? "bg-red-600/95 text-white hover:bg-red-500"
+                                      : "bg-black/70 text-white/90 hover:bg-black/95 hover:text-white"
+                                  }`}
                                 >
-                                  <X className="h-2.5 w-2.5" />
+                                  {isClipMuted ? (
+                                    <VolumeX className="h-2.5 w-2.5" />
+                                  ) : (
+                                    <Volume2 className="h-2.5 w-2.5" />
+                                  )}
                                 </button>
-                              )}
+
+                                {segments.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      removeSegment(sp.segment.id);
+                                    }}
+                                    title="Delete this cut"
+                                    className="pointer-events-auto opacity-0 group-hover:opacity-100 h-4 w-4 rounded bg-red-600/85 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer transition-opacity shrink-0"
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
 
                             {/* Footer Row: Label + Live Trimmed Duration */}
@@ -5340,6 +6832,8 @@ export function ClipEditorDialog({
                                 e.stopPropagation();
                                 setSelectedHookId(null);
                                 setSelectedCaptionId(null);
+                                setSelectedShapeId(null);
+                                setSelectedAudioId(null);
                                 setSelectedTransitionSegId((prev) =>
                                   prev === sp.segment.id ? null : sp.segment.id
                                 );
