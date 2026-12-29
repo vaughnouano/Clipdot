@@ -23,7 +23,10 @@ from src.config import (
     DEFAULT_MIN_DURATION,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
+    DEFAULT_PROMPT_PRESET,
     GEMINI_MODELS,
+    MAX_CUSTOM_PROMPT_LENGTH,
+    PROMPT_PRESETS,
     JobCancelledError,
 )
 from src.downloader import HeatmapPeak, TranscriptSegment, format_mmss
@@ -139,13 +142,30 @@ def _build_prompt(
     min_duration: int,
     max_duration: int,
     heatmap_peaks: list[HeatmapPeak] | None = None,
+    prompt_preset: str = DEFAULT_PROMPT_PRESET,
+    custom_prompt: str = "",
 ) -> str:
-    """Construct the short-form viral editor prompt with optional YouTube heatmap hints."""
+    """Construct the short-form viral editor prompt with scenario presets, custom direction, and heatmap hints."""
     effective_min = min(min_duration, max(10, int(duration_seconds * 0.6))) if duration_seconds > 0 else min_duration
     effective_max = min(max_duration, int(duration_seconds)) if duration_seconds > 0 else max_duration
     if effective_max < effective_min:
         effective_min = max(5, int(duration_seconds * 0.5))
         effective_max = max(effective_min + 1, int(duration_seconds))
+
+    preset = PROMPT_PRESETS.get((prompt_preset or DEFAULT_PROMPT_PRESET).strip().lower(), PROMPT_PRESETS[DEFAULT_PROMPT_PRESET])
+    cleaned_custom = (custom_prompt or "").strip()[:MAX_CUSTOM_PROMPT_LENGTH]
+
+    scenario_section = (
+        f"\nSelected Content Scenario — {preset.label}:\n"
+        f"{preset.scenario_instructions}\n"
+    )
+
+    custom_section = ""
+    if cleaned_custom:
+        custom_section = (
+            "\nUser Custom Direction (HIGHEST PRIORITY — follow this closely when selecting and filtering scenes):\n"
+            f'"{cleaned_custom}"\n'
+        )
 
     heatmap_section = ""
     if heatmap_peaks:
@@ -168,7 +188,7 @@ Video Title: {title}
 Total Video Duration: {duration_seconds:.1f} seconds ({format_mmss(duration_seconds)})
 Target Clip Count: {clip_count}
 Target Clip Duration: {effective_min} to {effective_max} seconds per clip
-{heatmap_section}
+{scenario_section}{custom_section}{heatmap_section}
 Strict Editing Rules:
 1. Every clip MUST start on a strong scroll-stopping hook (a bold claim, question, funny setup, shocking revelation, or intense reaction).
 2. Every clip MUST contain a complete, self-contained payoff (funny, shocking, emotional, or insightful) and end cleanly at the end of a thought — NEVER cut mid-sentence.
@@ -258,6 +278,8 @@ def find_viral_clips(
     clip_count: int = 3,
     min_duration: int = DEFAULT_MIN_DURATION,
     max_duration: int = DEFAULT_MAX_DURATION,
+    prompt_preset: str = DEFAULT_PROMPT_PRESET,
+    custom_prompt: str = "",
     max_retries: int = 2,
     base_backoff_seconds: float = 4.0,
     fallback_models: tuple[str, ...] | None = None,
@@ -286,6 +308,8 @@ def find_viral_clips(
         min_duration=min_duration,
         max_duration=max_duration,
         heatmap_peaks=heatmap_peaks,
+        prompt_preset=prompt_preset,
+        custom_prompt=custom_prompt,
     )
 
     client = genai.Client(api_key=cleaned_key)
@@ -440,6 +464,8 @@ def find_viral_clips_ollama(
     clip_count: int = 3,
     min_duration: int = DEFAULT_MIN_DURATION,
     max_duration: int = DEFAULT_MAX_DURATION,
+    prompt_preset: str = DEFAULT_PROMPT_PRESET,
+    custom_prompt: str = "",
     status_callback: Callable[[str], None] | None = None,
     usage_callback: Callable[[GeminiUsageMetadata], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -464,6 +490,8 @@ def find_viral_clips_ollama(
         min_duration=min_duration,
         max_duration=max_duration,
         heatmap_peaks=heatmap_peaks,
+        prompt_preset=prompt_preset,
+        custom_prompt=custom_prompt,
     )
     prompt += (
         "\nReturn ONLY valid JSON matching the schema with top-level key `clips` "
@@ -614,13 +642,60 @@ _HOOK_WORDS = (
 )
 
 
-def _score_window_text(text: str) -> float:
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "about", "into", "only", "pick", "find",
+        "clips", "clip", "video", "videos", "moment", "moments", "scene", "scenes", "focus", "where",
+        "they", "them", "their", "have", "just", "make", "more", "most", "really", "very", "good",
+        "great", "best", "want", "when", "what", "should", "must", "keep", "give", "using", "short",
+        "shorts", "skip", "avoid", "ignore", "without", "dont", "don", "not", "end", "start",
+    }
+)
+
+
+def _parse_custom_prompt_keywords(custom_prompt: str) -> tuple[list[str], list[str]]:
+    """Extract positive focus keywords and negative (skip/avoid/ignore) keywords for Offline Smart mode."""
+    cleaned = (custom_prompt or "").strip().lower()
+    if not cleaned:
+        return [], []
+
+    avoid_words: list[str] = []
+    # Match phrases following skip/avoid/ignore/no (up to punctuation or clause break)
+    for m in re.finditer(r"\b(?:skip|avoid|ignore|no|without)\s+([a-z0-9\s/-]{2,40})", cleaned):
+        clause = re.split(r"[.,;!?]|\b(?:and\s+focus|but|instead)\b", m.group(1))[0]
+        for tok in re.findall(r"[a-z0-9]{3,}", clause):
+            if tok not in _STOPWORDS and tok not in avoid_words:
+                avoid_words.append(tok)
+
+    positive_words: list[str] = []
+    for tok in re.findall(r"[a-z0-9]{3,}", cleaned):
+        if tok not in _STOPWORDS and tok not in avoid_words and tok not in positive_words:
+            positive_words.append(tok)
+
+    return positive_words[:16], avoid_words[:10]
+
+
+def _score_window_text(
+    text: str,
+    boost_words: tuple[str, ...] = (),
+    custom_positive: list[str] | None = None,
+    custom_avoid: list[str] | None = None,
+) -> float:
     lower = text.lower()
     score = 0.0
     score += min(3.0, text.count("?") * 1.2 + text.count("!") * 1.1)
     for kw in _HOOK_WORDS:
         if kw in lower:
-            score += 0.55
+            score += 0.45
+    for kw in boost_words:
+        if kw in lower:
+            score += 0.70
+    for kw in custom_positive or ():
+        if kw in lower:
+            score += 1.35
+    for kw in custom_avoid or ():
+        if kw in lower:
+            score -= 1.80
     word_count = len(text.split())
     if 65 <= word_count <= 170:
         score += 1.2
@@ -648,14 +723,20 @@ def find_viral_clips_offline(
     clip_count: int = 3,
     min_duration: int = DEFAULT_MIN_DURATION,
     max_duration: int = DEFAULT_MAX_DURATION,
+    prompt_preset: str = DEFAULT_PROMPT_PRESET,
+    custom_prompt: str = "",
     status_callback: Callable[[str], None] | None = None,
 ) -> list[ViralClip]:
     """
     Stage 2 (100% Offline, Zero LLM): Combine YouTube 'Most Replayed' heatmap peaks with
-    transcript boundary snapping & hook density scoring. Works with zero API keys or Ollama.
+    scenario-preset + custom-prompt keyword scoring & clean speech boundary snapping.
     """
+    preset = PROMPT_PRESETS.get((prompt_preset or DEFAULT_PROMPT_PRESET).strip().lower(), PROMPT_PRESETS[DEFAULT_PROMPT_PRESET])
+    custom_pos, custom_avoid = _parse_custom_prompt_keywords(custom_prompt)
+
     if status_callback:
-        status_callback("Scoring viral moments locally (Offline Heatmap + Hook engine)...")
+        note = f"Offline {preset.label}" + (f" + {len(custom_pos)} custom cues" if custom_pos else "")
+        status_callback(f"Scoring viral moments locally ({note})...")
 
     target_dur = max(12.0, min(float(max_duration), (float(min_duration) + float(max_duration)) / 2.0))
     total_dur = max(duration_seconds, transcript_segments[-1].end_seconds if transcript_segments else target_dur)
@@ -684,7 +765,7 @@ def find_viral_clips_offline(
             clamped_end = min(total_dur, max(min_end, ideal_end))
 
         window_text = " ".join(
-            s.text for s in transcript_segments if s.end_seconds >= clamped_start and s.start_seconds <= clamped_end
+            s.text for s in transcript_segments if s.end_seconds > clamped_start + 0.05 and s.start_seconds < clamped_end - 0.05
         ).strip()
         return round(clamped_start, 2), round(clamped_end, 2), window_text or title
 
@@ -694,11 +775,16 @@ def find_viral_clips_offline(
     for peak in heatmap_peaks or []:
         lead_in = max(0.0, peak.start_seconds - effective_target * 0.28)
         s_t, e_t, w_text = _snap_to_segment(lead_in, effective_target)
-        hook_bonus = _score_window_text(w_text)
-        total_score = peak.intensity * 8.0 + min(2.0, hook_bonus * 0.35)
+        hook_bonus = _score_window_text(
+            w_text,
+            boost_words=preset.offline_boost_words,
+            custom_positive=custom_pos,
+            custom_avoid=custom_avoid,
+        )
+        total_score = peak.intensity * preset.heatmap_weight + min(2.5, max(-2.0, hook_bonus * 0.4))
         reason = (
             f"Centered on a YouTube Most Replayed peak ({int(peak.intensity * 100)}% replay intensity) "
-            "snapped to clean speech boundaries."
+            f"scored for {preset.label}."
         )
         scored_candidates.append((total_score, s_t, e_t, w_text, reason))
 
@@ -709,9 +795,18 @@ def find_viral_clips_offline(
         while cursor < max(1.0, total_dur - 8.0):
             s_t, e_t, w_text = _snap_to_segment(cursor, effective_target)
             if e_t - s_t >= min(8.0, total_dur):
-                hook_score = _score_window_text(w_text)
-                reason = "High-energy spoken hook and strong pacing detected from the local transcript."
-                scored_candidates.append((4.5 + min(4.5, hook_score * 0.8), s_t, e_t, w_text, reason))
+                hook_score = _score_window_text(
+                    w_text,
+                    boost_words=preset.offline_boost_words,
+                    custom_positive=custom_pos,
+                    custom_avoid=custom_avoid,
+                )
+                reason = (
+                    f"Matched {preset.label} cues and spoken hook pacing from the local transcript."
+                    if not custom_pos
+                    else f"Matched custom direction & {preset.label} cues from the local transcript."
+                )
+                scored_candidates.append((4.5 + min(5.0, max(-2.5, hook_score * 0.85)), s_t, e_t, w_text, reason))
             cursor += stride
             if cursor + 8.0 >= total_dur and scored_candidates:
                 break

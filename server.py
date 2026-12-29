@@ -40,13 +40,16 @@ from src.config import (
     DEFAULT_MAX_DURATION,
     DEFAULT_MIN_DURATION,
     DEFAULT_OLLAMA_MODEL,
+    DEFAULT_PROMPT_PRESET,
     DEFAULT_WHISPER_MODEL,
     FFMPEG_INSTALL_HINT,
     GEMINI_MODELS,
     LAYOUT_MODES,
     MAX_CLIP_COUNT,
+    MAX_CUSTOM_PROMPT_LENGTH,
     MIN_CLIP_COUNT,
     OUTPUT_DIR,
+    PROMPT_PRESETS,
     RECOMMENDED_OLLAMA_MODELS,
     TEMP_DIR,
     WHISPER_MODELS,
@@ -61,6 +64,7 @@ from src.config import (
     save_api_key,
     save_ollama_url,
 )
+from src.entitlements import get_entitlements_payload, has_feature
 from src.downloader import (
     download_audio_only,
     download_source_video,
@@ -395,6 +399,8 @@ class StartJobRequest(BaseModel):
     max_duration: int = Field(default=DEFAULT_MAX_DURATION, ge=15, le=180)
     whisper_model: str = DEFAULT_WHISPER_MODEL
     caption_preset: str = DEFAULT_CAPTION_PRESET
+    prompt_preset: str = DEFAULT_PROMPT_PRESET
+    custom_prompt: str = Field(default="", max_length=MAX_CUSTOM_PROMPT_LENGTH)
     auto_clean_temp: bool = True
 
 
@@ -532,13 +538,15 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         captured_usage: list[GeminiUsageMetadata] = []
         active_model_label = req.gemini_model
         s2_start = time.monotonic()
+        preset_obj = PROMPT_PRESETS.get(req.prompt_preset, PROMPT_PRESETS[DEFAULT_PROMPT_PRESET])
+        prompt_note = f"{preset_obj.label}" + (" + custom prompt" if req.custom_prompt.strip() else "")
 
         if req.ai_provider == "ollama":
             active_model_label = f"ollama/{req.ollama_model}"
             push_stage(
                 2,
-                f"Finding top {req.clip_count} viral moments locally ({req.ollama_model})...",
-                f"Stage 2: Analyzing transcript locally with Ollama ({req.ollama_model})...",
+                f"Finding top {req.clip_count} moments ({req.ollama_model} · {preset_obj.label})...",
+                f"Stage 2: Analyzing transcript locally with Ollama ({req.ollama_model}, {prompt_note})...",
             )
             clips = find_viral_clips_ollama(
                 title=meta.title,
@@ -550,6 +558,8 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 clip_count=req.clip_count,
                 min_duration=req.min_duration,
                 max_duration=req.max_duration,
+                prompt_preset=req.prompt_preset,
+                custom_prompt=req.custom_prompt,
                 status_callback=push_log,
                 usage_callback=captured_usage.append,
                 cancel_event=cancel_ev,
@@ -558,8 +568,8 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             active_model_label = "offline/heatmap"
             push_stage(
                 2,
-                f"Finding top {req.clip_count} moments offline (Heatmap + Hook scoring)...",
-                "Stage 2: Scoring YouTube Most Replayed heatmap & spoken hooks offline...",
+                f"Finding top {req.clip_count} moments offline ({preset_obj.label})...",
+                f"Stage 2: Scoring YouTube Most Replayed heatmap & spoken hooks offline ({prompt_note})...",
             )
             clips = find_viral_clips_offline(
                 title=meta.title,
@@ -569,13 +579,15 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 clip_count=req.clip_count,
                 min_duration=req.min_duration,
                 max_duration=req.max_duration,
+                prompt_preset=req.prompt_preset,
+                custom_prompt=req.custom_prompt,
                 status_callback=push_log,
             )
         else:
             push_stage(
                 2,
-                f"Finding top {req.clip_count} viral moments with {req.gemini_model}...",
-                f"Stage 2: Analyzing transcript with {req.gemini_model}...",
+                f"Finding top {req.clip_count} moments ({req.gemini_model} · {preset_obj.label})...",
+                f"Stage 2: Analyzing transcript with {req.gemini_model} ({prompt_note})...",
             )
             clips = find_viral_clips(
                 api_key=api_key,
@@ -587,6 +599,8 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 clip_count=req.clip_count,
                 min_duration=req.min_duration,
                 max_duration=req.max_duration,
+                prompt_preset=req.prompt_preset,
+                custom_prompt=req.custom_prompt,
                 status_callback=push_log,
                 usage_callback=captured_usage.append,
                 cancel_event=cancel_ev,
@@ -726,6 +740,8 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             "video_duration": meta.duration,
             "caption_preset": req.caption_preset,
             "whisper_model": req.whisper_model,
+            "prompt_preset": req.prompt_preset,
+            "custom_prompt": req.custom_prompt.strip(),
             "clips": rendered_clips,
         }
         (output_folder / "clips_metadata.json").write_text(
@@ -743,6 +759,8 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             "video_duration": meta.duration,
             "caption_preset": req.caption_preset,
             "whisper_model": req.whisper_model,
+            "prompt_preset": req.prompt_preset,
+            "custom_prompt": req.custom_prompt.strip(),
             "created_at": int(time.time()),
             "clips": [_enrich_clip_dict(c, meta.video_slug) for c in rendered_clips],
         }
@@ -829,12 +847,25 @@ def api_bootstrap() -> dict[str, Any]:
                 for p in CAPTION_PRESETS.values()
             ],
             "default_caption_preset": DEFAULT_CAPTION_PRESET,
+            "prompt_presets": [
+                {
+                    "id": p.id,
+                    "label": p.label,
+                    "short_description": p.short_description,
+                    "tier": p.tier,
+                    "placeholder_example": p.placeholder_example,
+                }
+                for p in PROMPT_PRESETS.values()
+            ],
+            "default_prompt_preset": DEFAULT_PROMPT_PRESET,
+            "max_custom_prompt_length": MAX_CUSTOM_PROMPT_LENGTH,
             "min_clip_count": MIN_CLIP_COUNT,
             "max_clip_count": MAX_CLIP_COUNT,
             "default_clip_count": DEFAULT_CLIP_COUNT,
             "default_min_duration": DEFAULT_MIN_DURATION,
             "default_max_duration": DEFAULT_MAX_DURATION,
         },
+        "entitlements": get_entitlements_payload(),
         "api_key_configured": bool(api_key),
         "api_key_masked": _mask_api_key(api_key),
         "cookies_active": get_cookies_path() is not None,
@@ -975,6 +1006,16 @@ def api_start_job(req: StartJobRequest) -> dict[str, Any]:
 
     if req.min_duration >= req.max_duration:
         raise HTTPException(status_code=400, detail="Minimum duration must be less than maximum duration.")
+
+    if req.prompt_preset not in PROMPT_PRESETS:
+        raise HTTPException(status_code=400, detail=f"Unknown prompt preset: {req.prompt_preset}")
+
+    uses_pro_prompting = req.prompt_preset != DEFAULT_PROMPT_PRESET or bool(req.custom_prompt.strip())
+    if uses_pro_prompting and not has_feature("pro_custom_prompts"):
+        raise HTTPException(
+            status_code=403,
+            detail="Custom Prompts & Scenario Presets require Clipdot Pro.",
+        )
 
     job_id = uuid.uuid4().hex[:10]
     job = PipelineJob(job_id=job_id)
