@@ -2493,6 +2493,9 @@ def api_export_clip(video_slug: str, clip_index: int) -> dict[str, Any]:
         }
     except JobCancelledError as exc:
         raise HTTPException(status_code=499, detail="Clip export cancelled.") from exc
+    except RuntimeError as exc:
+        logger.exception("Clip export failed for %s #%d", video_slug, clip_index)
+        raise HTTPException(status_code=500, detail=f"Export render failed: {exc}") from exc
     finally:
         _EDIT_CANCEL_EVENTS.pop(edit_key, None)
 

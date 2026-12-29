@@ -1017,7 +1017,8 @@ def render_stitched_clip(
                 d = min(t_dur, acc_dur * 0.45, next_dur * 0.45)
                 offset = max(0.0, acc_dur - d)
                 filter_parts.append(
-                    f"[{cur_v}][{next_v}]xfade=transition={t_type}:duration={d:.3f}:offset={offset:.3f}[{out_v_step}]"
+                    f"[{cur_v}][{next_v}]xfade=transition={t_type}:duration={d:.3f}:offset={offset:.3f},"
+                    f"fps=30,format=yuv420p,setsar=1,settb=1/30[{out_v_step}]"
                 )
                 filter_parts.append(
                     f"[{cur_a}][{next_a}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{out_a_step}]"
@@ -1025,7 +1026,10 @@ def render_stitched_clip(
                 acc_dur = max(0.1, acc_dur + next_dur - d)
             else:
                 filter_parts.append(
-                    f"[{cur_v}][{cur_a}][{next_v}][{next_a}]concat=n=2:v=1:a=1[{out_v_step}][{out_a_step}]"
+                    f"[{cur_v}][{cur_a}][{next_v}][{next_a}]concat=n=2:v=1:a=1[{out_v_step}raw][{out_a_step}]"
+                )
+                filter_parts.append(
+                    f"[{out_v_step}raw]fps=30,format=yuv420p,setsar=1,settb=1/30[{out_v_step}]"
                 )
                 acc_dur += next_dur
 
@@ -1057,13 +1061,24 @@ def render_stitched_clip(
         out_a_label = f"[{final_a}]"
 
     filter_complex = ";".join(filter_parts)
+    use_script_file = len(filter_complex) >= 18000
+    fc_script_path: Path | None = None
+    if use_script_file:
+        script_dir = work_dir or output_path.parent
+        fc_script_path = script_dir / f".fc_{output_path.stem}_{int(time.time() * 1000)}.txt"
+        fc_script_path.write_text(filter_complex, encoding="utf-8")
+
     hw = detect_hardware()
     try_nvenc = hw.nvenc_available if use_nvenc is None else use_nvenc
 
     def _build_cmd(encoder: str) -> list[str]:
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
         cmd.extend(input_args)
-        cmd.extend(["-filter_complex", filter_complex, "-map", out_v_label, "-map", out_a_label])
+        if fc_script_path is not None:
+            cmd.extend(["-/filter_complex", str(fc_script_path)])
+        else:
+            cmd.extend(["-filter_complex", filter_complex])
+        cmd.extend(["-map", out_v_label, "-map", out_a_label])
         if encoder == "h264_nvenc":
             cmd.extend(
                 ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]
@@ -1073,21 +1088,25 @@ def render_stitched_clip(
         cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(output_path)])
         return cmd
 
-    if try_nvenc:
+    try:
+        if try_nvenc:
+            try:
+                _run_ffmpeg(_build_cmd("h264_nvenc"), cwd=work_dir, cancel_event=cancel_event)
+                logger.info("Rendered %d-segment stitched clip with h264_nvenc: %s", n_segs, output_path.name)
+                return output_path, "h264_nvenc"
+            except JobCancelledError:
+                output_path.unlink(missing_ok=True)
+                raise
+            except RuntimeError as exc:
+                logger.warning("NVENC stitched render failed (%s); falling back to libx264.", exc)
+
         try:
-            _run_ffmpeg(_build_cmd("h264_nvenc"), cwd=work_dir, cancel_event=cancel_event)
-            logger.info("Rendered %d-segment stitched clip with h264_nvenc: %s", n_segs, output_path.name)
-            return output_path, "h264_nvenc"
+            _run_ffmpeg(_build_cmd("libx264"), cwd=work_dir, cancel_event=cancel_event)
         except JobCancelledError:
             output_path.unlink(missing_ok=True)
             raise
-        except RuntimeError as exc:
-            logger.warning("NVENC stitched render failed (%s); falling back to libx264.", exc)
-
-    try:
-        _run_ffmpeg(_build_cmd("libx264"), cwd=work_dir, cancel_event=cancel_event)
-    except JobCancelledError:
-        output_path.unlink(missing_ok=True)
-        raise
-    logger.info("Rendered %d-segment stitched clip with libx264: %s", n_segs, output_path.name)
-    return output_path, "libx264"
+        logger.info("Rendered %d-segment stitched clip with libx264: %s", n_segs, output_path.name)
+        return output_path, "libx264"
+    finally:
+        if fc_script_path is not None:
+            fc_script_path.unlink(missing_ok=True)

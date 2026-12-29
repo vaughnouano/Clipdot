@@ -999,7 +999,7 @@ export function ClipEditorDialog({
     if (splitPoint <= trimS + 0.2 || splitPoint >= trimE - 0.2) return;
 
     const rightId = `${seg.kind}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-    const baseLabel = seg.label.replace(/\s*\(Pt \d+\)$/i, "").trim();
+    const baseLabel = seg.label.replace(/(\s*\((Pt \d+|Cut)\))+$/i, "").trim();
 
     const leftHalf: TimelineSegment = {
       ...seg,
