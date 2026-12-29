@@ -4,6 +4,8 @@ import type {
   CaptionTrackItem,
   HookStyle,
   HookTrackItem,
+  ShapeKeyframe,
+  ShapeTrackItem,
   TimelineSegment,
   WordCue,
 } from "@/types";
@@ -267,6 +269,84 @@ export function findActiveHookItems(
       timelineTime >= h.start_seconds - 0.02 &&
       timelineTime <= h.end_seconds + 0.02
   );
+}
+
+/**
+ * Interpolate a ShapeTrackItem's normalized (x, y, width, height) at `timelineTime`
+ * matching the Python backend (`src/tracker.py`) 1:1.
+ */
+export function interpolateShapeAtTime(
+  item: ShapeTrackItem,
+  timelineTime: number
+): { x: number; y: number; width: number; height: number } | null {
+  if (timelineTime < item.start_seconds - 0.015 || timelineTime > item.end_seconds + 0.015) {
+    return null;
+  }
+  const kfs = item.keyframes;
+  if (!kfs || kfs.length === 0) {
+    return { x: item.x, y: item.y, width: item.width, height: item.height };
+  }
+  if (kfs.length === 1 || timelineTime <= kfs[0].t) {
+    const k = kfs[0];
+    return { x: k.x, y: k.y, width: k.width, height: k.height };
+  }
+  const last = kfs[kfs.length - 1];
+  if (timelineTime >= last.t) {
+    return { x: last.x, y: last.y, width: last.width, height: last.height };
+  }
+
+  let lo = 0;
+  let hi = kfs.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (kfs[mid].t <= timelineTime) lo = mid;
+    else hi = mid;
+  }
+  const a = kfs[lo];
+  const b = kfs[hi];
+  const u = Math.max(0, Math.min(1, (timelineTime - a.t) / Math.max(1e-6, b.t - a.t)));
+  return {
+    x: a.x + (b.x - a.x) * u,
+    y: a.y + (b.y - a.y) * u,
+    width: a.width + (b.width - a.width) * u,
+    height: a.height + (b.height - a.height) * u,
+  };
+}
+
+export function findActiveShapes(
+  items: ShapeTrackItem[],
+  timelineTime: number
+): { item: ShapeTrackItem; x: number; y: number; width: number; height: number }[] {
+  if (!items.length) return [];
+  const out: { item: ShapeTrackItem; x: number; y: number; width: number; height: number }[] = [];
+  for (const item of items) {
+    const geom = interpolateShapeAtTime(item, timelineTime);
+    if (geom) {
+      out.push({ item, ...geom });
+    }
+  }
+  return out;
+}
+
+export function upsertShapeKeyframe(item: ShapeTrackItem, kf: ShapeKeyframe): ShapeTrackItem {
+  const cleanKf: ShapeKeyframe = {
+    t: Number(Math.max(0, kf.t).toFixed(3)),
+    x: Number(Math.max(0.01, Math.min(0.99, kf.x)).toFixed(4)),
+    y: Number(Math.max(0.01, Math.min(0.99, kf.y)).toFixed(4)),
+    width: Number(Math.max(0.02, Math.min(1.0, kf.width)).toFixed(4)),
+    height: Number(Math.max(0.02, Math.min(1.0, kf.height)).toFixed(4)),
+  };
+  const next = item.keyframes.filter((k) => Math.abs(k.t - cleanKf.t) > 0.06);
+  next.push(cleanKf);
+  next.sort((a, b) => a.t - b.t);
+  return {
+    ...item,
+    x: cleanKf.x,
+    y: cleanKf.y,
+    width: cleanKf.width,
+    height: cleanKf.height,
+    keyframes: next,
+  };
 }
 
 export const HOOK_STYLE_OPTIONS: { id: HookStyle; label: string; previewClass: string }[] = [

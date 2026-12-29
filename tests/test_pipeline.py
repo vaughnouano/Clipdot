@@ -2550,6 +2550,221 @@ def test_title_rename_per_clip_volume_mute_and_independent_thumbnail_zoom(
     assert baked.width == 1080 and baked.height == 1920
 
 
+def test_numpy_zncc_tracker_follows_moving_object() -> None:
+    """Lightweight pure-NumPy ZNCC tracker follows a moving textured object accurately."""
+    import numpy as np
+
+    from src import tracker
+
+    h, w, n = 240, 160, 12
+    rng = np.random.default_rng(42)
+    frames = np.full((n, h, w), 35, dtype=np.uint8)
+    # Build a distinct textured 28x24 patch (e.g., license plate / logo)
+    patch = rng.integers(140, 250, size=(24, 28), dtype=np.uint8)
+    patch[8:16, 6:22] = 20
+
+    true_xs: list[float] = []
+    true_ys: list[float] = []
+    for i in range(n):
+        cx = 44 + i * 5
+        cy = 60 + i * 7
+        true_xs.append(cx / w)
+        true_ys.append(cy / h)
+        frames[i, cy - 12 : cy + 12, cx - 14 : cx + 14] = patch
+
+    timestamps = [i * 0.2 for i in range(n)]
+    kfs, conf = tracker.track_region_in_frames(
+        frames=frames,
+        timestamps=timestamps,
+        anchor_index=0,
+        init_x=true_xs[0],
+        init_y=true_ys[0],
+        init_w=28 / w,
+        init_h=24 / h,
+    )
+    assert len(kfs) >= 2
+    assert conf >= 0.75
+
+    # Verify interpolated end position matches actual moving object within 3%
+    spec = tracker.ShapeTrackSpec(
+        id="s1",
+        start_seconds=0.0,
+        end_seconds=timestamps[-1],
+        keyframes=tuple(kfs),
+    )
+    end_pos = tracker.interpolate_shape_at_time(spec, timestamps[-1])
+    assert end_pos is not None
+    assert abs(end_pos[0] - true_xs[-1]) < 0.03
+    assert abs(end_pos[1] - true_ys[-1]) < 0.03
+
+
+def test_fastapi_shape_tracking_instant_save_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shapes with changeable colors, keyframes, and object tracking save instantly and export cleanly."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    import server
+
+    hw = config.detect_hardware()
+    if not hw.ffmpeg_available:
+        pytest.skip("FFmpeg not installed")
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "shape_track_demo_555"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+    fake_temp.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.5:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    out_mp4 = slug_dir / "01_shape_demo.mp4"
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Track", "start": 0.2, "end": 0.9, "probability": 0.99}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Shape Demo",
+        "video_url": "https://www.youtube.com/watch?v=shape555",
+        "video_duration": 20.0,
+        "caption_preset": "Clean Bold White",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Shape Demo",
+                "start_seconds": 0.0,
+                "end_seconds": 2.5,
+                "virality_score": 9,
+                "reason": "Shape tracking test.",
+                "file_path": str(out_mp4),
+                "word_count": 1,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+                "crop_zoom": 1.0,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Run lightweight object tracker on the clip
+    tr_resp = client.post(
+        "/api/clips/shape_track_demo_555/1/track-shape",
+        json={
+            "anchor_time": 0.2,
+            "start_seconds": 0.0,
+            "end_seconds": 2.5,
+            "x": 0.5,
+            "y": 0.5,
+            "width": 0.24,
+            "height": 0.14,
+            "segment_kind": "main",
+            "segment_trim_start": 0.0,
+            "segment_trim_end": 2.5,
+            "segment_timeline_start": 0.0,
+            "segment_timeline_end": 2.5,
+            "layout_mode": "fill",
+            "crop_zoom": 1.0,
+        },
+    )
+    assert tr_resp.status_code == 200, tr_resp.text
+    tr_data = tr_resp.json()
+    assert len(tr_data["keyframes"]) >= 2
+    assert tr_data["sampled_frames"] >= 4
+
+    # 2. Save colored rounded shape with tracked keyframes -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/shape_track_demo_555/1",
+        json={
+            "clip_title": "Shape Demo",
+            "reason": "Shape tracking test.",
+            "start_seconds": 0.0,
+            "end_seconds": 2.5,
+            "layout_mode": "fill",
+            "shape_items": [
+                {
+                    "id": "shape_plate",
+                    "label": "Plate Mask",
+                    "shape": "rounded",
+                    "start_seconds": 0.0,
+                    "end_seconds": 2.5,
+                    "x": 0.5,
+                    "y": 0.5,
+                    "width": 0.24,
+                    "height": 0.14,
+                    "color": "#EF4444",
+                    "opacity": 0.9,
+                    "border_color": "#FFFFFF",
+                    "border_width": 2,
+                    "corner_radius": 0.2,
+                    "keyframes": tr_data["keyframes"],
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert pbody["clip"]["shape_items"][0]["color"] == "#EF4444"
+    assert len(pbody["clip"]["shape_items"][0]["keyframes"]) == len(tr_data["keyframes"])
+
+    # 3. Export MP4 bakes the animated keyframed shape cleanly into 1080x1920 MP4
+    exp_resp = client.post("/api/clips/shape_track_demo_555/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked.width == 1080 and baked.height == 1920
+
+    # 4. Free tier gates shape tracking cleanly with 403
+    monkeypatch.setenv("CLIPDOT_TIER", "free")
+    free_tr = client.post(
+        "/api/clips/shape_track_demo_555/1/track-shape",
+        json={
+            "anchor_time": 0.2,
+            "start_seconds": 0.0,
+            "end_seconds": 2.0,
+            "x": 0.5,
+            "y": 0.5,
+            "width": 0.2,
+            "height": 0.12,
+        },
+    )
+    assert free_tr.status_code == 403
+
+
+
 
 
 

@@ -48,6 +48,7 @@ export interface EntitlementsInfo {
 export type AiProvider = "ollama" | "offline" | "gemini";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
 export type HookStyle = "pill" | "dark" | "highlight" | "bold";
+export type ShapeKind = "rect" | "rounded" | "ellipse";
 export type TransitionType =
   | "none"
   | "fade"
@@ -98,6 +99,32 @@ export interface AudioTrackItem {
   fade_in: number;
   fade_out: number;
   muted: boolean;
+}
+
+export interface ShapeKeyframe {
+  t: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ShapeTrackItem {
+  id: string;
+  label: string;
+  shape: ShapeKind;
+  start_seconds: number;
+  end_seconds: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  opacity: number;
+  border_color: string;
+  border_width: number;
+  corner_radius: number;
+  keyframes: ShapeKeyframe[];
 }
 
 export interface TimelineSegment {
@@ -221,6 +248,7 @@ export interface RenderedClip {
   hook_items?: HookTrackItem[] | null;
   caption_items?: CaptionTrackItem[] | null;
   audio_items?: AudioTrackItem[] | null;
+  shape_items?: ShapeTrackItem[] | null;
   total_timeline_duration?: number;
   inserted_clip_count?: number;
   has_raw_workspace: boolean;
