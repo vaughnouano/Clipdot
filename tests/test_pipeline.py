@@ -744,11 +744,11 @@ def test_fastapi_fast_workspace_reuse_without_whisper(
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=1280x720:rate=30:duration=2",
+            "testsrc2=size=1280x720:rate=30:duration=3",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=2",
+            "sine=frequency=440:duration=3",
             "-c:v",
             "libx264",
             "-preset",
@@ -1390,6 +1390,211 @@ def test_fastapi_thumbnail_studio_frame_picker_and_1080x1920_cover(
         json={"timestamp_seconds": 1.0, "text_enabled": False},
     )
     assert free_resp.status_code == 403
+
+
+def test_fastapi_timeline_insert_before_after_instant_save_and_stitched_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify uploading a local intro clip, instant zero-render timeline save, and 1080x1920 stitched export."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "capcut_demo_789"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_main_short.mp4"
+    intro_src = tmp_path / "intro_broll_silent.mp4"
+
+    # Main 2s clip WITH audio
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    # Silent 2s intro clip WITHOUT audio (tests automatic anullsrc audio synthesis during stitch!)
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=crimson:s=720x1280:r=30:d=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(intro_src),
+        ],
+        check=True,
+    )
+
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Main", "start": 0.2, "end": 0.8}, {"word": "Clip!", "start": 0.85, "end": 1.5}]),
+        encoding="utf-8",
+    )
+    manifest = {
+        "video_title": "CapCut Timeline Demo",
+        "video_url": "https://www.youtube.com/watch?v=789",
+        "video_duration": 60.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Main Short",
+                "hook_text": "Watch this intro stitch",
+                "start_seconds": 0.0,
+                "end_seconds": 3.0,
+                "virality_score": 9,
+                "reason": "Clean stitch test.",
+                "file_path": str(out_mp4),
+                "word_count": 2,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("Should never re-run Whisper when inserting before/after clips!")
+
+    monkeypatch.setattr(server, "transcribe_clip_words", _forbidden)
+
+    client = TestClient(server.app)
+
+    # 1. Upload local intro clip attachment (<100ms, zero re-render)
+    up_resp = client.post(
+        "/api/clips/capcut_demo_789/1/attachments",
+        files={"file": ("intro_hook.mp4", intro_src.read_bytes(), "video/mp4")},
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    att_seg = up_resp.json()["segment"]
+    assert att_seg["kind"] == "attachment"
+    assert 1.8 <= att_seg["duration"] <= 2.3
+    assert att_seg["media_url"].startswith("/api/clips/capcut_demo_789/1/attachments/")
+
+    # Stream attachment back cleanly
+    stream_resp = client.get(att_seg["media_url"])
+    assert stream_resp.status_code == 200
+    assert stream_resp.headers["content-type"].startswith("video/mp4")
+
+    # 2. Save timeline with Intro BEFORE Main -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/capcut_demo_789/1",
+        json={
+            "clip_title": "Main Short",
+            "reason": "Clean stitch test.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "fill",
+            "timeline_segments": [
+                {
+                    "id": att_seg["id"],
+                    "kind": "attachment",
+                    "label": "Intro Hook",
+                    "source_filename": att_seg["source_filename"],
+                    "duration": att_seg["duration"],
+                    "trim_start": 0.0,
+                    "trim_end": 1.5,
+                    "fit_mode": "cover",
+                    "muted": False,
+                },
+                {
+                    "id": "main",
+                    "kind": "main",
+                    "label": "Main Short",
+                    "duration": 3.0,
+                    "trim_start": 0.0,
+                    "trim_end": 3.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                },
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert pbody["clip"]["render_dirty"] is True
+    assert pbody["clip"]["inserted_clip_count"] == 1
+    assert 4.3 <= pbody["clip"]["total_timeline_duration"] <= 4.7
+
+    # Verify .ass time_offset shifts captions cleanly past the 1.5s intro
+    shifted_ass = subtitles.build_ass_content(
+        words=[transcriber.WordTimestamp("Hello", 0.2, 0.8)],
+        hook_enabled=True,
+        hook_text="Watch this intro stitch",
+        clip_duration=3.0,
+        time_offset=1.5,
+    )
+    assert "Dialogue: 1,0:00:01.50,0:00:04.50," in shifted_ass
+    assert "Dialogue: 0,0:00:01.70," in shifted_ass
+
+    # 3. Export MP4 stitches Intro (1.5s silent) + Main (3.0s with audio & captions) -> ~4.5s 1080x1920 MP4!
+    exp_resp = client.post("/api/clips/capcut_demo_789/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    ebody = exp_resp.json()
+    assert ebody["baked"] is True
+    assert ebody["clip"]["render_dirty"] is False
+
+    stitched_info = renderer.probe_video(Path(ebody["clip"]["file_path"]))
+    assert stitched_info.width == 1080 and stitched_info.height == 1920
+    assert 4.1 <= stitched_info.duration <= 5.0
+
+    # 4. Free-tier gating blocks attachment upload with 403
+    monkeypatch.setenv("CLIPDOT_TIER", "free")
+    free_up = client.post(
+        "/api/clips/capcut_demo_789/1/attachments",
+        files={"file": ("intro_hook.mp4", intro_src.read_bytes(), "video/mp4")},
+    )
+    assert free_up.status_code == 403
+
 
 
 

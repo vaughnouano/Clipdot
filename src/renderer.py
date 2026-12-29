@@ -628,3 +628,228 @@ def render_clip_thumbnail(
     _run_ffmpeg(cmd, cwd=work_dir)
     logger.info("Generated %s thumbnail: %s (t=%.2fs)", mode, output_jpg.name, ts)
     return output_jpg
+
+
+def has_audio_stream(video_path: Path) -> bool:
+    """Return True if `video_path` contains at least one audio stream."""
+    hw = detect_hardware()
+    ffprobe = hw.ffprobe_path
+    if not ffprobe or not video_path.exists():
+        return False
+    proc = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+            str(video_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+@dataclass(frozen=True)
+class TimelineSegmentSpec:
+    """A single ordered segment inside a multi-clip timeline (Before / Main / After)."""
+
+    path: Path
+    kind: str  # "main" | "inserted"
+    trim_start: float = 0.0
+    trim_end: float | None = None
+    fit_mode: str = "cover"  # "cover" | "contain" (for inserted clips)
+    muted: bool = False
+
+
+def render_stitched_clip(
+    segments: list[TimelineSegmentSpec],
+    output_path: Path,
+    ass_path: Path | None = None,
+    use_nvenc: bool | None = None,
+    layout_mode: str = "fill",
+    crop_zoom: float = 1.0,
+    crop_x: float = 0.0,
+    crop_y: float = 0.0,
+    split_ratio: float = 0.36,
+    face_x: float = 0.78,
+    face_y: float = -0.75,
+    face_zoom: float = 2.4,
+    game_x: float = 0.0,
+    game_y: float = 0.0,
+    game_zoom: float = 1.1,
+    cancel_event: threading.Event | None = None,
+) -> tuple[Path, str]:
+    """
+    Concatenate multiple timeline segments (Before clips + Main clip + After clips) into
+    a single normalized 1080x1920 30fps H.264/AAC MP4 with offset-aligned .ass captions/hook.
+    """
+    if not segments:
+        raise ValueError("Cannot render empty timeline segments.")
+
+    ffmpeg = _require_ffmpeg()
+    output_path = output_path.resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    work_dir: Path | None = None
+    ass_filter: str | None = None
+    if ass_path and ass_path.exists() and ass_path.stat().st_size > 0:
+        ass_abs = ass_path.resolve()
+        work_dir = ass_abs.parent
+        ass_filter = f"ass={ass_abs.name}"
+
+    input_args: list[str] = []
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    mode = (layout_mode or "fill").strip().lower()
+
+    for idx, seg in enumerate(segments):
+        seg_abs = seg.path.resolve()
+        if not seg_abs.exists():
+            raise FileNotFoundError(f"Timeline segment video not found: {seg_abs}")
+
+        probe = probe_video(seg_abs)
+        raw_dur = max(0.2, probe.duration or 5.0)
+        t_start = max(0.0, min(raw_dur - 0.1, float(seg.trim_start)))
+        t_end = raw_dur if seg.trim_end is None else max(t_start + 0.1, min(raw_dur, float(seg.trim_end)))
+        seg_dur = max(0.1, t_end - t_start)
+
+        if t_start > 0.02:
+            input_args.extend(["-ss", f"{t_start:.3f}"])
+        if seg.trim_end is not None or t_start > 0.02:
+            input_args.extend(["-t", f"{seg_dur:.3f}"])
+        input_args.extend(["-i", str(seg_abs)])
+
+        v_out = f"v{idx}"
+        a_out = f"a{idx}"
+
+        if seg.kind == "main":
+            if mode == "split":
+                ratio = max(0.24, min(0.56, float(split_ratio)))
+                top_h = max(320, int(round((OUTPUT_HEIGHT * ratio) / 2.0)) * 2)
+                bot_h = OUTPUT_HEIGHT - top_h
+                top_chain = _pane_crop_expr(OUTPUT_WIDTH, top_h, face_zoom, face_x, face_y)
+                bot_chain = _pane_crop_expr(OUTPUT_WIDTH, bot_h, game_zoom, game_x, game_y)
+                filter_parts.append(
+                    f"[{idx}:v]split=2[mface{idx}][mgame{idx}];"
+                    f"[mface{idx}]{top_chain}[mtop{idx}];"
+                    f"[mgame{idx}]{bot_chain}[mbot{idx}];"
+                    f"[mtop{idx}][mbot{idx}]vstack=inputs=2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                )
+            elif mode == "wide" or mode == "uncropped" or float(crop_zoom) < 0.995:
+                zoom = max(0.55, min(2.2, float(crop_zoom)))
+                if (mode in ("wide", "uncropped")) and zoom >= 0.995:
+                    zoom = 0.58
+                pan_x = max(-1.0, min(1.0, float(crop_x)))
+                pan_y = max(-1.0, min(1.0, float(crop_y)))
+                x_factor = 0.5 + 0.5 * pan_x
+                y_factor = 0.5 + 0.5 * pan_y
+                fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
+                fg_crop = (
+                    f"crop='{fg_w}':ih:'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
+                    f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
+                )
+                bg_chain = (
+                    f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
+                    f"scale=180:320:flags=fast_bilinear,gblur=sigma=5,"
+                    f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08"
+                )
+                overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
+                filter_parts.append(
+                    f"[{idx}:v]split=2[mbg{idx}][mfg{idx}];"
+                    f"[mbg{idx}]{bg_chain}[mbgo{idx}];"
+                    f"[mfg{idx}]{fg_crop}[mfgo{idx}];"
+                    f"[mbgo{idx}][mfgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                )
+            else:
+                zoom = max(1.0, min(2.2, float(crop_zoom)))
+                x_factor = 0.5 + 0.5 * max(-1.0, min(1.0, float(crop_x)))
+                y_factor = 0.5 + 0.5 * max(-1.0, min(1.0, float(crop_y)))
+                crop_w = f"min(iw,ih*9/16)/{zoom:.4f}"
+                crop_h = f"min(ih,iw*16/9)/{zoom:.4f}"
+                filter_parts.append(
+                    f"[{idx}:v]crop='{crop_w}':'{crop_h}':"
+                    f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':"
+                    f"'max(0,min(ih-out_h,(ih-out_h)*{y_factor:.4f}))',"
+                    f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
+                    f"fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                )
+        else:
+            # Inserted Before / After clip normalized cleanly to 1080x1920 30fps
+            if (seg.fit_mode or "cover").lower() == "contain":
+                filter_parts.append(
+                    f"[{idx}:v]split=2[ibg{idx}][ifg{idx}];"
+                    f"[ibg{idx}]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
+                    f"gblur=sigma=5,scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08[ibgo{idx}];"
+                    f"[ifg{idx}]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[ifgo{idx}];"
+                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                )
+            else:
+                filter_parts.append(
+                    f"[{idx}:v]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
+                    f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                )
+
+        if not seg.muted and has_audio_stream(seg_abs):
+            filter_parts.append(
+                f"[{idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=0:{seg_dur:.3f},asetpts=PTS-STARTPTS[{a_out}]"
+            )
+        else:
+            filter_parts.append(
+                f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{seg_dur:.3f},asetpts=PTS-STARTPTS[{a_out}]"
+            )
+
+        concat_inputs.append(f"[{v_out}][{a_out}]")
+
+    n_segs = len(segments)
+    filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[catv][cata]")
+    if ass_filter:
+        filter_parts.append(f"[catv]{ass_filter}[outv]")
+        out_v_label = "[outv]"
+    else:
+        out_v_label = "[catv]"
+
+    filter_complex = ";".join(filter_parts)
+    hw = detect_hardware()
+    try_nvenc = hw.nvenc_available if use_nvenc is None else use_nvenc
+
+    def _build_cmd(encoder: str) -> list[str]:
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+        cmd.extend(input_args)
+        cmd.extend(["-filter_complex", filter_complex, "-map", out_v_label, "-map", "[cata]"])
+        if encoder == "h264_nvenc":
+            cmd.extend(
+                ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]
+            )
+        else:
+            cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-crf", "21", "-pix_fmt", "yuv420p"])
+        cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(output_path)])
+        return cmd
+
+    if try_nvenc:
+        try:
+            _run_ffmpeg(_build_cmd("h264_nvenc"), cwd=work_dir, cancel_event=cancel_event)
+            logger.info("Rendered %d-segment stitched clip with h264_nvenc: %s", n_segs, output_path.name)
+            return output_path, "h264_nvenc"
+        except JobCancelledError:
+            output_path.unlink(missing_ok=True)
+            raise
+        except RuntimeError as exc:
+            logger.warning("NVENC stitched render failed (%s); falling back to libx264.", exc)
+
+    try:
+        _run_ffmpeg(_build_cmd("libx264"), cwd=work_dir, cancel_event=cancel_event)
+    except JobCancelledError:
+        output_path.unlink(missing_ok=True)
+        raise
+    logger.info("Rendered %d-segment stitched clip with libx264: %s", n_segs, output_path.name)
+    return output_path, "libx264"

@@ -813,11 +813,12 @@ export function App() {
         </main>
       </div>
 
-      {/* Interactive Edit Clip Modal (Hook Banner, Caption Studio, Thumbnail Studio, Split-Screen, Crop & Trim) */}
+      {/* CapCut-Style Studio Modal (Timeline Clip Insertion, Hook Banner, Caption Studio, Thumbnail Studio, Framing & Trim) */}
       <ClipEditorDialog
         clip={editingClip}
         videoDuration={activeJobGroup?.video_duration ?? 0}
         captionPresets={bootstrap.config.caption_presets}
+        allJobs={bootstrap.recent_jobs}
         initialTab={editingTab}
         open={editingClip !== null}
         onOpenChange={(open) => {

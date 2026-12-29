@@ -80,10 +80,12 @@ from src.downloader import (
     slugify,
 )
 from src.renderer import (
+    TimelineSegmentSpec,
     cut_raw_clip,
     extract_preview_frame,
     probe_video,
     render_clip_thumbnail,
+    render_stitched_clip,
     render_vertical_clip,
 )
 from src.subtitles import generate_ass_file
@@ -221,6 +223,163 @@ def _clip_workspace_dir(folder: Path, clip_index: int) -> Path:
     return folder / ".workspace" / f"clip_{clip_index:02d}"
 
 
+def _clip_attachments_dir(folder: Path, clip_index: int) -> Path:
+    return _clip_workspace_dir(folder, clip_index) / "attachments"
+
+
+def _resolve_library_clip_path(source_video_slug: str, source_clip_index: int) -> Path | None:
+    try:
+        src_folder = _resolve_output_folder(source_video_slug)
+    except HTTPException:
+        return None
+    src_ws_raw = _clip_workspace_dir(src_folder, source_clip_index) / "raw_clip.mp4"
+    if src_ws_raw.is_file() and src_ws_raw.stat().st_size > 0:
+        return src_ws_raw
+    manifest = src_folder / "clips_metadata.json"
+    if manifest.is_file():
+        try:
+            mdata = json.loads(manifest.read_text(encoding="utf-8"))
+            for c in mdata.get("clips", []):
+                if int(c.get("index", -1)) == int(source_clip_index):
+                    p = Path(str(c.get("file_path") or ""))
+                    if p.is_file():
+                        return p
+        except Exception:
+            return None
+    return None
+
+
+def _enrich_timeline_segments(
+    clip: dict[str, Any],
+    folder_name: str,
+    clip_idx: int,
+    main_media_url: str,
+    main_thumb_url: str,
+) -> tuple[list[dict[str, Any]], float, int]:
+    """Return (enriched_segments, total_duration_seconds, inserted_clip_count)."""
+    main_dur = max(0.5, round(float(clip.get("end_seconds", 30.0)) - float(clip.get("start_seconds", 0.0)), 2))
+    raw_list = clip.get("timeline_segments")
+
+    if not isinstance(raw_list, list) or not raw_list:
+        default_seg = {
+            "id": "main",
+            "kind": "main",
+            "label": str(clip.get("clip_title") or f"Clip #{clip_idx:02d}"),
+            "duration": main_dur,
+            "trim_start": 0.0,
+            "trim_end": main_dur,
+            "fit_mode": "cover",
+            "muted": False,
+            "media_url": main_media_url,
+            "thumb_url": main_thumb_url,
+        }
+        return [default_seg], main_dur, 0
+
+    enriched: list[dict[str, Any]] = []
+    has_main = False
+    total_dur = 0.0
+    inserted_count = 0
+
+    for raw_seg in raw_list:
+        if not isinstance(raw_seg, dict):
+            continue
+        kind = str(raw_seg.get("kind") or "main")
+        if kind == "main":
+            has_main = True
+            t_start = 0.0
+            t_end = main_dur
+            seg_obj = {
+                "id": str(raw_seg.get("id") or "main"),
+                "kind": "main",
+                "label": str(clip.get("clip_title") or raw_seg.get("label") or f"Clip #{clip_idx:02d}"),
+                "duration": main_dur,
+                "trim_start": t_start,
+                "trim_end": t_end,
+                "fit_mode": "cover",
+                "muted": bool(raw_seg.get("muted", False)),
+                "media_url": main_media_url,
+                "thumb_url": main_thumb_url,
+            }
+            enriched.append(seg_obj)
+            total_dur += main_dur
+            continue
+
+        dur = max(0.2, float(raw_seg.get("duration", 3.0)))
+        t_start = max(0.0, min(dur - 0.1, float(raw_seg.get("trim_start", 0.0))))
+        raw_te = raw_seg.get("trim_end")
+        t_end = dur if raw_te is None else max(t_start + 0.1, min(dur, float(raw_te)))
+
+        media_url = ""
+        thumb_url = ""
+        if kind == "attachment":
+            src_fn = str(raw_seg.get("source_filename") or "")
+            if not src_fn:
+                continue
+            att_dir = _clip_attachments_dir(OUTPUT_DIR / folder_name, clip_idx)
+            att_path = att_dir / src_fn
+            if not att_path.is_file():
+                continue
+            media_url = f"/api/clips/{quote(folder_name)}/{clip_idx}/attachments/{quote(src_fn)}"
+            thumb_name = f"{att_path.stem}_thumb.jpg"
+            if (att_dir / thumb_name).is_file():
+                thumb_url = f"/api/clips/{quote(folder_name)}/{clip_idx}/attachments/{quote(thumb_name)}"
+        elif kind == "library_clip":
+            src_slug = str(raw_seg.get("source_video_slug") or "")
+            src_idx = int(raw_seg.get("source_clip_index") or 0)
+            if not src_slug or src_idx <= 0:
+                continue
+            src_path = _resolve_library_clip_path(src_slug, src_idx)
+            if src_path is None:
+                continue
+            if src_path.name == "raw_clip.mp4":
+                media_url = f"/api/clips/{quote(src_slug)}/{src_idx}/raw"
+            else:
+                media_url = f"/api/media/{quote(src_slug)}/{quote(src_path.name)}"
+            thumb_url = f"/api/clips/{quote(src_slug)}/{src_idx}/frame?t=1.0&thumb_w=180"
+        else:
+            continue
+
+        inserted_count += 1
+        total_dur += max(0.1, t_end - t_start)
+        enriched.append(
+            {
+                "id": str(raw_seg.get("id") or uuid.uuid4().hex[:8]),
+                "kind": kind,
+                "label": str(raw_seg.get("label") or "Inserted Clip"),
+                "source_filename": raw_seg.get("source_filename"),
+                "source_video_slug": raw_seg.get("source_video_slug"),
+                "source_clip_index": raw_seg.get("source_clip_index"),
+                "duration": round(dur, 2),
+                "trim_start": round(t_start, 2),
+                "trim_end": round(t_end, 2),
+                "fit_mode": "contain" if str(raw_seg.get("fit_mode")) == "contain" else "cover",
+                "muted": bool(raw_seg.get("muted", False)),
+                "media_url": media_url,
+                "thumb_url": thumb_url,
+            }
+        )
+
+    if not has_main:
+        enriched.insert(
+            0,
+            {
+                "id": "main",
+                "kind": "main",
+                "label": str(clip.get("clip_title") or f"Clip #{clip_idx:02d}"),
+                "duration": main_dur,
+                "trim_start": 0.0,
+                "trim_end": main_dur,
+                "fit_mode": "cover",
+                "muted": False,
+                "media_url": main_media_url,
+                "thumb_url": main_thumb_url,
+            },
+        )
+        total_dur += main_dur
+
+    return enriched, round(total_dur, 2), inserted_count
+
+
 def _save_workspace_words(ws_dir: Path, words: list[WordTimestamp]) -> None:
     ws_dir.mkdir(parents=True, exist_ok=True)
     payload = [
@@ -268,6 +427,20 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
     thumb_exists = bool(thumb_file and thumb_file.is_file())
     thumb_mtime = int(thumb_file.stat().st_mtime) if thumb_exists and thumb_file else 0
     thumb_name = thumb_file.name if thumb_exists and thumb_file else None
+    raw_video_url = (
+        f"/api/clips/{quote(folder_name)}/{clip_idx}/raw?v={ws_mtime}"
+        if has_raw_workspace
+        else None
+    )
+    media_url = f"/api/media/{quote(folder_name)}/{quote(filename)}?v={mtime_tag}"
+    main_thumb_preview = f"/api/clips/{quote(folder_name)}/{clip_idx}/frame?t=1.0&thumb_w=180"
+    timeline_segments, total_timeline_duration, inserted_clip_count = _enrich_timeline_segments(
+        clip=clip,
+        folder_name=folder_name,
+        clip_idx=clip_idx,
+        main_media_url=raw_video_url or media_url,
+        main_thumb_url=main_thumb_preview,
+    )
     return {
         **clip,
         "layout_mode": str(clip.get("layout_mode") or DEFAULT_LAYOUT_MODE),
@@ -310,13 +483,12 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "thumbnail_y": float(clip.get("thumbnail_y", 0.2)),
         "thumbnail_scale": float(clip.get("thumbnail_scale", 1.15)),
         "thumbnail_vibrancy": bool(clip.get("thumbnail_vibrancy", True)),
+        "timeline_segments": timeline_segments,
+        "total_timeline_duration": total_timeline_duration,
+        "inserted_clip_count": inserted_clip_count,
         "has_raw_workspace": has_raw_workspace,
         "render_dirty": bool(clip.get("render_dirty", False)),
-        "raw_video_url": (
-            f"/api/clips/{quote(folder_name)}/{clip_idx}/raw?v={ws_mtime}"
-            if has_raw_workspace
-            else None
-        ),
+        "raw_video_url": raw_video_url,
         "words_url": (
             f"/api/clips/{quote(folder_name)}/{clip_idx}/words?v={ws_mtime}"
             if has_words
@@ -325,7 +497,7 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "filename": filename,
         "video_slug": folder_name,
         "size_mb": round(size_bytes / (1024 * 1024), 2),
-        "media_url": f"/api/media/{quote(folder_name)}/{quote(filename)}?v={mtime_tag}",
+        "media_url": media_url,
         "download_url": f"/api/download/{quote(folder_name)}/{quote(filename)}",
         "start_label": format_mmss(float(clip.get("start_seconds", 0))),
         "end_label": format_mmss(float(clip.get("end_seconds", 0))),
@@ -457,6 +629,20 @@ class StartJobRequest(BaseModel):
     auto_clean_temp: bool = True
 
 
+class TimelineSegmentPayload(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    kind: Literal["main", "attachment", "library_clip"] = "main"
+    label: str = Field(default="Clip", max_length=160)
+    source_filename: str | None = None
+    source_video_slug: str | None = None
+    source_clip_index: int | None = None
+    duration: float = Field(default=3.0, ge=0.1)
+    trim_start: float = Field(default=0.0, ge=0.0)
+    trim_end: float | None = Field(default=None, ge=0.1)
+    fit_mode: Literal["cover", "contain"] = "cover"
+    muted: bool = False
+
+
 class UpdateClipRequest(BaseModel):
     clip_title: str = Field(..., min_length=1, max_length=160)
     reason: str = Field(default="", max_length=500)
@@ -482,6 +668,7 @@ class UpdateClipRequest(BaseModel):
     caption_preset: str | None = None
     caption_position_y: float | None = Field(default=None, ge=0.15, le=0.92)
     caption_scale: float | None = Field(default=None, ge=0.65, le=1.55)
+    timeline_segments: list[TimelineSegmentPayload] | None = None
     bake_now: bool = False
 
 
@@ -1464,6 +1651,94 @@ def api_serve_clip_words(video_slug: str, clip_index: int) -> dict[str, Any]:
     }
 
 
+_ALLOWED_ATTACHMENT_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+
+
+@app.post("/api/clips/{video_slug}/{clip_index}/attachments")
+async def api_upload_timeline_attachment(
+    video_slug: str,
+    clip_index: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """
+    Upload a local video clip to insert before/after this generated clip on the timeline.
+
+    Stores the file directly inside `.workspace/clip_XX/attachments/` and extracts a tiny
+    timeline thumbnail in <100ms (ZERO FFmpeg re-render of the main clip!).
+    """
+    if not has_feature("pro_timeline_stitch_editor"):
+        raise HTTPException(status_code=403, detail="CapCut-style Timeline Insertion requires Clipdot Pro.")
+
+    folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    orig_name = file.filename or "inserted_clip.mp4"
+    ext = Path(orig_name).suffix.lower() or ".mp4"
+    if ext not in _ALLOWED_ATTACHMENT_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video format '{ext}'. Upload MP4, MOV, WebM, MKV, or M4V.",
+        )
+
+    att_dir = _clip_attachments_dir(folder, clip_index)
+    att_dir.mkdir(parents=True, exist_ok=True)
+    seg_id = f"att_{uuid.uuid4().hex[:8]}"
+    safe_stem = slugify(Path(orig_name).stem, max_len=36)
+    saved_filename = f"{seg_id}_{safe_stem}{ext}"
+    dest_path = att_dir / saved_filename
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded clip file is empty.")
+    dest_path.write_bytes(content)
+
+    try:
+        info = probe_video(dest_path)
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Could not read uploaded video file: {exc}") from exc
+
+    dur = max(0.3, round(float(info.duration or 3.0), 2))
+    thumb_name = f"{dest_path.stem}_thumb.jpg"
+    thumb_url = ""
+    try:
+        extract_preview_frame(dest_path, min(0.6, dur * 0.25), att_dir / thumb_name, scale_width=180)
+        thumb_url = f"/api/clips/{quote(video_slug)}/{clip_index}/attachments/{quote(thumb_name)}"
+    except Exception:
+        thumb_url = ""
+
+    return {
+        "segment": {
+            "id": seg_id,
+            "kind": "attachment",
+            "label": Path(orig_name).stem.replace("_", " ").replace("-", " ").strip() or "Inserted Clip",
+            "source_filename": saved_filename,
+            "duration": dur,
+            "trim_start": 0.0,
+            "trim_end": dur,
+            "fit_mode": "cover",
+            "muted": False,
+            "media_url": f"/api/clips/{quote(video_slug)}/{clip_index}/attachments/{quote(saved_filename)}",
+            "thumb_url": thumb_url,
+        }
+    }
+
+
+@app.get("/api/clips/{video_slug}/{clip_index}/attachments/{filename}")
+def api_serve_timeline_attachment(video_slug: str, clip_index: int, filename: str) -> FileResponse:
+    """Stream an uploaded timeline attachment video (or its JPEG thumbnail) safely."""
+    folder = _resolve_output_folder(video_slug)
+    att_dir = _clip_attachments_dir(folder, clip_index).resolve()
+    target = (att_dir / filename).resolve()
+    if not str(target).startswith(str(att_dir)) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    media_type = "image/jpeg" if target.suffix.lower() in (".jpg", ".jpeg") else "video/mp4"
+    return FileResponse(target, media_type=media_type)
+
+
 @app.post("/api/clips/{video_slug}/{clip_index}/cancel-edit")
 def api_cancel_clip_edit(video_slug: str, clip_index: int) -> dict[str, Any]:
     """Cancel an in-flight clip re-render or export inside Edit Clip / Clip Card."""
@@ -1482,17 +1757,19 @@ def _bake_clip_from_workspace(
     target: dict[str, Any],
     cancel_ev: threading.Event,
 ) -> tuple[Path, str, int, str]:
-    """Compose the final MP4 from saved .workspace/clip_XX/raw_clip.mp4 + words.json (zero AI)."""
+    """Compose the final MP4 from saved .workspace/clip_XX/raw_clip.mp4 + words.json + optional stitched segments (zero AI)."""
     ws_dir = _clip_workspace_dir(folder, clip_index)
     ws_raw_clip = ws_dir / "raw_clip.mp4"
-    if not ws_raw_clip.is_file():
-        raise HTTPException(status_code=404, detail="Uncropped workspace clip not found for export.")
+    existing_clip_file = Path(str(target.get("file_path") or ""))
+    main_source_clip = ws_raw_clip if ws_raw_clip.is_file() else existing_clip_file
+    if not main_source_clip.is_file():
+        raise HTTPException(status_code=404, detail="Clip video file not found for export.")
 
     saved_words = _load_workspace_words(ws_dir)
     caption_preset = str(data.get("caption_preset") or DEFAULT_CAPTION_PRESET)
     whisper_model = str(data.get("whisper_model") or DEFAULT_WHISPER_MODEL)
     whisper_device = str(target.get("whisper_device_used") or "cached")
-    if saved_words is None:
+    if saved_words is None and ws_raw_clip.is_file():
         words, whisper_device = transcribe_clip_words(
             clip_path=ws_raw_clip,
             model_size=whisper_model,
@@ -1500,7 +1777,7 @@ def _bake_clip_from_workspace(
         )
         _save_workspace_words(ws_dir, words)
     else:
-        words = saved_words
+        words = saved_words or []
 
     edit_work_dir = TEMP_DIR / f"export_{uuid.uuid4().hex[:8]}"
     edit_work_dir.mkdir(parents=True, exist_ok=True)
@@ -1517,9 +1794,76 @@ def _bake_clip_from_workspace(
     clip_hook_scale = float(target.get("hook_scale", DEFAULT_HOOK_SCALE))
     clip_dur = max(1.0, float(target.get("end_seconds", 30.0)) - float(target.get("start_seconds", 0.0)))
 
+    # Resolve optional multi-segment timeline (Before clips -> Main clip -> After clips)
+    raw_timeline = target.get("timeline_segments")
+    resolved_specs: list[TimelineSegmentSpec] = []
+    main_offset = 0.0
+    if isinstance(raw_timeline, list) and len(raw_timeline) > 1:
+        seen_main = False
+        att_dir = _clip_attachments_dir(folder, clip_index)
+        for seg in raw_timeline:
+            if not isinstance(seg, dict):
+                continue
+            kind = str(seg.get("kind") or "main")
+            if kind == "main":
+                seen_main = True
+                resolved_specs.append(
+                    TimelineSegmentSpec(
+                        path=main_source_clip,
+                        kind="main",
+                        trim_start=0.0,
+                        trim_end=None,
+                        fit_mode="cover",
+                        muted=bool(seg.get("muted", False)),
+                    )
+                )
+            elif kind == "attachment":
+                src_fn = str(seg.get("source_filename") or "")
+                att_path = (att_dir / src_fn).resolve() if src_fn else None
+                if att_path and str(att_path).startswith(str(att_dir.resolve())) and att_path.is_file():
+                    dur = max(0.2, float(seg.get("duration", 3.0)))
+                    ts = max(0.0, min(dur - 0.1, float(seg.get("trim_start", 0.0))))
+                    te = dur if seg.get("trim_end") is None else max(ts + 0.1, min(dur, float(seg.get("trim_end"))))
+                    if not seen_main:
+                        main_offset += max(0.1, te - ts)
+                    resolved_specs.append(
+                        TimelineSegmentSpec(
+                            path=att_path,
+                            kind="inserted",
+                            trim_start=ts,
+                            trim_end=te,
+                            fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
+                            muted=bool(seg.get("muted", False)),
+                        )
+                    )
+            elif kind == "library_clip":
+                src_slug = str(seg.get("source_video_slug") or "")
+                src_idx = int(seg.get("source_clip_index") or 0)
+                lib_path = _resolve_library_clip_path(src_slug, src_idx) if src_slug and src_idx > 0 else None
+                if lib_path and lib_path.is_file():
+                    dur = max(0.2, float(seg.get("duration", 3.0)))
+                    ts = max(0.0, min(dur - 0.1, float(seg.get("trim_start", 0.0))))
+                    te = dur if seg.get("trim_end") is None else max(ts + 0.1, min(dur, float(seg.get("trim_end"))))
+                    if not seen_main:
+                        main_offset += max(0.1, te - ts)
+                    resolved_specs.append(
+                        TimelineSegmentSpec(
+                            path=lib_path,
+                            kind="inserted",
+                            trim_start=ts,
+                            trim_end=te,
+                            fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
+                            muted=bool(seg.get("muted", False)),
+                        )
+                    )
+
+    use_stitched = len(resolved_specs) > 1
+
     try:
         ass_path: Path | None = None
-        if layout_mode != "uncropped" and ((clip_caption_enabled and words) or (clip_hook_enabled and clip_hook_text.strip())):
+        if (layout_mode != "uncropped" or use_stitched) and (
+            (clip_caption_enabled and words) or (clip_hook_enabled and clip_hook_text.strip())
+        ):
             ass_path = generate_ass_file(
                 words=words,
                 output_path=edit_work_dir / "captions.ass",
@@ -1533,6 +1877,7 @@ def _bake_clip_from_workspace(
                 hook_y=clip_hook_y,
                 hook_scale=clip_hook_scale,
                 clip_duration=clip_dur,
+                time_offset=main_offset if use_stitched else 0.0,
             )
 
         existing_file = Path(target.get("file_path", ""))
@@ -1540,23 +1885,42 @@ def _bake_clip_from_workspace(
         final_output = folder / new_filename
         temp_render = folder / f".tmp_{uuid.uuid4().hex[:6]}_{new_filename}"
 
-        _rendered_path, encoder_used = render_vertical_clip(
-            raw_clip_path=ws_raw_clip,
-            output_path=temp_render,
-            ass_path=ass_path,
-            layout_mode=layout_mode,
-            crop_zoom=float(target.get("crop_zoom", 1.0)),
-            crop_x=float(target.get("crop_x", 0.0)),
-            crop_y=float(target.get("crop_y", 0.0)),
-            split_ratio=float(target.get("split_ratio", 0.36)),
-            face_x=float(target.get("face_x", 0.78)),
-            face_y=float(target.get("face_y", -0.75)),
-            face_zoom=float(target.get("face_zoom", 2.4)),
-            game_x=float(target.get("game_x", 0.0)),
-            game_y=float(target.get("game_y", 0.0)),
-            game_zoom=float(target.get("game_zoom", 1.1)),
-            cancel_event=cancel_ev,
-        )
+        if use_stitched:
+            _rendered_path, encoder_used = render_stitched_clip(
+                segments=resolved_specs,
+                output_path=temp_render,
+                ass_path=ass_path,
+                layout_mode=layout_mode,
+                crop_zoom=float(target.get("crop_zoom", 1.0)),
+                crop_x=float(target.get("crop_x", 0.0)),
+                crop_y=float(target.get("crop_y", 0.0)),
+                split_ratio=float(target.get("split_ratio", 0.36)),
+                face_x=float(target.get("face_x", 0.78)),
+                face_y=float(target.get("face_y", -0.75)),
+                face_zoom=float(target.get("face_zoom", 2.4)),
+                game_x=float(target.get("game_x", 0.0)),
+                game_y=float(target.get("game_y", 0.0)),
+                game_zoom=float(target.get("game_zoom", 1.1)),
+                cancel_event=cancel_ev,
+            )
+        else:
+            _rendered_path, encoder_used = render_vertical_clip(
+                raw_clip_path=main_source_clip,
+                output_path=temp_render,
+                ass_path=ass_path,
+                layout_mode=layout_mode,
+                crop_zoom=float(target.get("crop_zoom", 1.0)),
+                crop_x=float(target.get("crop_x", 0.0)),
+                crop_y=float(target.get("crop_y", 0.0)),
+                split_ratio=float(target.get("split_ratio", 0.36)),
+                face_x=float(target.get("face_x", 0.78)),
+                face_y=float(target.get("face_y", -0.75)),
+                face_zoom=float(target.get("face_zoom", 2.4)),
+                game_x=float(target.get("game_x", 0.0)),
+                game_y=float(target.get("game_y", 0.0)),
+                game_zoom=float(target.get("game_zoom", 1.1)),
+                cancel_event=cancel_ev,
+            )
 
         temp_render.replace(final_output)
         if existing_file.exists() and existing_file.resolve() != final_output.resolve():
@@ -1672,6 +2036,13 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     new_cap_preset = old_cap_preset if payload.caption_preset is None else payload.caption_preset
     new_cap_y = old_cap_y if payload.caption_position_y is None else float(payload.caption_position_y)
     new_cap_scale = old_cap_scale if payload.caption_scale is None else float(payload.caption_scale)
+    old_timeline = target.get("timeline_segments") or []
+    new_timeline_dicts = (
+        [seg.model_dump() for seg in payload.timeline_segments]
+        if payload.timeline_segments is not None
+        else old_timeline
+    )
+    timeline_changed = payload.timeline_segments is not None and new_timeline_dicts != old_timeline
 
     timing_changed = abs(payload.start_seconds - old_start) > 0.1 or abs(payload.end_seconds - old_end) > 0.1
     visual_changed = (
@@ -1695,6 +2066,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or new_cap_preset != old_cap_preset
         or abs(new_cap_y - old_cap_y) > 0.005
         or abs(new_cap_scale - old_cap_scale) > 0.005
+        or timeline_changed
     )
 
     target["clip_title"] = payload.clip_title.strip()
@@ -1705,9 +2077,10 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
 
     ws_dir = _clip_workspace_dir(folder, clip_index)
     ws_raw_clip = ws_dir / "raw_clip.mp4"
+    can_instant_save = ws_raw_clip.is_file() or Path(str(target.get("file_path") or "")).is_file()
 
-    # INSTANT ZERO-RENDER PATH: framing, hook banner, or caption changes on a clip with saved workspace -> save metadata only!
-    if not timing_changed and visual_changed and not payload.bake_now and ws_raw_clip.is_file():
+    # INSTANT ZERO-RENDER PATH: framing, hook banner, captions, OR timeline before/after clips -> save metadata only!
+    if not timing_changed and visual_changed and not payload.bake_now and can_instant_save:
         target["layout_mode"] = payload.layout_mode
         target["crop_zoom"] = round(payload.crop_zoom, 3)
         target["crop_x"] = round(payload.crop_x, 3)
@@ -1728,6 +2101,8 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         target["caption_preset"] = new_cap_preset
         target["caption_position_y"] = round(new_cap_y, 3)
         target["caption_scale"] = round(new_cap_scale, 3)
+        if payload.timeline_segments is not None:
+            target["timeline_segments"] = new_timeline_dicts
         target["render_dirty"] = True
         reused_workspace = True
         instant_saved = True

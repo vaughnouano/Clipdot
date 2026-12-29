@@ -1,5 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Clock, Crop, Download, Image as ImageIcon, Layers, Loader2, Pencil, Star, Trash2, X, Zap } from "lucide-react";
+import {
+  Check,
+  Clock,
+  Crop,
+  Download,
+  Film,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Pencil,
+  Star,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -8,7 +22,7 @@ import {
   groupWordsIntoChunks,
   resolveCaptionPreset,
 } from "@/lib/overlays";
-import type { CaptionPresetInfo, RenderedClip, WordCue } from "@/types";
+import type { CaptionPresetInfo, RenderedClip, TimelineSegment, WordCue } from "@/types";
 
 declare global {
   interface Window {
@@ -56,18 +70,58 @@ export function ClipCard({
   const [savedFlash, setSavedFlash] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
-  // Live synced word-caption state for instant zero-render preview
+  // Live synced word-caption & multi-segment sequencer state
   const [words, setWords] = useState<WordCue[]>([]);
   const [playTime, setPlayTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [activeSegIdx, setActiveSegIdx] = useState(0);
 
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const auxVideoRef = useRef<HTMLVideoElement | null>(null);
+  const autoAdvancePlayRef = useRef(false);
 
-  const durationSecs = Math.max(0, Math.round(clip.end_seconds - clip.start_seconds));
+  const segments: TimelineSegment[] = useMemo(() => {
+    if (clip.timeline_segments && clip.timeline_segments.length > 0) {
+      return clip.timeline_segments;
+    }
+    const dur = Math.max(0.5, clip.end_seconds - clip.start_seconds);
+    return [
+      {
+        id: "main",
+        kind: "main",
+        label: clip.clip_title,
+        duration: dur,
+        trim_start: 0,
+        trim_end: dur,
+        fit_mode: "cover",
+        muted: false,
+        media_url: clip.raw_video_url || clip.media_url,
+      },
+    ];
+  }, [clip]);
+
+  const insertedCount = clip.inserted_clip_count ?? segments.filter((s) => s.kind !== "main").length;
+  const durationSecs = Math.max(
+    0,
+    Math.round(clip.total_timeline_duration ?? clip.end_seconds - clip.start_seconds)
+  );
   const mode = clip.layout_mode || "fill";
-  const isUncropped = mode === "uncropped";
-  const isLivePreview = Boolean(clip.render_dirty && clip.raw_video_url);
+  const isUncropped = mode === "uncropped" && insertedCount === 0;
+  const isLivePreview = Boolean(
+    clip.render_dirty && (clip.raw_video_url || insertedCount > 0)
+  );
+
+  // Clamp activeSegIdx if timeline changed
+  const safeSegIdx = Math.min(activeSegIdx, Math.max(0, segments.length - 1));
+  const currentSeg = segments[safeSegIdx] ?? segments[0];
+  const isCurrentMain = currentSeg?.kind === "main";
+  const currentSrc = currentSeg?.media_url || clip.raw_video_url || clip.media_url;
+
+  useEffect(() => {
+    setActiveSegIdx(0);
+    setPlayTime(0);
+    setIsPlaying(false);
+  }, [clip.video_slug, clip.index, segments.length]);
 
   // Load saved Whisper words only when rendering live non-destructive preview
   useEffect(() => {
@@ -89,24 +143,42 @@ export function ClipCard({
     };
   }, [isLivePreview, clip.words_url, clip.caption_enabled]);
 
-  // Smooth animation-frame clock while playing live preview so active-word highlight stays razor-sharp
+  // Smooth animation-frame clock while playing live preview + auto-advance across stitched segments
   useEffect(() => {
     if (!isLivePreview || !isPlaying) return;
     let rafId = 0;
     const tick = () => {
-      if (mainVideoRef.current) {
-        setPlayTime(mainVideoRef.current.currentTime);
+      const v = mainVideoRef.current;
+      if (v) {
+        setPlayTime(v.currentTime);
+        const trimEnd = currentSeg?.trim_end ?? currentSeg?.duration ?? v.duration;
+        if (segments.length > 1 && trimEnd > 0 && v.currentTime >= trimEnd - 0.05) {
+          if (safeSegIdx + 1 < segments.length) {
+            autoAdvancePlayRef.current = true;
+            setActiveSegIdx(safeSegIdx + 1);
+            return;
+          } else {
+            v.pause();
+            auxVideoRef.current?.pause();
+            setIsPlaying(false);
+            setActiveSegIdx(0);
+            return;
+          }
+        }
       }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isLivePreview, isPlaying]);
+  }, [isLivePreview, isPlaying, safeSegIdx, segments.length, currentSeg]);
 
   const captionChunks = useMemo(() => groupWordsIntoChunks(words), [words]);
   const activeCaption = useMemo(
-    () => (isLivePreview && clip.caption_enabled ? findActiveCaptionState(captionChunks, playTime) : null),
-    [isLivePreview, clip.caption_enabled, captionChunks, playTime]
+    () =>
+      isLivePreview && isCurrentMain && clip.caption_enabled
+        ? findActiveCaptionState(captionChunks, playTime)
+        : null,
+    [isLivePreview, isCurrentMain, clip.caption_enabled, captionChunks, playTime]
   );
 
   const activeCaptionStyle = resolveCaptionPreset(captionPresets, clip.caption_preset);
@@ -161,6 +233,29 @@ export function ClipCard({
     aux.currentTime = mainEl.currentTime;
   }
 
+  function handleSegmentVideoLoaded(el: HTMLVideoElement) {
+    const startOffset = currentSeg?.trim_start ?? 0;
+    if (startOffset > 0.05 && el.currentTime < startOffset) {
+      el.currentTime = startOffset;
+      if (auxVideoRef.current) auxVideoRef.current.currentTime = startOffset;
+    }
+    if (autoAdvancePlayRef.current) {
+      autoAdvancePlayRef.current = false;
+      el.play().catch(() => {});
+      auxVideoRef.current?.play().catch(() => {});
+    }
+  }
+
+  function handleSegmentEnded() {
+    if (isLivePreview && safeSegIdx + 1 < segments.length) {
+      autoAdvancePlayRef.current = true;
+      setActiveSegIdx(safeSegIdx + 1);
+    } else {
+      setIsPlaying(false);
+      if (segments.length > 1) setActiveSegIdx(0);
+    }
+  }
+
   async function handleConfirmDelete() {
     setDeleting(true);
     try {
@@ -182,7 +277,7 @@ export function ClipCard({
     setExportError(null);
     let readyClip = clip;
 
-    // If framing, hook banner, or captions were edited non-destructively, bake final MP4 on demand before saving
+    // If framing, hook banner, captions, or before/after timeline were edited non-destructively, bake on demand
     if (clip.render_dirty) {
       setBakingExport(true);
       try {
@@ -226,17 +321,63 @@ export function ClipCard({
           isUncropped ? "aspect-video" : "aspect-[9/14]"
         }`}
       >
-        {isLivePreview && clip.raw_video_url ? (
-          mode === "split" ? (
+        {isLivePreview && currentSrc ? (
+          !isCurrentMain ? (
+            /* Live preview of an inserted Before/After clip */
+            currentSeg?.fit_mode === "contain" ? (
+              <div className="relative h-full w-full overflow-hidden bg-[#181715]">
+                <video
+                  key={`aux_card_ins_${currentSeg.id}_${currentSrc}`}
+                  ref={auxVideoRef}
+                  src={currentSrc}
+                  muted
+                  playsInline
+                  preload="metadata"
+                  className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl brightness-75 pointer-events-none"
+                />
+                <video
+                  key={`card_ins_${currentSeg.id}_${currentSrc}`}
+                  ref={mainVideoRef}
+                  src={currentSrc}
+                  muted={Boolean(currentSeg.muted)}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
+                  onPlay={(e) => syncAuxPlay(e.currentTarget)}
+                  onPause={syncAuxPause}
+                  onSeeked={(e) => syncAuxSeek(e.currentTarget)}
+                  onEnded={handleSegmentEnded}
+                  className="relative z-10 h-full w-full object-contain"
+                />
+              </div>
+            ) : (
+              <video
+                key={`card_ins_cov_${currentSeg.id}_${currentSrc}`}
+                ref={mainVideoRef}
+                src={currentSrc}
+                muted={Boolean(currentSeg.muted)}
+                controls
+                playsInline
+                preload="metadata"
+                onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
+                onPlay={(e) => syncAuxPlay(e.currentTarget)}
+                onPause={syncAuxPause}
+                onSeeked={(e) => syncAuxSeek(e.currentTarget)}
+                onEnded={handleSegmentEnded}
+                className="h-full w-full object-cover"
+              />
+            )
+          ) : mode === "split" ? (
             <div className="relative h-full w-full flex flex-col overflow-hidden bg-[#181715]">
-              {/* Top Streamer Facecam Pane (synced muted) */}
               <div
                 style={{ height: `${splitPct}%` }}
                 className="relative w-full overflow-hidden border-b border-white/20"
               >
                 <video
+                  key={`aux_card_split_${currentSrc}`}
                   ref={auxVideoRef}
-                  src={clip.raw_video_url}
+                  src={currentSrc}
                   muted
                   playsInline
                   preload="metadata"
@@ -248,22 +389,24 @@ export function ClipCard({
                   className="h-full w-full object-cover pointer-events-none"
                 />
               </div>
-              {/* Bottom Gameplay Pane (master controls + audio) */}
               <div
                 style={{ height: `${100 - splitPct}%` }}
                 className="relative w-full overflow-hidden"
               >
                 <video
+                  key={`card_split_${currentSrc}`}
                   ref={mainVideoRef}
-                  src={clip.raw_video_url}
+                  src={currentSrc}
                   controls
                   playsInline
                   preload="metadata"
+                  onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
                   onPlay={(e) => syncAuxPlay(e.currentTarget)}
                   onPause={syncAuxPause}
                   onSeeked={(e) => syncAuxSeek(e.currentTarget)}
                   onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
                   onRateChange={(e) => syncAuxPlay(e.currentTarget)}
+                  onEnded={handleSegmentEnded}
                   style={{
                     objectPosition: `${gamePosX} ${gamePosY}`,
                     transform: `scale(${Math.max(1.0, clip.game_zoom ?? 1.1)})`,
@@ -275,28 +418,30 @@ export function ClipCard({
             </div>
           ) : mode === "wide" ? (
             <div className="relative h-full w-full overflow-hidden bg-[#181715]">
-              {/* Blurred backdrop video (synced muted) */}
               <video
+                key={`aux_card_wide_${currentSrc}`}
                 ref={auxVideoRef}
-                src={clip.raw_video_url}
+                src={currentSrc}
                 muted
                 playsInline
                 preload="metadata"
                 className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl brightness-75 pointer-events-none"
               />
-              {/* Centered widescreen foreground */}
               <div className="relative z-10 h-full w-full flex items-center justify-center">
                 <video
+                  key={`card_wide_${currentSrc}`}
                   ref={mainVideoRef}
-                  src={clip.raw_video_url}
+                  src={currentSrc}
                   controls
                   playsInline
                   preload="metadata"
+                  onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
                   onPlay={(e) => syncAuxPlay(e.currentTarget)}
                   onPause={syncAuxPause}
                   onSeeked={(e) => syncAuxSeek(e.currentTarget)}
                   onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
                   onRateChange={(e) => syncAuxPlay(e.currentTarget)}
+                  onEnded={handleSegmentEnded}
                   style={{
                     height: `${Math.round(wideScale * 88)}%`,
                     objectPosition: `${objPosX} 50%`,
@@ -309,21 +454,25 @@ export function ClipCard({
           ) : mode === "uncropped" ? (
             <video
               ref={mainVideoRef}
-              key={`raw_${clip.raw_video_url}`}
-              src={clip.raw_video_url}
+              key={`raw_${currentSrc}`}
+              src={currentSrc}
               controls
               playsInline
               preload="metadata"
+              onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
+              onEnded={handleSegmentEnded}
               className="h-full w-full object-contain bg-[#181715]"
             />
           ) : (
             <video
               ref={mainVideoRef}
-              key={`fill_${clip.raw_video_url}`}
-              src={clip.raw_video_url}
+              key={`fill_${currentSrc}`}
+              src={currentSrc}
+              poster={safeSegIdx === 0 ? clip.thumbnail_url ?? undefined : undefined}
               controls
               playsInline
               preload="metadata"
+              onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
               onPlay={(e) => {
                 setIsPlaying(true);
                 setPlayTime(e.currentTarget.currentTime);
@@ -331,6 +480,7 @@ export function ClipCard({
               onPause={() => setIsPlaying(false)}
               onSeeked={(e) => setPlayTime(e.currentTarget.currentTime)}
               onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
+              onEnded={handleSegmentEnded}
               style={{
                 objectPosition: `${objPosX} ${objPosY}`,
                 transform: `scale(${Math.max(1, clip.crop_zoom ?? 1)})`,
@@ -351,8 +501,8 @@ export function ClipCard({
           />
         )}
 
-        {/* LIVE TOP HOOK BANNER OVERLAY (instant zero-render preview) */}
-        {isLivePreview && !isUncropped && clip.hook_enabled && clip.hook_text?.trim() && (
+        {/* LIVE TOP HOOK BANNER OVERLAY (instant zero-render preview on Main Clip) */}
+        {isLivePreview && isCurrentMain && !isUncropped && clip.hook_enabled && clip.hook_text?.trim() && (
           <div
             style={{ top: `${Math.round((clip.hook_y ?? 0.14) * 100)}%` }}
             className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
@@ -363,8 +513,8 @@ export function ClipCard({
           </div>
         )}
 
-        {/* LIVE WORD-BY-WORD SYNCED CAPTIONS OVERLAY (instant zero-render preview) */}
-        {isLivePreview && !isUncropped && clip.caption_enabled && activeCaption && (
+        {/* LIVE WORD-BY-WORD SYNCED CAPTIONS OVERLAY (instant zero-render preview on Main Clip) */}
+        {isLivePreview && isCurrentMain && !isUncropped && clip.caption_enabled && activeCaption && (
           <div
             style={{ top: `${Math.round((clip.caption_position_y ?? 0.78) * 100)}%` }}
             className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
@@ -411,8 +561,8 @@ export function ClipCard({
           </Badge>
         </div>
 
-        {(hasCustomCrop || isLivePreview) && (
-          <div className="pointer-events-none absolute bottom-12 left-2.5 right-2.5 flex items-center justify-between gap-1.5 z-20">
+        {(hasCustomCrop || isLivePreview || insertedCount > 0) && (
+          <div className="pointer-events-none absolute bottom-12 left-2.5 right-2.5 flex items-center flex-wrap gap-1.5 z-20">
             {hasCustomCrop && (
               <Badge variant="glass" className="text-[10px] tabular-nums">
                 {mode === "split" ? (
@@ -421,6 +571,11 @@ export function ClipCard({
                   <Crop className="h-2.5 w-2.5 opacity-80" />
                 )}
                 {layoutLabel}
+              </Badge>
+            )}
+            {insertedCount > 0 && (
+              <Badge variant="glass" className="text-[10px] tabular-nums">
+                <Film className="h-2.5 w-2.5 opacity-80" />+{insertedCount} {insertedCount === 1 ? "clip" : "clips"}
               </Badge>
             )}
             {isLivePreview && (
@@ -487,11 +642,11 @@ export function ClipCard({
                 className={isUncropped ? "h-8 px-2.5 text-[11px] rounded-xl" : "h-8 w-8 rounded-xl"}
                 onClick={() => onEdit(clip, "overlays")}
                 disabled={disableActions || bakingExport}
-                title="Edit hook banner, caption style/position, layout, and crop"
+                title="Open CapCut-style Studio (insert clips, edit hook, captions & framing)"
                 aria-label={`Edit ${clip.clip_title}`}
               >
                 <Pencil className="h-3.5 w-3.5" />
-                {isUncropped && <span>Crop</span>}
+                {isUncropped && <span>Edit</span>}
               </Button>
               <Button
                 type="button"

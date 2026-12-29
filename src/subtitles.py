@@ -187,6 +187,7 @@ def build_ass_content(
     hook_y: float = DEFAULT_HOOK_Y,
     hook_scale: float = DEFAULT_HOOK_SCALE,
     clip_duration: float | None = None,
+    time_offset: float = 0.0,
 ) -> str:
     """
     Generate complete Advanced SubStation Alpha (.ass) subtitle text for 1080x1920 video.
@@ -234,18 +235,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
     events: list[str] = []
+    offset = max(0.0, float(time_offset))
 
     # Optional persistent Top Hook Banner (Layer 1 so it sits cleanly above any video/caption layer)
     cleaned_hook = (hook_text or "").strip()
     if hook_enabled and cleaned_hook:
         max_word_end = words[-1].end if words else 0.0
-        banner_end = max(float(clip_duration or 0.0), max_word_end + 1.0, 60.0)
+        banner_len = max(float(clip_duration or 0.0), max_word_end + 1.0, 60.0 if clip_duration is None else 0.5)
+        banner_start = offset
+        banner_end = offset + banner_len
         clamped_hook_y = max(0.06, min(0.88, float(hook_y)))
         hook_y_px = int(round(clamped_hook_y * play_res_y))
         wrapped_hook = _wrap_hook_lines(cleaned_hook, max_chars=24)
         if wrapped_hook:
             events.append(
-                f"Dialogue: 1,{format_ass_time(0.0)},{format_ass_time(banner_end)},"
+                f"Dialogue: 1,{format_ass_time(banner_start)},{format_ass_time(banner_end)},"
                 f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
             )
 
@@ -269,7 +273,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     end_t = max(start_t + 0.04, next_chunk_start)
                 text_line = " ".join(display_tokens)
                 events.append(
-                    f"Dialogue: 0,{format_ass_time(start_t)},{format_ass_time(end_t)},"
+                    f"Dialogue: 0,{format_ass_time(start_t + offset)},{format_ass_time(end_t + offset)},"
                     f"Default,,0,0,0,,{cap_pos_tag}{text_line}"
                 )
                 continue
@@ -299,7 +303,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
                 line_text = " ".join(styled_parts)
                 events.append(
-                    f"Dialogue: 0,{format_ass_time(w_start)},{format_ass_time(w_end)},"
+                    f"Dialogue: 0,{format_ass_time(w_start + offset)},{format_ass_time(w_end + offset)},"
                     f"Default,,0,0,0,,{cap_pos_tag}{line_text}"
                 )
 
@@ -319,6 +323,7 @@ def generate_ass_file(
     hook_y: float = DEFAULT_HOOK_Y,
     hook_scale: float = DEFAULT_HOOK_SCALE,
     clip_duration: float | None = None,
+    time_offset: float = 0.0,
 ) -> Path:
     """Write a styled .ass subtitle file (word captions + optional top hook banner) and return its Path."""
     preset = CAPTION_PRESETS.get(preset_name, CAPTION_PRESETS[DEFAULT_CAPTION_PRESET])
@@ -335,6 +340,7 @@ def generate_ass_file(
         hook_y=hook_y,
         hook_scale=hook_scale,
         clip_duration=clip_duration,
+        time_offset=time_offset,
     )
     output_path.write_text(ass_text, encoding="utf-8")
     return output_path
