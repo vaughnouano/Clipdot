@@ -1256,10 +1256,14 @@ export function ClipEditorDialog({
     );
   }
 
-  function updateSelectedSegment(patch: Partial<TimelineSegment>) {
+  function updateSegmentById(segId: string, patch: Partial<TimelineSegment>) {
     setSegments((prev) =>
-      prev.map((seg) => (seg.id === selectedSegId ? { ...seg, ...patch } : seg))
+      prev.map((seg) => (seg.id === segId ? { ...seg, ...patch } : seg))
     );
+  }
+
+  function updateSelectedSegment(patch: Partial<TimelineSegment>) {
+    updateSegmentById(selectedSegId, patch);
   }
 
   function moveSegment(segId: string, dir: -1 | 1) {
@@ -1995,8 +1999,26 @@ export function ClipEditorDialog({
 
   function toggleSegmentMute(segId: string) {
     setSegments((prev) =>
-      prev.map((s) => (s.id === segId ? { ...s, muted: !Boolean(s.muted) } : s))
+      prev.map((s) => {
+        if (s.id !== segId) return s;
+        const currentlyMuted = Boolean(s.muted) || (s.volume ?? 1) <= 0.005;
+        if (currentlyMuted) {
+          return { ...s, muted: false, volume: (s.volume ?? 1) <= 0.005 ? 1.0 : s.volume };
+        }
+        return { ...s, muted: true };
+      })
     );
+  }
+
+  function toggleMuteAllSegments() {
+    setSegments((prev) => {
+      const allMuted = prev.every((s) => Boolean(s.muted) || (s.volume ?? 1) <= 0.005);
+      return prev.map((s) =>
+        allMuted
+          ? { ...s, muted: false, volume: (s.volume ?? 1) <= 0.005 ? 1.0 : s.volume }
+          : { ...s, muted: true }
+      );
+    });
   }
 
   function applyCornerPreset(corner: FaceCornerPreset) {
@@ -2575,8 +2597,9 @@ export function ClipEditorDialog({
                     <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
                       Clip Sequence ({segments.length})
                     </span>
-                    {spans.map((sp) => {
+                    {spans.map((sp, idx) => {
                       const isSel = sp.segment.id === selectedSegId;
+                      const isSegMuted = Boolean(sp.segment.muted) || (sp.segment.volume ?? 1) <= 0.005;
                       return (
                         <div
                           key={sp.segment.id}
@@ -2592,15 +2615,14 @@ export function ClipEditorDialog({
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1">
-                              <span
-                                className={`text-[9px] font-semibold uppercase px-1.5 rounded ${
-                                  sp.role === "main"
-                                    ? "bg-primary text-primary-foreground"
-                                    : "bg-secondary text-foreground/80"
-                                }`}
-                              >
-                                {sp.role}
+                              <span className="text-[9px] font-mono font-semibold px-1.5 rounded bg-secondary text-foreground/85">
+                                #{idx + 1}
                               </span>
+                              {isSegMuted && (
+                                <span className="text-[8.5px] font-mono px-1 rounded bg-red-600/90 text-white">
+                                  MUTE
+                                </span>
+                              )}
                               <span className="text-[10px] text-muted-foreground tabular-nums ml-auto">
                                 {sp.effectiveDuration.toFixed(1)}s
                               </span>
@@ -2609,6 +2631,21 @@ export function ClipEditorDialog({
                               {sp.segment.label}
                             </p>
                           </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSegmentMute(sp.segment.id);
+                            }}
+                            title={isSegMuted ? "Unmute clip" : "Mute clip"}
+                            className={`h-6 w-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                              isSegMuted
+                                ? "bg-red-600/90 text-white hover:bg-red-600"
+                                : "bg-secondary/80 text-muted-foreground hover:text-foreground hover:bg-secondary"
+                            }`}
+                          >
+                            {isSegMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                          </button>
                         </div>
                       );
                     })}
@@ -2677,8 +2714,9 @@ export function ClipEditorDialog({
                       Clip Sequence ({segments.length})
                     </span>
                     <div className="space-y-1.5">
-                      {spans.map((sp) => {
+                      {spans.map((sp, idx) => {
                         const isSel = sp.segment.id === selectedSegId;
+                        const isSegMuted = Boolean(sp.segment.muted) || (sp.segment.volume ?? 1) <= 0.005;
                         return (
                           <div
                             key={sp.segment.id}
@@ -2707,15 +2745,14 @@ export function ClipEditorDialog({
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1">
-                                <span
-                                  className={`text-[9px] font-semibold uppercase px-1.5 py-0.2 rounded ${
-                                    sp.role === "main"
-                                      ? "bg-primary text-primary-foreground"
-                                      : "bg-secondary text-foreground/80"
-                                  }`}
-                                >
-                                  {sp.role}
+                                <span className="text-[9px] font-mono font-semibold px-1.5 py-0.2 rounded bg-secondary text-foreground/85">
+                                  #{idx + 1}
                                 </span>
+                                {isSegMuted && (
+                                  <span className="text-[8.5px] font-mono px-1 rounded bg-red-600/90 text-white">
+                                    MUTE
+                                  </span>
+                                )}
                                 <span className="text-[10px] text-muted-foreground tabular-nums ml-auto">
                                   {sp.effectiveDuration.toFixed(1)}s
                                 </span>
@@ -2724,6 +2761,21 @@ export function ClipEditorDialog({
                                 {sp.segment.label}
                               </p>
                             </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleSegmentMute(sp.segment.id);
+                              }}
+                              title={isSegMuted ? "Unmute clip" : "Mute clip"}
+                              className={`h-6 w-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                                isSegMuted
+                                  ? "bg-red-600/90 text-white hover:bg-red-600"
+                                  : "bg-secondary/80 text-muted-foreground hover:text-foreground hover:bg-secondary"
+                              }`}
+                            >
+                              {isSegMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                            </button>
                           </div>
                         );
                       })}
@@ -2936,14 +2988,24 @@ export function ClipEditorDialog({
                         key={`main_split_${activeMediaUrl}`}
                         ref={mainVideoRef}
                         src={activeMediaUrl}
-                        muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                        muted={
+                          monitorMuted ||
+                          Boolean(activeSpan?.segment.muted) ||
+                          (activeSpan?.segment.volume ?? 1) <= 0.005
+                        }
                         playsInline
                         preload="auto"
                         onClick={togglePlayPause}
                         onLoadedMetadata={() => {
-                          if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                            mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
-                            if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                          if (mainVideoRef.current) {
+                            const segVol = activeSpan?.segment.volume ?? 1;
+                            mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                            mainVideoRef.current.muted =
+                              monitorMuted || Boolean(activeSpan?.segment.muted) || segVol <= 0.005;
+                            if (desiredLocalSeekRef.current !== null) {
+                              mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                              if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                            }
                           }
                           if (isPlaying) {
                             mainVideoRef.current?.play().catch(() => {});
@@ -2974,14 +3036,24 @@ export function ClipEditorDialog({
                       key={`main_wide_${activeMediaUrl}`}
                       ref={mainVideoRef}
                       src={activeMediaUrl}
-                      muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                      muted={
+                        monitorMuted ||
+                        Boolean(activeSpan?.segment.muted) ||
+                        (activeSpan?.segment.volume ?? 1) <= 0.005
+                      }
                       playsInline
                       preload="auto"
                       onClick={togglePlayPause}
                       onLoadedMetadata={() => {
-                        if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
-                          if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        if (mainVideoRef.current) {
+                          const segVol = activeSpan?.segment.volume ?? 1;
+                          mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                          mainVideoRef.current.muted =
+                            monitorMuted || Boolean(activeSpan?.segment.muted) || segVol <= 0.005;
+                          if (desiredLocalSeekRef.current !== null) {
+                            mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                            if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                          }
                         }
                         if (isPlaying) {
                           mainVideoRef.current?.play().catch(() => {});
@@ -2997,13 +3069,23 @@ export function ClipEditorDialog({
                     key={`main_fill_${activeMediaUrl}`}
                     ref={mainVideoRef}
                     src={activeMediaUrl}
-                    muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                    muted={
+                      monitorMuted ||
+                      Boolean(activeSpan?.segment.muted) ||
+                      (activeSpan?.segment.volume ?? 1) <= 0.005
+                    }
                     playsInline
                     preload="auto"
                     onClick={togglePlayPause}
                     onLoadedMetadata={() => {
-                      if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                        mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                      if (mainVideoRef.current) {
+                        const segVol = activeSpan?.segment.volume ?? 1;
+                        mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                        mainVideoRef.current.muted =
+                          monitorMuted || Boolean(activeSpan?.segment.muted) || segVol <= 0.005;
+                        if (desiredLocalSeekRef.current !== null) {
+                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        }
                       }
                       if (isPlaying) mainVideoRef.current?.play().catch(() => {});
                     }}
@@ -3051,14 +3133,24 @@ export function ClipEditorDialog({
                       key={`ins_contain_${activeSegId}_${activeMediaUrl}`}
                       ref={mainVideoRef}
                       src={activeMediaUrl}
-                      muted={monitorMuted || Boolean(insSeg?.muted)}
+                      muted={
+                        monitorMuted ||
+                        Boolean(insSeg?.muted) ||
+                        (insSeg?.volume ?? 1) <= 0.005
+                      }
                       playsInline
                       preload="auto"
                       onClick={togglePlayPause}
                       onLoadedMetadata={() => {
-                        if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
-                          if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        if (mainVideoRef.current) {
+                          const segVol = insSeg?.volume ?? 1;
+                          mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                          mainVideoRef.current.muted =
+                            monitorMuted || Boolean(insSeg?.muted) || segVol <= 0.005;
+                          if (desiredLocalSeekRef.current !== null) {
+                            mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                            if (auxVideoRef.current) auxVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                          }
                         }
                         if (isPlaying) {
                           mainVideoRef.current?.play().catch(() => {});
@@ -3074,13 +3166,23 @@ export function ClipEditorDialog({
                     key={`ins_cover_${activeSegId}_${activeMediaUrl}`}
                     ref={mainVideoRef}
                     src={activeMediaUrl}
-                    muted={monitorMuted || Boolean(insSeg?.muted)}
+                    muted={
+                      monitorMuted ||
+                      Boolean(insSeg?.muted) ||
+                      (insSeg?.volume ?? 1) <= 0.005
+                    }
                     playsInline
                     preload="auto"
                     onClick={togglePlayPause}
                     onLoadedMetadata={() => {
-                      if (desiredLocalSeekRef.current !== null && mainVideoRef.current) {
-                        mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                      if (mainVideoRef.current) {
+                        const segVol = insSeg?.volume ?? 1;
+                        mainVideoRef.current.volume = Math.max(0, Math.min(1, segVol));
+                        mainVideoRef.current.muted =
+                          monitorMuted || Boolean(insSeg?.muted) || segVol <= 0.005;
+                        if (desiredLocalSeekRef.current !== null) {
+                          mainVideoRef.current.currentTime = desiredLocalSeekRef.current;
+                        }
                       }
                       if (isPlaying) mainVideoRef.current?.play().catch(() => {});
                     }}
@@ -3170,14 +3272,10 @@ export function ClipEditorDialog({
 
               {/* Active segment floating tag */}
               <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-20">
-                <span className="rounded-full bg-black/55 backdrop-blur-md px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white/95">
+                <span className="rounded-full bg-black/55 backdrop-blur-md px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-white/95 max-w-[82%] truncate">
                   {activeTab === "thumbnail"
                     ? `Cover · ${thumbTime.toFixed(1)}s`
-                    : activeSpan?.role === "before"
-                      ? `Before · ${activeSpan.segment.label}`
-                      : activeSpan?.role === "after"
-                        ? `After · ${activeSpan.segment.label}`
-                        : "Main Clip"}
+                    : activeSpan?.segment.label || title || "Clip"}
                 </span>
                 {activeTab === "thumbnail" && (
                   <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] text-white/90 tabular-nums">
@@ -3877,13 +3975,13 @@ export function ClipEditorDialog({
                 </p>
               </div>
             ) : isInsertedSelected && selectedSegment ? (
-              /* INSERTED CLIP (BEFORE / AFTER) INSPECTOR */
+              /* CLIP INSPECTOR (Per-Clip Audio, Framing, Trim & Order) */
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
                 <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
                   <div className="flex items-center gap-2 min-w-0">
                     <Scissors className="h-4 w-4 text-foreground/80 shrink-0" />
                     <span className="text-xs font-semibold text-foreground truncate">
-                      Inserted Clip Inspector
+                      Clip Inspector
                     </span>
                   </div>
                   <Button
@@ -3894,7 +3992,7 @@ export function ClipEditorDialog({
                     onClick={() => setSelectedSegId("main")}
                   >
                     <ArrowLeft className="h-3 w-3" />
-                    Main Clip
+                    All Tabs
                   </Button>
                 </div>
 
@@ -3906,6 +4004,59 @@ export function ClipEditorDialog({
                     className="h-9 text-xs"
                   />
                 </div>
+
+                {/* Per-Clip Audio Volume (0%–200%) & Mute — pinned at top for instant access! */}
+                {(() => {
+                  const segMuted =
+                    Boolean(selectedSegment.muted) || (selectedSegment.volume ?? 1) <= 0.005;
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {segMuted ? (
+                            <VolumeX className="h-3.5 w-3.5 text-destructive" />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5 text-foreground/80" />
+                          )}
+                          <span className="text-xs font-semibold text-foreground">Clip Audio</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                            {segMuted ? "Muted" : `${Math.round((selectedSegment.volume ?? 1) * 100)}%`}
+                          </span>
+                          <Switch
+                            checked={!segMuted}
+                            onCheckedChange={(on) =>
+                              updateSelectedSegment(
+                                on
+                                  ? {
+                                      muted: false,
+                                      volume:
+                                        (selectedSegment.volume ?? 1) <= 0.005
+                                          ? 1.0
+                                          : selectedSegment.volume,
+                                    }
+                                  : { muted: true }
+                              )
+                            }
+                            title="Toggle clip audio on/off"
+                          />
+                        </div>
+                      </div>
+                      <Slider
+                        min={0}
+                        max={2}
+                        step={0.05}
+                        disabled={Boolean(selectedSegment.muted)}
+                        value={[selectedSegment.volume ?? 1]}
+                        onValueChange={(v) => {
+                          const nextV = Number(v[0].toFixed(2));
+                          updateSelectedSegment({ volume: nextV, muted: nextV <= 0.005 });
+                        }}
+                      />
+                    </div>
+                  );
+                })()}
 
                 <div className="space-y-1.5">
                   <Label className="text-[11px]">Timeline Order</Label>
@@ -4141,41 +4292,6 @@ export function ClipEditorDialog({
                       />
                     </div>
                   </div>
-                </div>
-
-                {/* Per-Clip Audio Volume (0%–200%) & Mute */}
-                <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      {selectedSegment.muted || (selectedSegment.volume ?? 1) <= 0.005 ? (
-                        <VolumeX className="h-3.5 w-3.5 text-destructive" />
-                      ) : (
-                        <Volume2 className="h-3.5 w-3.5 text-foreground/80" />
-                      )}
-                      <span className="text-xs font-semibold text-foreground">Clip Audio</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
-                        {selectedSegment.muted ? "Muted" : `${Math.round((selectedSegment.volume ?? 1) * 100)}%`}
-                      </span>
-                      <Switch
-                        checked={!Boolean(selectedSegment.muted)}
-                        onCheckedChange={(on) => updateSelectedSegment({ muted: !on })}
-                        title="Toggle clip audio on/off"
-                      />
-                    </div>
-                  </div>
-                  <Slider
-                    min={0}
-                    max={2}
-                    step={0.05}
-                    disabled={Boolean(selectedSegment.muted)}
-                    value={[selectedSegment.volume ?? 1]}
-                    onValueChange={(v) => {
-                      const nextV = Number(v[0].toFixed(2));
-                      updateSelectedSegment({ volume: nextV, muted: nextV <= 0.005 });
-                    }}
-                  />
                 </div>
 
                 <Separator />
@@ -4944,46 +5060,68 @@ export function ClipEditorDialog({
                         />
                       </div>
 
-                      {/* Main Clip (or Selected Main Slice) Audio Volume & Mute */}
-                      {selectedSegment && (
-                        <div className="surface-tray rounded-2xl p-3 space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              {selectedSegment.muted || (selectedSegment.volume ?? 1) <= 0.005 ? (
-                                <VolumeX className="h-3.5 w-3.5 text-destructive shrink-0" />
-                              ) : (
-                                <Volume2 className="h-3.5 w-3.5 text-foreground/80 shrink-0" />
-                              )}
-                              <span className="text-xs font-semibold text-foreground truncate">
-                                Clip Audio ({selectedSegment.label})
-                              </span>
+                      {/* Active Clip Under Playhead (or Selected Clip) Audio Volume & Mute */}
+                      {(() => {
+                        const audioSeg = activeSpan?.segment ?? selectedSegment;
+                        if (!audioSeg) return null;
+                        const segMuted =
+                          Boolean(audioSeg.muted) || (audioSeg.volume ?? 1) <= 0.005;
+                        return (
+                          <div className="surface-tray rounded-2xl p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {segMuted ? (
+                                  <VolumeX className="h-3.5 w-3.5 text-destructive shrink-0" />
+                                ) : (
+                                  <Volume2 className="h-3.5 w-3.5 text-foreground/80 shrink-0" />
+                                )}
+                                <span className="text-xs font-semibold text-foreground truncate">
+                                  Clip Audio ({audioSeg.label})
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[10.5px] font-mono tabular-nums text-muted-foreground">
+                                  {segMuted
+                                    ? "Muted"
+                                    : `${Math.round((audioSeg.volume ?? 1) * 100)}%`}
+                                </span>
+                                <Switch
+                                  checked={!segMuted}
+                                  onCheckedChange={(on) =>
+                                    updateSegmentById(
+                                      audioSeg.id,
+                                      on
+                                        ? {
+                                            muted: false,
+                                            volume:
+                                              (audioSeg.volume ?? 1) <= 0.005
+                                                ? 1.0
+                                                : audioSeg.volume,
+                                          }
+                                        : { muted: true }
+                                    )
+                                  }
+                                  title="Mute or unmute the current clip's audio"
+                                />
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <span className="text-[10.5px] font-mono tabular-nums text-muted-foreground">
-                                {selectedSegment.muted
-                                  ? "Muted"
-                                  : `${Math.round((selectedSegment.volume ?? 1) * 100)}%`}
-                              </span>
-                              <Switch
-                                checked={!Boolean(selectedSegment.muted)}
-                                onCheckedChange={(on) => updateSelectedSegment({ muted: !on })}
-                                title="Mute or unmute this clip's audio"
-                              />
-                            </div>
+                            <Slider
+                              min={0}
+                              max={2}
+                              step={0.05}
+                              disabled={Boolean(audioSeg.muted)}
+                              value={[audioSeg.volume ?? 1]}
+                              onValueChange={(v) => {
+                                const nextV = Number(v[0].toFixed(2));
+                                updateSegmentById(audioSeg.id, {
+                                  volume: nextV,
+                                  muted: nextV <= 0.005,
+                                });
+                              }}
+                            />
                           </div>
-                          <Slider
-                            min={0}
-                            max={2}
-                            step={0.05}
-                            disabled={Boolean(selectedSegment.muted)}
-                            value={[selectedSegment.volume ?? 1]}
-                            onValueChange={(v) => {
-                              const nextV = Number(v[0].toFixed(2));
-                              updateSelectedSegment({ volume: nextV, muted: nextV <= 0.005 });
-                            }}
-                          />
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       <div className="space-y-1">
                         <Label className="text-[11px]">Description / Virality Hook</Label>
@@ -5113,6 +5251,32 @@ export function ClipEditorDialog({
                   Delete
                 </Button>
               )}
+
+              <Button
+                type="button"
+                size="sm"
+                variant={
+                  segments.every((s) => Boolean(s.muted) || (s.volume ?? 1) <= 0.005)
+                    ? "destructive"
+                    : "outline"
+                }
+                className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
+                onClick={toggleMuteAllSegments}
+                disabled={saving}
+                title="Mute or unmute audio on ALL video clips at once"
+              >
+                {segments.every((s) => Boolean(s.muted) || (s.volume ?? 1) <= 0.005) ? (
+                  <>
+                    <VolumeX className="h-3 w-3" />
+                    Unmute All
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-3 w-3" />
+                    Mute All
+                  </>
+                )}
+              </Button>
 
               <Separator orientation="vertical" className="h-4 mx-0.5" />
 
@@ -5576,20 +5740,21 @@ export function ClipEditorDialog({
                       const hasActiveTrans = tType !== "none";
                       const isTransSel = selectedTransitionSegId === sp.segment.id;
 
+                      const isClipMuted =
+                        Boolean(sp.segment.muted) || (sp.segment.volume ?? 1) <= 0.005;
+
                       return (
                         <React.Fragment key={sp.segment.id}>
                           {/* Exact-coordinate Video Clip Block */}
                           <div
                             style={{ left: `${leftP}%`, width: `${widthP}%` }}
                             onPointerDown={(e) => startVideoBlockPointer(e, sp)}
-                            className={`group absolute top-0 bottom-0 rounded-xl overflow-hidden border-2 transition-[border-color,opacity,box-shadow] cursor-grab active:cursor-grabbing flex flex-col justify-between px-2.5 py-1.5 ${
+                            className={`group absolute top-0 bottom-0 rounded-xl overflow-hidden border-2 transition-[border-color,opacity,box-shadow] cursor-grab active:cursor-grabbing flex flex-col justify-between px-3.5 py-1.5 ${
                               isBeingDragged ? "opacity-55 scale-[0.98]" : ""
                             } ${
                               isSel
                                 ? "border-primary ring-2 ring-primary/25 z-20"
-                                : sp.role === "main"
-                                  ? "border-foreground/30 hover:border-foreground/55 z-10"
-                                  : "border-amber-500/50 hover:border-amber-500/85 z-10"
+                                : "border-foreground/30 hover:border-foreground/55 z-10"
                             }`}
                           >
                             {sp.segment.thumb_url && (
@@ -5620,34 +5785,28 @@ export function ClipEditorDialog({
                               <div className="w-[2px] h-5 rounded-full bg-white/75 group-hover/rh:bg-[#181715]" />
                             </div>
 
-                            {/* Header Row: Role Tag + 1-Click Mute + Delete X */}
-                            <div className="relative z-10 flex items-center justify-between gap-1 pointer-events-none">
+                            {/* Header Row: Clip # + Audio Status + Always-Clickable 1-Click Mute + Delete X */}
+                            <div className="relative z-30 flex items-center justify-between gap-1 pointer-events-none">
                               <div className="flex items-center gap-1 min-w-0">
-                                <span
-                                  className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded truncate ${
-                                    sp.role === "main"
-                                      ? "bg-white text-[#181715]"
-                                      : "bg-amber-400 text-[#181715]"
-                                  }`}
-                                >
-                                  {sp.role}
+                                <span className="text-[9px] font-mono font-bold px-1.5 py-0.2 rounded bg-black/65 text-white/90 shrink-0">
+                                  #{idx + 1}
                                 </span>
-                                {(sp.segment.muted || Math.abs((sp.segment.volume ?? 1) - 1) > 0.02) && (
+                                {(isClipMuted || Math.abs((sp.segment.volume ?? 1) - 1) > 0.02) && (
                                   <span
-                                    className={`text-[8.5px] font-mono px-1 rounded ${
-                                      sp.segment.muted || (sp.segment.volume ?? 1) <= 0.005
-                                        ? "bg-red-600/90 text-white"
+                                    className={`text-[8.5px] font-mono px-1 rounded shrink-0 ${
+                                      isClipMuted
+                                        ? "bg-red-600/95 text-white"
                                         : "bg-black/65 text-white/90"
                                     }`}
                                   >
-                                    {sp.segment.muted || (sp.segment.volume ?? 1) <= 0.005
+                                    {isClipMuted
                                       ? "MUTE"
                                       : `${Math.round((sp.segment.volume ?? 1) * 100)}%`}
                                   </span>
                                 )}
                               </div>
 
-                              <div className="flex items-center gap-0.5 shrink-0">
+                              <div className="flex items-center gap-1 shrink-0">
                                 <button
                                   type="button"
                                   onPointerDown={(e) => e.stopPropagation()}
@@ -5655,14 +5814,14 @@ export function ClipEditorDialog({
                                     e.stopPropagation();
                                     toggleSegmentMute(sp.segment.id);
                                   }}
-                                  title={sp.segment.muted ? "Unmute this clip" : "Mute this clip"}
-                                  className={`pointer-events-auto h-4 w-4 rounded flex items-center justify-center cursor-pointer transition-opacity shrink-0 ${
-                                    sp.segment.muted
-                                      ? "opacity-100 bg-red-600/90 text-white"
-                                      : "opacity-0 group-hover:opacity-100 bg-black/60 text-white hover:bg-black/85"
+                                  title={isClipMuted ? "Unmute this clip" : "Mute this clip"}
+                                  className={`pointer-events-auto h-4.5 w-4.5 rounded flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                                    isClipMuted
+                                      ? "bg-red-600/95 text-white hover:bg-red-500"
+                                      : "bg-black/70 text-white/90 hover:bg-black/95 hover:text-white"
                                   }`}
                                 >
-                                  {sp.segment.muted ? (
+                                  {isClipMuted ? (
                                     <VolumeX className="h-2.5 w-2.5" />
                                   ) : (
                                     <Volume2 className="h-2.5 w-2.5" />
