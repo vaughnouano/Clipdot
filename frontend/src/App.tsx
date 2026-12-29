@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Clapperboard, FolderOpen, Moon, PanelLeftOpen, Sparkles, Sun, Trash2 } from "lucide-react";
 import { ClipCard } from "@/components/ClipCard";
 import { ClipdotLogo } from "@/components/ClipdotLogo";
-import { ClipEditorDialog, type ClipEditPayload } from "@/components/ClipEditorDialog";
+import {
+  ClipEditorDialog,
+  type ClipEditPayload,
+  type EditorTab,
+  type ThumbnailGeneratePayload,
+} from "@/components/ClipEditorDialog";
 import { HeroWorkspace } from "@/components/HeroWorkspace";
 import { FACE_CORNER_COORDS, Sidebar, type FaceCornerPreset } from "@/components/Sidebar";
 import { Badge } from "@/components/ui/badge";
@@ -67,6 +72,7 @@ export function App() {
 
   // Clip editor modal & batch delete confirm
   const [editingClip, setEditingClip] = useState<RenderedClip | null>(null);
+  const [editingTab, setEditingTab] = useState<EditorTab>("overlays");
   const [confirmDeleteBatch, setConfirmDeleteBatch] = useState(false);
 
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -301,6 +307,40 @@ export function App() {
         : prev
     );
     return data.clip as RenderedClip;
+  }
+
+  async function handleGenerateThumbnail(
+    clip: RenderedClip,
+    payload: ThumbnailGeneratePayload
+  ): Promise<RenderedClip> {
+    const res = await fetch(
+      `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/thumbnail`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to generate thumbnail (${res.status})`);
+    }
+    const data = await res.json();
+    const updatedClip = data.clip as RenderedClip;
+    setBootstrap((prev) =>
+      prev
+        ? {
+            ...prev,
+            recent_jobs: data.recent_jobs,
+          }
+        : prev
+    );
+    setEditingClip((prev) =>
+      prev && prev.video_slug === updatedClip.video_slug && prev.index === updatedClip.index
+        ? updatedClip
+        : prev
+    );
+    return updatedClip;
   }
 
   async function handleCancelJob() {
@@ -727,7 +767,10 @@ export function App() {
                     key={`${clip.video_slug}_${clip.index}_${clip.filename}`}
                     clip={clip}
                     captionPresets={bootstrap.config.caption_presets}
-                    onEdit={setEditingClip}
+                    onEdit={(c, tab) => {
+                      setEditingTab(tab ?? "overlays");
+                      setEditingClip(c);
+                    }}
                     onDelete={handleDeleteClip}
                     onExport={handleExportClip}
                     disableActions={isRunning}
@@ -770,16 +813,18 @@ export function App() {
         </main>
       </div>
 
-      {/* Interactive Edit Clip Modal (Hook Banner, Caption Studio, Split-Screen, Crop & Trim) */}
+      {/* Interactive Edit Clip Modal (Hook Banner, Caption Studio, Thumbnail Studio, Split-Screen, Crop & Trim) */}
       <ClipEditorDialog
         clip={editingClip}
         videoDuration={activeJobGroup?.video_duration ?? 0}
         captionPresets={bootstrap.config.caption_presets}
+        initialTab={editingTab}
         open={editingClip !== null}
         onOpenChange={(open) => {
           if (!open) setEditingClip(null);
         }}
         onSave={handleSaveClipEdits}
+        onGenerateThumbnail={handleGenerateThumbnail}
       />
     </div>
   );

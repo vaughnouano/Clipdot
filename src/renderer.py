@@ -466,8 +466,9 @@ def extract_preview_frame(
     video_path: Path,
     timestamp_seconds: float,
     output_jpg: Path,
+    scale_width: int | None = None,
 ) -> Path:
-    """Extract a single JPEG preview frame at `timestamp_seconds` for interactive crop framing."""
+    """Extract a single JPEG preview frame at `timestamp_seconds` for interactive crop & thumbnail picking."""
     ffmpeg = _require_ffmpeg()
     if not video_path.exists():
         raise FileNotFoundError(f"Video not found for frame extraction: {video_path}")
@@ -484,11 +485,146 @@ def extract_preview_frame(
         f"{ts:.3f}",
         "-i",
         str(video_path),
-        "-frames:v",
-        "1",
-        "-q:v",
-        "4",
-        str(output_jpg),
     ]
+    if scale_width and scale_width > 0:
+        cmd.extend(["-vf", f"scale={int(scale_width)}:-2"])
+    cmd.extend(
+        [
+            "-frames:v",
+            "1",
+            "-q:v",
+            "4" if not scale_width else "6",
+            str(output_jpg),
+        ]
+    )
     _run_ffmpeg(cmd)
+    return output_jpg
+
+
+def render_clip_thumbnail(
+    source_video: Path,
+    timestamp_seconds: float,
+    output_jpg: Path,
+    ass_path: Path | None = None,
+    layout_mode: str = "fill",
+    crop_zoom: float = 1.0,
+    crop_x: float = 0.0,
+    crop_y: float = 0.0,
+    split_ratio: float = 0.36,
+    face_x: float = 0.78,
+    face_y: float = -0.75,
+    face_zoom: float = 2.4,
+    game_x: float = 0.0,
+    game_y: float = 0.0,
+    game_zoom: float = 1.1,
+    enhance_vibrancy: bool = True,
+) -> Path:
+    """
+    Generate a crisp single-frame 1080x1920 (or native 16:9 for uncropped) JPEG thumbnail
+    at `timestamp_seconds` matching the clip's exact framing + optional styled headline overlay.
+    """
+    ffmpeg = _require_ffmpeg()
+    if not source_video.exists():
+        raise FileNotFoundError(f"Source video not found for thumbnail generation: {source_video}")
+
+    output_jpg = output_jpg.resolve()
+    output_jpg.parent.mkdir(parents=True, exist_ok=True)
+    source_abs = source_video.resolve()
+    ts = max(0.0, float(timestamp_seconds))
+    mode = (layout_mode or "fill").strip().lower()
+
+    work_dir: Path | None = None
+    ass_filter: str | None = None
+    if ass_path and ass_path.exists() and ass_path.stat().st_size > 0:
+        ass_abs = ass_path.resolve()
+        work_dir = ass_abs.parent
+        ass_filter = f"ass={ass_abs.name}"
+
+    pop_filter = "eq=contrast=1.08:saturation=1.18:brightness=0.02" if enhance_vibrancy else None
+    tail_parts = [p for p in (pop_filter, ass_filter) if p]
+    tail_chain = ("," + ",".join(tail_parts)) if tail_parts else ""
+
+    vf_filter: str | None = None
+    filter_complex: str | None = None
+
+    if mode == "uncropped":
+        vf_parts = [p for p in (pop_filter, ass_filter) if p]
+        vf_filter = ",".join(vf_parts) if vf_parts else None
+    elif mode == "split":
+        ratio = max(0.24, min(0.56, float(split_ratio)))
+        top_h = max(320, int(round((OUTPUT_HEIGHT * ratio) / 2.0)) * 2)
+        bot_h = OUTPUT_HEIGHT - top_h
+        top_chain = _pane_crop_expr(OUTPUT_WIDTH, top_h, face_zoom, face_x, face_y)
+        bot_chain = _pane_crop_expr(OUTPUT_WIDTH, bot_h, game_zoom, game_x, game_y)
+        filter_complex = (
+            f"[0:v]split=2[facesrc][gamesrc];"
+            f"[facesrc]{top_chain}[top];"
+            f"[gamesrc]{bot_chain}[bot];"
+            f"[top][bot]vstack=inputs=2,setsar=1{tail_chain}[outv]"
+        )
+    else:
+        zoom = max(0.55, min(2.2, float(crop_zoom)))
+        if mode == "wide" and zoom >= 0.995:
+            zoom = 0.58
+        pan_x = max(-1.0, min(1.0, float(crop_x)))
+        pan_y = max(-1.0, min(1.0, float(crop_y)))
+        x_factor = 0.5 + 0.5 * pan_x
+        y_factor = 0.5 + 0.5 * pan_y
+        use_blur_backdrop = mode == "wide" or zoom < 0.995
+
+        if not use_blur_backdrop:
+            crop_w = f"min(iw,ih*9/16)/{zoom:.4f}"
+            crop_h = f"min(ih,iw*16/9)/{zoom:.4f}"
+            crop_expr = (
+                f"crop='{crop_w}':'{crop_h}':"
+                f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':"
+                f"'max(0,min(ih-out_h,(ih-out_h)*{y_factor:.4f}))'"
+            )
+            vf_parts = [crop_expr, f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos", "setsar=1"]
+            if pop_filter:
+                vf_parts.append(pop_filter)
+            if ass_filter:
+                vf_parts.append(ass_filter)
+            vf_filter = ",".join(vf_parts)
+        else:
+            fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
+            fg_crop = (
+                f"crop='{fg_w}':ih:"
+                f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
+                f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
+            )
+            bg_chain = (
+                f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
+                f"scale=180:320:flags=fast_bilinear,"
+                f"gblur=sigma=5,"
+                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,"
+                f"eq=brightness=-0.08"
+            )
+            overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
+            filter_complex = (
+                f"[0:v]split=2[bgsrc][fgsrc];"
+                f"[bgsrc]{bg_chain}[bg];"
+                f"[fgsrc]{fg_crop}[fg];"
+                f"[bg][fg]overlay=(W-w)/2:'{overlay_y}',setsar=1{tail_chain}[outv]"
+            )
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{ts:.3f}",
+        "-i",
+        str(source_abs),
+    ]
+    if filter_complex:
+        cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]"])
+    elif vf_filter:
+        cmd.extend(["-vf", vf_filter])
+    cmd.extend(["-frames:v", "1", "-q:v", "2", str(output_jpg)])
+
+    _run_ffmpeg(cmd, cwd=work_dir)
+    logger.info("Generated %s thumbnail: %s (t=%.2fs)", mode, output_jpg.name, ts)
     return output_jpg

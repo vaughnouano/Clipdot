@@ -45,6 +45,12 @@ PRO_FEATURES: dict[str, ProFeatureSpec] = {
         version="v1",
         description="AI-generated top hook titles, instant non-destructive caption style switching, and live repositioning.",
     ),
+    "pro_thumbnail_studio": ProFeatureSpec(
+        key="pro_thumbnail_studio",
+        name="Thumbnail Studio & Frame Picker",
+        version="v1",
+        description="Pick any exact video frame via filmstrip scrubber and generate styled 1080x1920 cover thumbnails.",
+    ),
     "pro_local_video_upload": ProFeatureSpec(
         key="pro_local_video_upload",
         name="Local Video Upload",

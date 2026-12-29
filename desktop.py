@@ -206,6 +206,44 @@ class DesktopBridge:
         except Exception as exc:
             return {"saved": False, "error": str(exc)}
 
+    def save_thumbnail(self, video_slug: str, filename: str) -> dict[str, Any]:
+        """Open a native Windows Save As dialog and copy the generated JPEG thumbnail."""
+        import webview
+
+        src = self._resolve_clip(video_slug, filename)
+        if src is None:
+            return {"saved": False, "error": "Thumbnail file not found on disk."}
+
+        downloads_dir = Path.home() / "Downloads"
+        initial_dir = str(downloads_dir if downloads_dir.exists() else Path.home())
+
+        if self._window is None:
+            return {"saved": False, "error": "Desktop window is not ready."}
+
+        result = self._window.create_file_dialog(
+            webview.FileDialog.SAVE,
+            directory=initial_dir,
+            save_filename=src.name,
+            file_types=("JPEG Image (*.jpg)", "All files (*.*)"),
+        )
+        if not result:
+            return {"saved": False, "cancelled": True}
+
+        dest_raw = result[0] if isinstance(result, (list, tuple)) else str(result)
+        if not dest_raw:
+            return {"saved": False, "cancelled": True}
+
+        dest = Path(dest_raw)
+        if dest.suffix.lower() not in (".jpg", ".jpeg"):
+            dest = dest.with_suffix(".jpg")
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            return {"saved": True, "path": str(dest)}
+        except Exception as exc:
+            return {"saved": False, "error": str(exc)}
+
     def reveal_clip(self, video_slug: str, filename: str) -> dict[str, Any]:
         """Open Windows Explorer with the clip MP4 highlighted."""
         src = self._resolve_clip(video_slug, filename)

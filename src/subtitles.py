@@ -240,7 +240,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if hook_enabled and cleaned_hook:
         max_word_end = words[-1].end if words else 0.0
         banner_end = max(float(clip_duration or 0.0), max_word_end + 1.0, 60.0)
-        clamped_hook_y = max(0.06, min(0.45, float(hook_y)))
+        clamped_hook_y = max(0.06, min(0.88, float(hook_y)))
         hook_y_px = int(round(clamped_hook_y * play_res_y))
         wrapped_hook = _wrap_hook_lines(cleaned_hook, max_chars=24)
         if wrapped_hook:

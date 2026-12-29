@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Clock, Crop, Download, Layers, Loader2, Pencil, Star, Trash2, X, Zap } from "lucide-react";
+import { Check, Clock, Crop, Download, Image as ImageIcon, Layers, Loader2, Pencil, Star, Trash2, X, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,6 +18,10 @@ declare global {
           videoSlug: string,
           filename: string
         ) => Promise<{ saved: boolean; path?: string; cancelled?: boolean; error?: string }>;
+        save_thumbnail?: (
+          videoSlug: string,
+          filename: string
+        ) => Promise<{ saved: boolean; path?: string; cancelled?: boolean; error?: string }>;
         reveal_clip?: (
           videoSlug: string,
           filename: string
@@ -31,7 +35,7 @@ declare global {
 interface ClipCardProps {
   clip: RenderedClip;
   captionPresets: CaptionPresetInfo[];
-  onEdit: (clip: RenderedClip) => void;
+  onEdit: (clip: RenderedClip, initialTab?: "overlays" | "framing" | "thumbnail" | "details") => void;
   onDelete: (clip: RenderedClip) => Promise<void>;
   onExport: (clip: RenderedClip) => Promise<RenderedClip>;
   disableActions?: boolean;
@@ -339,6 +343,7 @@ export function ClipCard({
           <video
             key={clip.media_url}
             src={clip.media_url}
+            poster={clip.thumbnail_url ?? undefined}
             controls
             playsInline
             preload="metadata"
@@ -480,13 +485,32 @@ export function ClipCard({
                 size={isUncropped ? "sm" : "icon"}
                 variant="outline"
                 className={isUncropped ? "h-8 px-2.5 text-[11px] rounded-xl" : "h-8 w-8 rounded-xl"}
-                onClick={() => onEdit(clip)}
+                onClick={() => onEdit(clip, "overlays")}
                 disabled={disableActions || bakingExport}
                 title="Edit hook banner, caption style/position, layout, and crop"
                 aria-label={`Edit ${clip.clip_title}`}
               >
                 <Pencil className="h-3.5 w-3.5" />
                 {isUncropped && <span>Crop</span>}
+              </Button>
+              <Button
+                type="button"
+                size="icon"
+                variant="outline"
+                className="relative h-8 w-8 rounded-xl"
+                onClick={() => onEdit(clip, "thumbnail")}
+                disabled={disableActions || bakingExport}
+                title={
+                  clip.thumbnail_filename
+                    ? `Thumbnail ready (${clip.thumbnail_filename}) — click to edit or download JPG`
+                    : "Create cover thumbnail or pick frame from clip"
+                }
+                aria-label={`Thumbnail for ${clip.clip_title}`}
+              >
+                <ImageIcon className="h-3.5 w-3.5" />
+                {clip.thumbnail_url && (
+                  <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                )}
               </Button>
               <Button
                 type="button"
