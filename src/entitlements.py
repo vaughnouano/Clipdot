@@ -39,6 +39,12 @@ PRO_FEATURES: dict[str, ProFeatureSpec] = {
         version="v1",
         description="Premade video scenario presets, custom AI clipping instructions, and interactive prompting guide.",
     ),
+    "pro_hook_and_caption_studio": ProFeatureSpec(
+        key="pro_hook_and_caption_studio",
+        name="AI Top Hook Banner & Live Caption Studio",
+        version="v1",
+        description="AI-generated top hook titles, instant non-destructive caption style switching, and live repositioning.",
+    ),
     "pro_local_video_upload": ProFeatureSpec(
         key="pro_local_video_upload",
         name="Local Video Upload",

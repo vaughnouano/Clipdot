@@ -1,8 +1,14 @@
-import { useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Clock, Crop, Download, Layers, Loader2, Pencil, Star, Trash2, X, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { RenderedClip } from "@/types";
+import {
+  findActiveCaptionState,
+  getHookBannerStyle,
+  groupWordsIntoChunks,
+  resolveCaptionPreset,
+} from "@/lib/overlays";
+import type { CaptionPresetInfo, RenderedClip, WordCue } from "@/types";
 
 declare global {
   interface Window {
@@ -24,13 +30,21 @@ declare global {
 
 interface ClipCardProps {
   clip: RenderedClip;
+  captionPresets: CaptionPresetInfo[];
   onEdit: (clip: RenderedClip) => void;
   onDelete: (clip: RenderedClip) => Promise<void>;
   onExport: (clip: RenderedClip) => Promise<RenderedClip>;
   disableActions?: boolean;
 }
 
-export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = false }: ClipCardProps) {
+export function ClipCard({
+  clip,
+  captionPresets,
+  onEdit,
+  onDelete,
+  onExport,
+  disableActions = false,
+}: ClipCardProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
@@ -38,13 +52,62 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
   const [savedFlash, setSavedFlash] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
-  // Secondary video refs kept in sync for real-time Wide Blur / Split Screen previews
+  // Live synced word-caption state for instant zero-render preview
+  const [words, setWords] = useState<WordCue[]>([]);
+  const [playTime, setPlayTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const auxVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const durationSecs = Math.max(0, Math.round(clip.end_seconds - clip.start_seconds));
   const mode = clip.layout_mode || "fill";
   const isUncropped = mode === "uncropped";
   const isLivePreview = Boolean(clip.render_dirty && clip.raw_video_url);
+
+  // Load saved Whisper words only when rendering live non-destructive preview
+  useEffect(() => {
+    if (!isLivePreview || !clip.words_url || !clip.caption_enabled) {
+      setWords([]);
+      return;
+    }
+    let cancelled = false;
+    fetch(clip.words_url)
+      .then((res) => (res.ok ? res.json() : { words: [] }))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data.words)) {
+          setWords(data.words);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isLivePreview, clip.words_url, clip.caption_enabled]);
+
+  // Smooth animation-frame clock while playing live preview so active-word highlight stays razor-sharp
+  useEffect(() => {
+    if (!isLivePreview || !isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (mainVideoRef.current) {
+        setPlayTime(mainVideoRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isLivePreview, isPlaying]);
+
+  const captionChunks = useMemo(() => groupWordsIntoChunks(words), [words]);
+  const activeCaption = useMemo(
+    () => (isLivePreview && clip.caption_enabled ? findActiveCaptionState(captionChunks, playTime) : null),
+    [isLivePreview, clip.caption_enabled, captionChunks, playTime]
+  );
+
+  const activeCaptionStyle = resolveCaptionPreset(captionPresets, clip.caption_preset);
+  const hookVisual = getHookBannerStyle(clip.hook_style || "pill", clip.hook_scale ?? 1.0, 12.5);
+
   const hasCustomCrop =
     mode !== "fill" ||
     Math.abs((clip.crop_zoom ?? 1) - 1) > 0.01 ||
@@ -68,8 +131,11 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
   const gamePosY = `${Math.round((0.5 + 0.5 * (clip.game_y ?? 0)) * 100)}%`;
   const splitPct = Math.round((clip.split_ratio ?? 0.36) * 100);
   const wideScale = Math.min(0.95, Math.max(0.55, clip.crop_zoom ?? 0.58));
+  const liveCapFontPx = Math.round(14.5 * (clip.caption_scale ?? 1.0) * 10) / 10;
 
   function syncAuxPlay(mainEl: HTMLVideoElement) {
+    setIsPlaying(true);
+    setPlayTime(mainEl.currentTime);
     const aux = auxVideoRef.current;
     if (!aux) return;
     if (Math.abs(aux.currentTime - mainEl.currentTime) > 0.15) {
@@ -80,10 +146,12 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
   }
 
   function syncAuxPause() {
+    setIsPlaying(false);
     auxVideoRef.current?.pause();
   }
 
   function syncAuxSeek(mainEl: HTMLVideoElement) {
+    setPlayTime(mainEl.currentTime);
     const aux = auxVideoRef.current;
     if (!aux) return;
     aux.currentTime = mainEl.currentTime;
@@ -110,7 +178,7 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
     setExportError(null);
     let readyClip = clip;
 
-    // If framing was edited non-destructively, bake final MP4 cleanly on demand before saving
+    // If framing, hook banner, or captions were edited non-destructively, bake final MP4 on demand before saving
     if (clip.render_dirty) {
       setBakingExport(true);
       try {
@@ -182,6 +250,7 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
                 className="relative w-full overflow-hidden"
               >
                 <video
+                  ref={mainVideoRef}
                   src={clip.raw_video_url}
                   controls
                   playsInline
@@ -189,6 +258,7 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
                   onPlay={(e) => syncAuxPlay(e.currentTarget)}
                   onPause={syncAuxPause}
                   onSeeked={(e) => syncAuxSeek(e.currentTarget)}
+                  onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
                   onRateChange={(e) => syncAuxPlay(e.currentTarget)}
                   style={{
                     objectPosition: `${gamePosX} ${gamePosY}`,
@@ -213,6 +283,7 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
               {/* Centered widescreen foreground */}
               <div className="relative z-10 h-full w-full flex items-center justify-center">
                 <video
+                  ref={mainVideoRef}
                   src={clip.raw_video_url}
                   controls
                   playsInline
@@ -220,6 +291,7 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
                   onPlay={(e) => syncAuxPlay(e.currentTarget)}
                   onPause={syncAuxPause}
                   onSeeked={(e) => syncAuxSeek(e.currentTarget)}
+                  onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
                   onRateChange={(e) => syncAuxPlay(e.currentTarget)}
                   style={{
                     height: `${Math.round(wideScale * 88)}%`,
@@ -232,6 +304,7 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
             </div>
           ) : mode === "uncropped" ? (
             <video
+              ref={mainVideoRef}
               key={`raw_${clip.raw_video_url}`}
               src={clip.raw_video_url}
               controls
@@ -241,11 +314,19 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
             />
           ) : (
             <video
+              ref={mainVideoRef}
               key={`fill_${clip.raw_video_url}`}
               src={clip.raw_video_url}
               controls
               playsInline
               preload="metadata"
+              onPlay={(e) => {
+                setIsPlaying(true);
+                setPlayTime(e.currentTarget.currentTime);
+              }}
+              onPause={() => setIsPlaying(false)}
+              onSeeked={(e) => setPlayTime(e.currentTarget.currentTime)}
+              onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
               style={{
                 objectPosition: `${objPosX} ${objPosY}`,
                 transform: `scale(${Math.max(1, clip.crop_zoom ?? 1)})`,
@@ -263,6 +344,54 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
             preload="metadata"
             className="h-full w-full object-cover"
           />
+        )}
+
+        {/* LIVE TOP HOOK BANNER OVERLAY (instant zero-render preview) */}
+        {isLivePreview && !isUncropped && clip.hook_enabled && clip.hook_text?.trim() && (
+          <div
+            style={{ top: `${Math.round((clip.hook_y ?? 0.14) * 100)}%` }}
+            className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
+          >
+            <div className={`max-w-[92%] ${hookVisual.className}`} style={hookVisual.inlineStyle}>
+              {clip.hook_text.trim()}
+            </div>
+          </div>
+        )}
+
+        {/* LIVE WORD-BY-WORD SYNCED CAPTIONS OVERLAY (instant zero-render preview) */}
+        {isLivePreview && !isUncropped && clip.caption_enabled && activeCaption && (
+          <div
+            style={{ top: `${Math.round((clip.caption_position_y ?? 0.78) * 100)}%` }}
+            className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
+          >
+            <div
+              className="flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-1"
+              style={{
+                fontSize: `${liveCapFontPx}px`,
+                textShadow:
+                  "0 2px 6px rgba(0,0,0,0.92), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
+              }}
+            >
+              {activeCaption.chunk.words.map((w, wi) => {
+                const text = activeCaptionStyle.uppercase ? w.word.toUpperCase() : w.word;
+                const isWordActive =
+                  activeCaptionStyle.active_word_highlight && wi === activeCaption.activeWordIndex;
+                return (
+                  <span
+                    key={`${w.start}_${wi}`}
+                    style={{
+                      color: isWordActive
+                        ? activeCaptionStyle.highlight_color_hex
+                        : activeCaptionStyle.primary_color_hex,
+                      transform: isWordActive ? "scale(1.07)" : undefined,
+                    }}
+                  >
+                    {text}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
         )}
 
         {/* Floating frosted glass pills over top edge */}
@@ -353,7 +482,7 @@ export function ClipCard({ clip, onEdit, onDelete, onExport, disableActions = fa
                 className={isUncropped ? "h-8 px-2.5 text-[11px] rounded-xl" : "h-8 w-8 rounded-xl"}
                 onClick={() => onEdit(clip)}
                 disabled={disableActions || bakingExport}
-                title="Edit title, description, duration, layout, and crop"
+                title="Edit hook banner, caption style/position, layout, and crop"
                 aria-label={`Edit ${clip.clip_title}`}
               >
                 <Pencil className="h-3.5 w-3.5" />

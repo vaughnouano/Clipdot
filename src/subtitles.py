@@ -1,13 +1,18 @@
-"""Stage 5: Convert word-level timestamps into styled TikTok/Reels .ass subtitles."""
+"""Stage 5: Convert word-level timestamps & optional top hook banner into styled .ass subtitles."""
 
 from __future__ import annotations
 
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
 from src.config import (
     CAPTION_PRESETS,
     DEFAULT_CAPTION_PRESET,
+    DEFAULT_CAPTION_SCALE,
+    DEFAULT_HOOK_SCALE,
+    DEFAULT_HOOK_STYLE,
+    DEFAULT_HOOK_Y,
     OUTPUT_HEIGHT,
     OUTPUT_WIDTH,
     CaptionStylePreset,
@@ -65,6 +70,15 @@ def escape_ass_text(text: str) -> str:
     )
 
 
+def _wrap_hook_lines(text: str, max_chars: int = 24) -> str:
+    """Wrap a top hook banner into 1-3 balanced lines joined by ASS line break `\\N`."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return ""
+    lines = textwrap.wrap(cleaned, width=max_chars, break_long_words=False, break_on_hyphens=False)
+    return r"\N".join(escape_ass_text(line) for line in lines[:3])
+
+
 def group_words_into_chunks(
     words: list[WordTimestamp],
     max_words: int = 3,
@@ -114,19 +128,93 @@ def group_words_into_chunks(
     return chunks
 
 
+def _build_hook_style_line(font_name: str, hook_style: str, hook_scale: float) -> str:
+    """Build the ASS `[V4+ Styles]` definition for the persistent Top Hook Banner."""
+    mode = (hook_style or DEFAULT_HOOK_STYLE).strip().lower()
+    scale = max(0.65, min(1.55, float(hook_scale)))
+    font_size = max(32, int(round(56 * scale)))
+
+    if mode == "dark":
+        # Dark charcoal opaque pill box with warm parchment text
+        primary = hex_to_ass_color("#FAF6E9", alpha=0)
+        box_fill = hex_to_ass_color("#181715", alpha=24)
+        back = hex_to_ass_color("#000000", alpha=128)
+        border_style = 3
+        outline = round(18.0 * scale, 1)
+        shadow = 0.0
+    elif mode == "highlight":
+        # High-contrast bright yellow bar with bold dark text
+        primary = hex_to_ass_color("#141414", alpha=0)
+        box_fill = hex_to_ass_color("#FFE500", alpha=0)
+        back = hex_to_ass_color("#000000", alpha=140)
+        border_style = 3
+        outline = round(16.0 * scale, 1)
+        shadow = 0.0
+    elif mode == "bold":
+        # Clean floating bold white viral headline with thick crisp black outline & shadow
+        primary = hex_to_ass_color("#FFFFFF", alpha=0)
+        box_fill = hex_to_ass_color("#000000", alpha=0)
+        back = hex_to_ass_color("#000000", alpha=96)
+        border_style = 1
+        outline = round(6.5 * scale, 1)
+        shadow = round(3.0 * scale, 1)
+    else:
+        # Default "pill": crisp warm white opaque box with dark charcoal bold text
+        primary = hex_to_ass_color("#181715", alpha=0)
+        box_fill = hex_to_ass_color("#FFFDF6", alpha=14)
+        back = hex_to_ass_color("#000000", alpha=120)
+        border_style = 3
+        outline = round(18.0 * scale, 1)
+        shadow = 0.0
+
+    return (
+        f"Style: Hook,{font_name},{font_size},{primary},{primary},{box_fill},{back},"
+        f"-1,0,0,0,100,100,0,0,{border_style},{outline:.1f},{shadow:.1f},5,70,70,80,1"
+    )
+
+
 def build_ass_content(
     words: list[WordTimestamp],
     preset: CaptionStylePreset | None = None,
     play_res_x: int = OUTPUT_WIDTH,
     play_res_y: int = OUTPUT_HEIGHT,
+    caption_enabled: bool = True,
+    caption_position_y: float | None = None,
+    caption_scale: float = DEFAULT_CAPTION_SCALE,
+    hook_enabled: bool = False,
+    hook_text: str = "",
+    hook_style: str = DEFAULT_HOOK_STYLE,
+    hook_y: float = DEFAULT_HOOK_Y,
+    hook_scale: float = DEFAULT_HOOK_SCALE,
+    clip_duration: float | None = None,
 ) -> str:
-    """Generate complete Advanced SubStation Alpha (.ass) subtitle text for 1080x1920 video."""
+    """
+    Generate complete Advanced SubStation Alpha (.ass) subtitle text for 1080x1920 video.
+
+    Supports both dynamic word-by-word captions (with custom vertical position & scale)
+    and an optional persistent AI Top Hook Banner rendered in the same single FFmpeg pass.
+    """
     style = preset or CAPTION_PRESETS[DEFAULT_CAPTION_PRESET]
+    cap_scale = max(0.65, min(1.55, float(caption_scale)))
+    font_size = max(28, int(round(style.font_size * cap_scale)))
+    outline_w = round(style.outline_width * cap_scale, 1)
+    shadow_d = round(style.shadow_depth * cap_scale, 1)
 
     primary_ass = hex_to_ass_color(style.primary_color_hex, alpha=0)
     highlight_ass = hex_to_ass_color(style.highlight_color_hex, alpha=0)
     outline_ass = hex_to_ass_color(style.outline_color_hex, alpha=0)
     shadow_ass = hex_to_ass_color(style.shadow_color_hex, alpha=96)
+
+    # Exact center-aligned positioning when caption_position_y is specified (matches React preview 1:1)
+    use_custom_pos = caption_position_y is not None
+    cap_alignment = 5 if use_custom_pos else 2
+    cap_pos_tag = ""
+    if use_custom_pos:
+        clamped_y = max(0.12, min(0.92, float(caption_position_y)))
+        cap_y_px = int(round(clamped_y * play_res_y))
+        cap_pos_tag = f"{{\\an5\\pos({play_res_x // 2},{cap_y_px})}}"
+
+    hook_style_line = _build_hook_style_line(style.font_name, hook_style, hook_scale)
 
     header = f"""[Script Info]
 Title: Clipdot Auto-Captions
@@ -138,65 +226,82 @@ PlayResY: {play_res_y}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{style.font_name},{style.font_size},{primary_ass},{highlight_ass},{outline_ass},{shadow_ass},-1,0,0,0,100,100,0,0,1,{style.outline_width:.1f},{style.shadow_depth:.1f},2,{style.margin_lr},{style.margin_lr},{style.margin_v},1
+Style: Default,{style.font_name},{font_size},{primary_ass},{highlight_ass},{outline_ass},{shadow_ass},-1,0,0,0,100,100,0,0,1,{outline_w:.1f},{shadow_d:.1f},{cap_alignment},{style.margin_lr},{style.margin_lr},{style.margin_v},1
+{hook_style_line}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
-    chunks = group_words_into_chunks(
-        words=words,
-        max_words=style.max_words_per_chunk,
-        max_chars=style.max_chars_per_chunk,
-    )
-
     events: list[str] = []
-    for chunk_idx, chunk in enumerate(chunks):
-        next_chunk_start = chunks[chunk_idx + 1].start if chunk_idx + 1 < len(chunks) else None
-        display_tokens = [
-            escape_ass_text(w.word.upper() if style.uppercase else w.word) for w in chunk.words
-        ]
 
-        if not style.active_word_highlight or len(chunk.words) == 0:
-            start_t = chunk.start
-            end_t = max(start_t + 0.08, chunk.end)
-            if next_chunk_start is not None and end_t > next_chunk_start:
-                end_t = max(start_t + 0.04, next_chunk_start)
-            text_line = " ".join(display_tokens)
+    # Optional persistent Top Hook Banner (Layer 1 so it sits cleanly above any video/caption layer)
+    cleaned_hook = (hook_text or "").strip()
+    if hook_enabled and cleaned_hook:
+        max_word_end = words[-1].end if words else 0.0
+        banner_end = max(float(clip_duration or 0.0), max_word_end + 1.0, 60.0)
+        clamped_hook_y = max(0.06, min(0.45, float(hook_y)))
+        hook_y_px = int(round(clamped_hook_y * play_res_y))
+        wrapped_hook = _wrap_hook_lines(cleaned_hook, max_chars=24)
+        if wrapped_hook:
             events.append(
-                f"Dialogue: 0,{format_ass_time(start_t)},{format_ass_time(end_t)},Default,,0,0,0,,{text_line}"
+                f"Dialogue: 1,{format_ass_time(0.0)},{format_ass_time(banner_end)},"
+                f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
             )
-            continue
 
-        # Emit one non-overlapping Dialogue event per active word in the chunk
-        # so the spoken word highlights cleanly without flicker between words.
-        for word_idx, w in enumerate(chunk.words):
-            w_start = w.start
-            if word_idx + 1 < len(chunk.words):
-                # Bridge tiny inter-word silence cleanly until the next word begins
-                next_word_start = chunk.words[word_idx + 1].start
-                w_end = max(w.end, next_word_start)
-            else:
-                w_end = max(w.end, w_start + 0.12)
-                if next_chunk_start is not None and w_end > next_chunk_start:
-                    w_end = max(w_start + 0.04, next_chunk_start)
+    if caption_enabled and words:
+        chunks = group_words_into_chunks(
+            words=words,
+            max_words=style.max_words_per_chunk,
+            max_chars=style.max_chars_per_chunk,
+        )
 
-            if w_end <= w_start:
-                w_end = w_start + 0.04
+        for chunk_idx, chunk in enumerate(chunks):
+            next_chunk_start = chunks[chunk_idx + 1].start if chunk_idx + 1 < len(chunks) else None
+            display_tokens = [
+                escape_ass_text(w.word.upper() if style.uppercase else w.word) for w in chunk.words
+            ]
 
-            styled_parts: list[str] = []
-            for idx, tok in enumerate(display_tokens):
-                if idx == word_idx:
-                    styled_parts.append(
-                        f"{{\\c{highlight_ass}\\fscx106\\fscy106}}{tok}{{\\c{primary_ass}\\fscx100\\fscy100}}"
-                    )
+            if not style.active_word_highlight or len(chunk.words) == 0:
+                start_t = chunk.start
+                end_t = max(start_t + 0.08, chunk.end)
+                if next_chunk_start is not None and end_t > next_chunk_start:
+                    end_t = max(start_t + 0.04, next_chunk_start)
+                text_line = " ".join(display_tokens)
+                events.append(
+                    f"Dialogue: 0,{format_ass_time(start_t)},{format_ass_time(end_t)},"
+                    f"Default,,0,0,0,,{cap_pos_tag}{text_line}"
+                )
+                continue
+
+            # Emit one non-overlapping Dialogue event per active word in the chunk
+            for word_idx, w in enumerate(chunk.words):
+                w_start = w.start
+                if word_idx + 1 < len(chunk.words):
+                    next_word_start = chunk.words[word_idx + 1].start
+                    w_end = max(w.end, next_word_start)
                 else:
-                    styled_parts.append(tok)
+                    w_end = max(w.end, w_start + 0.12)
+                    if next_chunk_start is not None and w_end > next_chunk_start:
+                        w_end = max(w_start + 0.04, next_chunk_start)
 
-            line_text = " ".join(styled_parts)
-            events.append(
-                f"Dialogue: 0,{format_ass_time(w_start)},{format_ass_time(w_end)},Default,,0,0,0,,{line_text}"
-            )
+                if w_end <= w_start:
+                    w_end = w_start + 0.04
+
+                styled_parts: list[str] = []
+                for idx, tok in enumerate(display_tokens):
+                    if idx == word_idx:
+                        styled_parts.append(
+                            f"{{\\c{highlight_ass}\\fscx106\\fscy106}}{tok}{{\\c{primary_ass}\\fscx100\\fscy100}}"
+                        )
+                    else:
+                        styled_parts.append(tok)
+
+                line_text = " ".join(styled_parts)
+                events.append(
+                    f"Dialogue: 0,{format_ass_time(w_start)},{format_ass_time(w_end)},"
+                    f"Default,,0,0,0,,{cap_pos_tag}{line_text}"
+                )
 
     return header + "\n".join(events) + "\n"
 
@@ -205,10 +310,31 @@ def generate_ass_file(
     words: list[WordTimestamp],
     output_path: Path,
     preset_name: str = DEFAULT_CAPTION_PRESET,
+    caption_enabled: bool = True,
+    caption_position_y: float | None = None,
+    caption_scale: float = DEFAULT_CAPTION_SCALE,
+    hook_enabled: bool = False,
+    hook_text: str = "",
+    hook_style: str = DEFAULT_HOOK_STYLE,
+    hook_y: float = DEFAULT_HOOK_Y,
+    hook_scale: float = DEFAULT_HOOK_SCALE,
+    clip_duration: float | None = None,
 ) -> Path:
-    """Write a styled .ass subtitle file to `output_path` and return its Path."""
+    """Write a styled .ass subtitle file (word captions + optional top hook banner) and return its Path."""
     preset = CAPTION_PRESETS.get(preset_name, CAPTION_PRESETS[DEFAULT_CAPTION_PRESET])
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    ass_text = build_ass_content(words=words, preset=preset)
+    ass_text = build_ass_content(
+        words=words,
+        preset=preset,
+        caption_enabled=caption_enabled,
+        caption_position_y=caption_position_y,
+        caption_scale=caption_scale,
+        hook_enabled=hook_enabled,
+        hook_text=hook_text,
+        hook_style=hook_style,
+        hook_y=hook_y,
+        hook_scale=hook_scale,
+        clip_duration=clip_duration,
+    )
     output_path.write_text(ass_text, encoding="utf-8")
     return output_path

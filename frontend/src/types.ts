@@ -47,7 +47,14 @@ export interface EntitlementsInfo {
 
 export type AiProvider = "ollama" | "offline" | "gemini";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
+export type HookStyle = "pill" | "dark" | "highlight" | "bold";
 export type ThemeMode = "light" | "dark";
+
+export interface WordCue {
+  word: string;
+  start: number;
+  end: number;
+}
 
 export interface OllamaStatus {
   available: boolean;
@@ -122,9 +129,19 @@ export interface RenderedClip {
   game_x: number;
   game_y: number;
   game_zoom: number;
+  hook_enabled: boolean;
+  hook_text: string;
+  hook_style: HookStyle;
+  hook_y: number;
+  hook_scale: number;
+  caption_enabled: boolean;
+  caption_preset: string;
+  caption_position_y: number;
+  caption_scale: number;
   has_raw_workspace: boolean;
   render_dirty?: boolean;
   raw_video_url?: string | null;
+  words_url?: string | null;
 }
 
 export interface ClipJobGroup {
