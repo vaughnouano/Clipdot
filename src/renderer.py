@@ -81,6 +81,60 @@ def probe_video(video_path: Path) -> MediaProbeInfo:
     )
 
 
+def probe_audio_duration(audio_path: Path) -> float:
+    """Inspect an audio file (MP3, WAV, M4A, AAC, OGG, FLAC, WebM) and return its duration in seconds."""
+    hw = detect_hardware()
+    ffprobe = hw.ffprobe_path
+    if not ffprobe:
+        raise RuntimeError(FFMPEG_INSTALL_HINT)
+    cmd = [
+        ffprobe,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(audio_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe failed on audio {audio_path.name}: {proc.stderr.strip()}")
+    try:
+        return max(0.2, float(proc.stdout.strip() or "0"))
+    except ValueError as exc:
+        raise RuntimeError(f"Could not read duration of audio file {audio_path.name}") from exc
+
+
+FULL_16_9_FIT_ZOOM = 0.3164  # (9/16) / (16/9) = 81/256 -> exact full 16:9 width fit on 9:16
+
+
+def _build_wide_fg_crop(zoom: float, x_factor: float) -> str:
+    """Build foreground crop+scale filter for Wide Blur with unrestricted zoom-out (0.15x..0.995x).
+
+    - At zoom == 0.3164, a 16:9 video fills 1080x608 with ZERO side cropping.
+    - Below 0.3164 (down to 0.15x), the full 16:9 frame zooms out further as a centered floating card.
+    """
+    z = max(0.15, min(0.995, float(zoom)))
+    fg_w = f"min(iw,(ih*9/16)/{z:.4f})"
+    if z < FULL_16_9_FIT_ZOOM:
+        target_w = max(240, min(OUTPUT_WIDTH, int(round((OUTPUT_WIDTH * (z / FULL_16_9_FIT_ZOOM)) / 2.0)) * 2))
+    else:
+        target_w = OUTPUT_WIDTH
+    return (
+        f"crop='{fg_w}':ih:"
+        f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
+        f"scale={target_w}:-2:flags=lanczos"
+    )
+
+
 def _run_ffmpeg(
     cmd: list[str],
     cwd: Path | None = None,
@@ -258,6 +312,7 @@ def render_vertical_clip(
     game_x: float = 0.0,
     game_y: float = 0.0,
     game_zoom: float = 1.1,
+    audio_tracks: list[AudioTrackSpec] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[Path, str]:
     """
@@ -330,7 +385,7 @@ def render_vertical_clip(
             f"[top][bot]vstack=inputs=2,setsar=1{post_chain}[outv]"
         )
     else:
-        zoom = max(0.55, min(2.2, float(crop_zoom)))
+        zoom = max(0.15, min(2.2, float(crop_zoom)))
         if mode == "wide" and zoom >= 0.995:
             zoom = 0.58
         pan_x = max(-1.0, min(1.0, float(crop_x)))
@@ -356,12 +411,7 @@ def render_vertical_clip(
                 vf_parts.append(ass_filter)
             vf_filter = ",".join(vf_parts)
         else:
-            fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
-            fg_crop = (
-                f"crop='{fg_w}':ih:"
-                f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
-                f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
-            )
+            fg_crop = _build_wide_fg_crop(zoom, x_factor)
             bg_chain = (
                 f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
                 f"scale=180:320:flags=fast_bilinear,"
@@ -378,6 +428,40 @@ def render_vertical_clip(
                 f"[bg][fg]overlay=(W-w)/2:'{overlay_y}'{post_chain}[outv]"
             )
 
+    active_music = [t for t in (audio_tracks or []) if not t.muted and t.path.exists()]
+    music_input_args: list[str] = []
+    audio_map_label = "0:a?"
+    if active_music:
+        fc_parts: list[str] = []
+        if filter_complex:
+            fc_parts.append(filter_complex)
+        elif vf_filter:
+            fc_parts.append(f"[0:v]{vf_filter}[outv]")
+            vf_filter = None
+        else:
+            fc_parts.append("[0:v]null[outv]")
+
+        raw_dur = max(0.5, probe_video(raw_clip_abs).duration or 30.0)
+        if has_audio_stream(raw_clip_abs):
+            fc_parts.append(
+                "[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[basea]"
+            )
+        else:
+            fc_parts.append(
+                f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{raw_dur:.3f},asetpts=PTS-STARTPTS[basea]"
+            )
+
+        mix_inputs, mix_filters, next_audio_lbl = _build_audio_mix_graph(
+            base_audio_label="basea",
+            audio_tracks=active_music,
+            start_input_index=1,
+            total_video_duration=raw_dur,
+        )
+        music_input_args.extend(mix_inputs)
+        fc_parts.extend(mix_filters)
+        filter_complex = ";".join(fc_parts)
+        audio_map_label = f"[{next_audio_lbl}]"
+
     hw = detect_hardware()
     try_nvenc = hw.nvenc_available if use_nvenc is None else use_nvenc
 
@@ -391,8 +475,9 @@ def render_vertical_clip(
             "-i",
             str(raw_clip_abs),
         ]
+        cmd.extend(music_input_args)
         if filter_complex:
-            cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]", "-map", "0:a?"])
+            cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]", "-map", audio_map_label])
         elif vf_filter:
             cmd.extend(["-vf", vf_filter])
 
@@ -563,7 +648,7 @@ def render_clip_thumbnail(
             f"[top][bot]vstack=inputs=2,setsar=1{tail_chain}[outv]"
         )
     else:
-        zoom = max(0.55, min(2.2, float(crop_zoom)))
+        zoom = max(0.15, min(2.2, float(crop_zoom)))
         if mode == "wide" and zoom >= 0.995:
             zoom = 0.58
         pan_x = max(-1.0, min(1.0, float(crop_x)))
@@ -587,12 +672,7 @@ def render_clip_thumbnail(
                 vf_parts.append(ass_filter)
             vf_filter = ",".join(vf_parts)
         else:
-            fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
-            fg_crop = (
-                f"crop='{fg_w}':ih:"
-                f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
-                f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
-            )
+            fg_crop = _build_wide_fg_crop(zoom, x_factor)
             bg_chain = (
                 f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
                 f"scale=180:320:flags=fast_bilinear,"
@@ -658,9 +738,14 @@ def has_audio_stream(video_path: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
+VALID_XFADE_TRANSITIONS: frozenset[str] = frozenset(
+    {"fade", "fadeblack", "fadewhite", "slideleft", "slideright", "wipeleft", "smoothleft"}
+)
+
+
 @dataclass(frozen=True)
 class TimelineSegmentSpec:
-    """A single ordered segment inside a multi-clip timeline (Before / Main / After)."""
+    """A single ordered segment inside a multi-clip timeline (Before / Split Main / After)."""
 
     path: Path
     kind: str  # "main" | "inserted"
@@ -668,6 +753,84 @@ class TimelineSegmentSpec:
     trim_end: float | None = None
     fit_mode: str = "cover"  # "cover" | "contain" (for inserted clips)
     muted: bool = False
+    transition_type: str = "none"  # transition leaving this segment into the next segment
+    transition_duration: float = 0.4
+
+
+@dataclass(frozen=True)
+class AudioTrackSpec:
+    """An external music/audio overlay mixed cleanly under the clip during Export MP4."""
+
+    path: Path
+    start_seconds: float = 0.0
+    end_seconds: float | None = None
+    trim_start: float = 0.0
+    volume: float = 0.28
+    fade_in: float = 0.4
+    fade_out: float = 0.6
+    muted: bool = False
+
+
+def _build_audio_mix_graph(
+    base_audio_label: str,
+    audio_tracks: list[AudioTrackSpec],
+    start_input_index: int,
+    total_video_duration: float,
+) -> tuple[list[str], list[str], str]:
+    """Build FFmpeg input args + amix filter fragments for external music tracks."""
+    input_args: list[str] = []
+    filters: list[str] = []
+    mix_labels: list[str] = [f"[{base_audio_label}]"]
+    inp_idx = start_input_index
+
+    for k, track in enumerate(audio_tracks):
+        if track.muted or not track.path.exists():
+            continue
+        start_s = max(0.0, float(track.start_seconds))
+        end_s = (
+            max(start_s + 0.1, float(track.end_seconds))
+            if track.end_seconds is not None
+            else max(start_s + 0.5, total_video_duration)
+        )
+        span_len = max(0.1, min(end_s - start_s, max(0.5, total_video_duration - start_s + 0.5)))
+        t_off = max(0.0, float(track.trim_start))
+        vol = max(0.0, min(2.0, float(track.volume)))
+        f_in = max(0.0, min(3.0, float(track.fade_in)))
+        f_out = max(0.0, min(3.0, float(track.fade_out)))
+
+        if t_off > 0.02:
+            input_args.extend(["-ss", f"{t_off:.3f}"])
+        input_args.extend(["-t", f"{span_len:.3f}", "-i", str(track.path.resolve())])
+
+        chain = [
+            f"[{inp_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
+            f"atrim=0:{span_len:.3f}",
+            "asetpts=PTS-STARTPTS",
+            f"volume={vol:.3f}",
+        ]
+        if f_in > 0.02:
+            d_in = min(f_in, span_len * 0.45)
+            chain.append(f"afade=t=in:st=0:d={d_in:.3f}")
+        if f_out > 0.02:
+            d_out = min(f_out, span_len * 0.45)
+            st_out = max(0.0, span_len - d_out)
+            chain.append(f"afade=t=out:st={st_out:.3f}:d={d_out:.3f}")
+        start_ms = int(round(start_s * 1000))
+        if start_ms > 0:
+            chain.append(f"adelay={start_ms}|{start_ms}")
+
+        lbl = f"mx{k}"
+        filters.append(",".join(chain) + f"[{lbl}]")
+        mix_labels.append(f"[{lbl}]")
+        inp_idx += 1
+
+    if len(mix_labels) == 1:
+        return input_args, filters, base_audio_label
+
+    filters.append(
+        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0[mixeda]"
+    )
+    return input_args, filters, "mixeda"
 
 
 def render_stitched_clip(
@@ -686,6 +849,7 @@ def render_stitched_clip(
     game_x: float = 0.0,
     game_y: float = 0.0,
     game_zoom: float = 1.1,
+    audio_tracks: list[AudioTrackSpec] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[Path, str]:
     """
@@ -709,6 +873,7 @@ def render_stitched_clip(
     input_args: list[str] = []
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
+    seg_durations: list[float] = []
     mode = (layout_mode or "fill").strip().lower()
 
     for idx, seg in enumerate(segments):
@@ -721,6 +886,7 @@ def render_stitched_clip(
         t_start = max(0.0, min(raw_dur - 0.1, float(seg.trim_start)))
         t_end = raw_dur if seg.trim_end is None else max(t_start + 0.1, min(raw_dur, float(seg.trim_end)))
         seg_dur = max(0.1, t_end - t_start)
+        seg_durations.append(seg_dur)
 
         if t_start > 0.02:
             input_args.extend(["-ss", f"{t_start:.3f}"])
@@ -742,21 +908,17 @@ def render_stitched_clip(
                     f"[{idx}:v]split=2[mface{idx}][mgame{idx}];"
                     f"[mface{idx}]{top_chain}[mtop{idx}];"
                     f"[mgame{idx}]{bot_chain}[mbot{idx}];"
-                    f"[mtop{idx}][mbot{idx}]vstack=inputs=2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[mtop{idx}][mbot{idx}]vstack=inputs=2,fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             elif mode == "wide" or mode == "uncropped" or float(crop_zoom) < 0.995:
-                zoom = max(0.55, min(2.2, float(crop_zoom)))
+                zoom = max(0.15, min(2.2, float(crop_zoom)))
                 if (mode in ("wide", "uncropped")) and zoom >= 0.995:
                     zoom = 0.58
                 pan_x = max(-1.0, min(1.0, float(crop_x)))
                 pan_y = max(-1.0, min(1.0, float(crop_y)))
                 x_factor = 0.5 + 0.5 * pan_x
                 y_factor = 0.5 + 0.5 * pan_y
-                fg_w = f"min(iw,(ih*9/16)/{zoom:.4f})"
-                fg_crop = (
-                    f"crop='{fg_w}':ih:'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':0,"
-                    f"scale={OUTPUT_WIDTH}:-2:flags=lanczos"
-                )
+                fg_crop = _build_wide_fg_crop(zoom, x_factor)
                 bg_chain = (
                     f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
                     f"scale=180:320:flags=fast_bilinear,gblur=sigma=5,"
@@ -767,7 +929,7 @@ def render_stitched_clip(
                     f"[{idx}:v]split=2[mbg{idx}][mfg{idx}];"
                     f"[mbg{idx}]{bg_chain}[mbgo{idx}];"
                     f"[mfg{idx}]{fg_crop}[mfgo{idx}];"
-                    f"[mbgo{idx}][mfgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[mbgo{idx}][mfgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             else:
                 zoom = max(1.0, min(2.2, float(crop_zoom)))
@@ -780,7 +942,7 @@ def render_stitched_clip(
                     f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':"
                     f"'max(0,min(ih-out_h,(ih-out_h)*{y_factor:.4f}))',"
                     f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
-                    f"fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
         else:
             # Inserted Before / After clip normalized cleanly to 1080x1920 30fps
@@ -790,12 +952,12 @@ def render_stitched_clip(
                     f"[ibg{idx}]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
                     f"gblur=sigma=5,scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08[ibgo{idx}];"
                     f"[ifg{idx}]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[ifgo{idx}];"
-                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             else:
                 filter_parts.append(
                     f"[{idx}:v]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
 
         if not seg.muted and has_audio_stream(seg_abs):
@@ -811,12 +973,73 @@ def render_stitched_clip(
         concat_inputs.append(f"[{v_out}][{a_out}]")
 
     n_segs = len(segments)
-    filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[catv][cata]")
+    has_any_transition = n_segs > 1 and any(
+        (seg.transition_type or "none").strip().lower() in VALID_XFADE_TRANSITIONS
+        for seg in segments[:-1]
+    )
+
+    if n_segs == 1:
+        final_v = "v0"
+        final_a = "a0"
+    elif not has_any_transition:
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[catv][cata]")
+        final_v = "catv"
+        final_a = "cata"
+    else:
+        cur_v = "v0"
+        cur_a = "a0"
+        acc_dur = seg_durations[0]
+        for i in range(n_segs - 1):
+            next_v = f"v{i + 1}"
+            next_a = f"a{i + 1}"
+            next_dur = seg_durations[i + 1]
+            out_v_step = f"xv{i + 1}"
+            out_a_step = f"xa{i + 1}"
+            t_type = (segments[i].transition_type or "none").strip().lower()
+            t_dur = max(0.1, min(1.5, float(segments[i].transition_duration or 0.4)))
+
+            if t_type in VALID_XFADE_TRANSITIONS and acc_dur > 0.25 and next_dur > 0.25:
+                d = min(t_dur, acc_dur * 0.45, next_dur * 0.45)
+                offset = max(0.0, acc_dur - d)
+                filter_parts.append(
+                    f"[{cur_v}][{next_v}]xfade=transition={t_type}:duration={d:.3f}:offset={offset:.3f}[{out_v_step}]"
+                )
+                filter_parts.append(
+                    f"[{cur_a}][{next_a}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{out_a_step}]"
+                )
+                acc_dur = max(0.1, acc_dur + next_dur - d)
+            else:
+                filter_parts.append(
+                    f"[{cur_v}][{cur_a}][{next_v}][{next_a}]concat=n=2:v=1:a=1[{out_v_step}][{out_a_step}]"
+                )
+                acc_dur += next_dur
+
+            cur_v = out_v_step
+            cur_a = out_a_step
+        final_v = cur_v
+        final_a = cur_a
+
     if ass_filter:
-        filter_parts.append(f"[catv]{ass_filter}[outv]")
+        filter_parts.append(f"[{final_v}]{ass_filter}[outv]")
         out_v_label = "[outv]"
     else:
-        out_v_label = "[catv]"
+        out_v_label = f"[{final_v}]"
+
+    # Mix optional external music tracks under the stitched clip audio
+    active_music = [t for t in (audio_tracks or []) if not t.muted and t.path.exists()]
+    if active_music:
+        total_out_dur = sum(seg_durations)
+        mix_inputs, mix_filters, mixed_a_lbl = _build_audio_mix_graph(
+            base_audio_label=final_a,
+            audio_tracks=active_music,
+            start_input_index=n_segs,
+            total_video_duration=total_out_dur,
+        )
+        input_args.extend(mix_inputs)
+        filter_parts.extend(mix_filters)
+        out_a_label = f"[{mixed_a_lbl}]"
+    else:
+        out_a_label = f"[{final_a}]"
 
     filter_complex = ";".join(filter_parts)
     hw = detect_hardware()
@@ -825,7 +1048,7 @@ def render_stitched_clip(
     def _build_cmd(encoder: str) -> list[str]:
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
         cmd.extend(input_args)
-        cmd.extend(["-filter_complex", filter_complex, "-map", out_v_label, "-map", "[cata]"])
+        cmd.extend(["-filter_complex", filter_complex, "-map", out_v_label, "-map", out_a_label])
         if encoder == "h264_nvenc":
             cmd.extend(
                 ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]

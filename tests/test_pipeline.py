@@ -1596,6 +1596,736 @@ def test_fastapi_timeline_insert_before_after_instant_save_and_stitched_export(
     assert free_up.status_code == 403
 
 
+def test_fastapi_full_source_video_range_insert_instant_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify clipping any range from the full original source video saves instantly (zero re-render) and bakes on export."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "full_src_demo_555"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    src_cache = fake_temp / "_source_cache" / "full_src_demo_555"
+    ws_dir.mkdir(parents=True)
+    src_cache.mkdir(parents=True)
+
+    full_source_mp4 = src_cache / "source_video.mp4"
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_main.mp4"
+
+    # Create a 6s full source video with audio
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(full_source_mp4),
+        ],
+        check=True,
+    )
+    # Main 3s raw clip
+    renderer.cut_raw_clip(full_source_mp4, raw_clip, 0.0, 3.0)
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Exhaust", "start": 0.2, "end": 0.9}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Full Source Ferrari Test",
+        "video_url": "https://www.youtube.com/watch?v=555",
+        "video_duration": 6.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Main Clip",
+                "hook_text": "Ferrari Cold Start",
+                "start_seconds": 0.0,
+                "end_seconds": 3.0,
+                "virality_score": 9,
+                "reason": "Awesome sound.",
+                "file_path": str(out_mp4),
+                "word_count": 1,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Source status reports cached full video ready immediately
+    st = client.get("/api/jobs/full_src_demo_555/source-status")
+    assert st.status_code == 200
+    assert st.json()["available"] is True
+    assert st.json()["source_url"] == "/api/jobs/full_src_demo_555/source-video"
+
+    # 2. Source video & source frame stream cleanly
+    v_resp = client.get("/api/jobs/full_src_demo_555/source-video")
+    assert v_resp.status_code == 200
+    assert v_resp.headers["content-type"].startswith("video/mp4")
+
+    f_resp = client.get("/api/jobs/full_src_demo_555/source-frame?t=3.5&thumb_w=180")
+    assert f_resp.status_code == 200
+    assert f_resp.headers["content-type"].startswith("image/jpeg")
+
+    # 3. Insert [3.5s -> 5.5s] from full source video AFTER Main Clip -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/full_src_demo_555/1",
+        json={
+            "clip_title": "Main Clip",
+            "reason": "Awesome sound.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "fill",
+            "timeline_segments": [
+                {
+                    "id": "main",
+                    "kind": "main",
+                    "label": "Main Clip",
+                    "duration": 3.0,
+                    "trim_start": 0.0,
+                    "trim_end": 3.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                },
+                {
+                    "id": "src_outro_1",
+                    "kind": "source_range",
+                    "label": "Cold Start Outro",
+                    "source_video_slug": "full_src_demo_555",
+                    "duration": 6.0,
+                    "trim_start": 3.5,
+                    "trim_end": 5.5,
+                    "fit_mode": "contain",
+                    "muted": False,
+                },
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert pbody["clip"]["inserted_clip_count"] == 1
+    assert 4.8 <= pbody["clip"]["total_timeline_duration"] <= 5.2
+
+    # 4. Export MP4 stitches Main (3s) + Full Source [3.5s->5.5s] (2s) -> ~5s 1080x1920 MP4!
+    exp_resp = client.post("/api/clips/full_src_demo_555/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    stitched = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert stitched.width == 1080 and stitched.height == 1920
+    assert 4.5 <= stitched.duration <= 5.5
+
+
+def test_split_main_delete_cut_transitions_and_caption_remap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify splitting MAIN into slices, deleting a middle cut, adding a fade transition,
+    remapping Whisper words across cuts, saving instantly (zero re-render), and baking via xfade."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    # 1. Unit test remap_words_for_timeline + multi-span hook_spans
+    raw_words = [
+        transcriber.WordTimestamp("First", 0.2, 0.8),
+        transcriber.WordTimestamp("CutMe", 2.3, 3.0),
+        transcriber.WordTimestamp("After", 3.8, 4.4),
+        transcriber.WordTimestamp("End", 4.6, 5.1),
+    ]
+    remapped = subtitles.remap_words_for_timeline(
+        raw_words,
+        main_slices=[(0.0, 2.0, 0.0), (3.5, 5.5, 1.6)],
+    )
+    assert [w.word for w in remapped] == ["First", "After", "End"]
+    assert abs(remapped[0].start - 0.2) < 0.01
+    assert abs(remapped[1].start - 1.9) < 0.01  # (3.8 - 3.5) + 1.6
+    assert abs(remapped[1].end - 2.5) < 0.01
+    assert abs(remapped[2].start - 2.7) < 0.01
+
+    # Adjacent overlapping spans merge into 1 seamless Hook Banner; disjoint spans stay separate
+    ass_merged = subtitles.build_ass_content(
+        words=remapped,
+        hook_enabled=True,
+        hook_text="Tight Split Cut",
+        hook_spans=[(0.0, 2.0), (1.6, 3.6)],
+    )
+    merged_hook_lines = [ln for ln in ass_merged.splitlines() if ln.startswith("Dialogue: 1,")]
+    assert len(merged_hook_lines) == 1
+    assert "0:00:00.00,0:00:03.60" in merged_hook_lines[0]
+    assert "CUTME" not in ass_merged.upper()
+
+    ass_disjoint = subtitles.build_ass_content(
+        words=remapped,
+        hook_enabled=True,
+        hook_text="Tight Split Cut",
+        hook_spans=[(0.0, 2.0), (4.5, 6.5)],
+    )
+    disjoint_hook_lines = [ln for ln in ass_disjoint.splitlines() if ln.startswith("Dialogue: 1,")]
+    assert len(disjoint_hook_lines) == 2
+    assert "0:00:00.00,0:00:02.00" in disjoint_hook_lines[0]
+    assert "0:00:04.50,0:00:06.50" in disjoint_hook_lines[1]
+
+    # 2. Full API test: split MAIN + delete [2.0 -> 3.5] + 0.4s fade transition -> instant save & xfade export
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "split_xfade_999"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_split_cut.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([
+            {"word": "First", "start": 0.2, "end": 0.8},
+            {"word": "CutMe", "start": 2.3, "end": 3.0},
+            {"word": "After", "start": 3.8, "end": 4.4},
+        ]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Split Transition Test",
+        "video_url": "https://www.youtube.com/watch?v=999",
+        "video_duration": 6.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Split Cut Demo",
+                "hook_text": "Tight Split Cut",
+                "start_seconds": 0.0,
+                "end_seconds": 6.0,
+                "virality_score": 9,
+                "reason": "Testing split and xfade.",
+                "file_path": str(out_mp4),
+                "word_count": 3,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("Should never re-run Whisper on split/transition edits!")
+
+    monkeypatch.setattr(server, "transcribe_clip_words", _forbidden)
+
+    captured_ass: list[str] = []
+    real_generate_ass = server.generate_ass_file
+
+    def _spy_generate_ass(*args, **kwargs):
+        out_p = real_generate_ass(*args, **kwargs)
+        captured_ass.append(out_p.read_text(encoding="utf-8"))
+        return out_p
+
+    monkeypatch.setattr(server, "generate_ass_file", _spy_generate_ass)
+
+    client = TestClient(server.app)
+
+    patch_resp = client.patch(
+        "/api/clips/split_xfade_999/1",
+        json={
+            "clip_title": "Split Cut Demo",
+            "reason": "Testing split and xfade.",
+            "start_seconds": 0.0,
+            "end_seconds": 6.0,
+            "layout_mode": "fill",
+            "timeline_segments": [
+                {
+                    "id": "main_part1",
+                    "kind": "main",
+                    "label": "Split Cut Demo (1)",
+                    "duration": 6.0,
+                    "trim_start": 0.0,
+                    "trim_end": 2.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "transition_type": "fade",
+                    "transition_duration": 0.4,
+                },
+                {
+                    "id": "main_part2",
+                    "kind": "main",
+                    "label": "Split Cut Demo (2)",
+                    "duration": 6.0,
+                    "trim_start": 3.5,
+                    "trim_end": 5.5,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "transition_type": "none",
+                    "transition_duration": 0.4,
+                },
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert len(pbody["clip"]["timeline_segments"]) == 2
+    assert pbody["clip"]["timeline_segments"][0]["transition_type"] == "fade"
+    assert abs(pbody["clip"]["timeline_segments"][0]["transition_duration"] - 0.4) < 0.01
+    # 2.0s + 2.0s - 0.4s xfade overlap = 3.6s
+    assert 3.4 <= pbody["clip"]["total_timeline_duration"] <= 3.8
+
+    # 3. Export MP4 renders 1080x1920 with xfade + acrossfade + remapped captions!
+    exp_resp = client.post("/api/clips/split_xfade_999/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    ebody = exp_resp.json()
+    assert ebody["baked"] is True
+    assert ebody["clip"]["render_dirty"] is False
+
+    baked_info = renderer.probe_video(Path(ebody["clip"]["file_path"]))
+    assert baked_info.width == 1080 and baked_info.height == 1920
+    assert 3.2 <= baked_info.duration <= 4.1
+
+    # Verify deleted middle word "CutMe" was dropped from baked .ass subtitles
+    assert len(captured_ass) == 1
+    ass_text = captured_ass[0]
+    assert "FIRST" in ass_text.upper()
+    assert "AFTER" in ass_text.upper()
+    assert "CUTME" not in ass_text.upper()
+    # Verify overlapping hook spans merged cleanly into a single continuous banner (no double-draw)
+    baked_hook_lines = [ln for ln in ass_text.splitlines() if ln.startswith("Dialogue: 1,")]
+    assert len(baked_hook_lines) == 1
+    assert "0:00:00.00,0:00:03.60" in baked_hook_lines[0]
+
+
+def test_timed_hook_banners_and_custom_caption_blocks_instant_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multiple timed Hook Banners + editable/draggable/removable Caption Blocks save instantly
+    (zero re-render) and bake accurately into single-pass .ass & 1080x1920 MP4."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "timed_overlays_777"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_timed_overlays.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([
+            {"word": "Original", "start": 0.2, "end": 0.8},
+            {"word": "Removed", "start": 1.2, "end": 1.8},
+        ]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Timed Overlays Demo",
+        "video_url": "https://www.youtube.com/watch?v=777",
+        "video_duration": 4.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Timed Overlay Short",
+                "start_seconds": 0.0,
+                "end_seconds": 4.0,
+                "virality_score": 9,
+                "reason": "Multi-banner + custom captions test.",
+                "file_path": str(out_mp4),
+                "word_count": 2,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    captured_ass: list[str] = []
+    real_generate_ass = server.generate_ass_file
+
+    def _spy_generate_ass(*args, **kwargs):
+        out_p = real_generate_ass(*args, **kwargs)
+        captured_ass.append(out_p.read_text(encoding="utf-8"))
+        return out_p
+
+    monkeypatch.setattr(server, "generate_ass_file", _spy_generate_ass)
+
+    client = TestClient(server.app)
+
+    # 1. Save 2 separate timed Hook Banners + 2 custom Caption Blocks -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/timed_overlays_777/1",
+        json={
+            "clip_title": "Timed Overlay Short",
+            "reason": "Multi-banner + custom captions test.",
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "layout_mode": "fill",
+            "hook_items": [
+                {
+                    "id": "h1",
+                    "text": "WAIT FOR IT",
+                    "start_seconds": 0.0,
+                    "end_seconds": 1.5,
+                    "style": "highlight",
+                    "y": 0.16,
+                    "scale": 1.15,
+                },
+                {
+                    "id": "h2",
+                    "text": "COLD START REVEAL",
+                    "start_seconds": 2.2,
+                    "end_seconds": 3.8,
+                    "style": "dark",
+                    "y": 0.72,
+                    "scale": 1.0,
+                },
+            ],
+            "caption_items": [
+                {
+                    "id": "c1",
+                    "text": "Custom Intro Line",
+                    "start_seconds": 0.3,
+                    "end_seconds": 1.4,
+                    "y": 0.80,
+                    "scale": 1.1,
+                },
+                {
+                    "id": "c2",
+                    "text": "Exhaust Sounds Insane",
+                    "start_seconds": 2.4,
+                    "end_seconds": 3.6,
+                    "y": 0.55,
+                    "scale": 1.0,
+                },
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert len(pbody["clip"]["hook_items"]) == 2
+    assert len(pbody["clip"]["caption_items"]) == 2
+
+    # 2. Export MP4 bakes both distinct Hook Banners (with their exact styles & Y coords) and custom captions
+    exp_resp = client.post("/api/clips/timed_overlays_777/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    assert len(captured_ass) == 1
+    ass_text = captured_ass[0]
+    assert "Dialogue: 1,0:00:00.00,0:00:01.50,Hook_highlight," in ass_text
+    assert "WAIT FOR IT" in ass_text
+    assert "Dialogue: 1,0:00:02.20,0:00:03.80,Hook_dark," in ass_text
+    assert "COLD START REVEAL" in ass_text
+    assert "CUSTOM" in ass_text.upper()
+    assert "EXHAUST" in ass_text.upper()
+    assert "REMOVED" not in ass_text.upper()
+
+    baked = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked.width == 1080 and baked.height == 1920
+
+    # 3. Reset captions back to Whisper auto-sync via clear_caption_items=True
+    reset_resp = client.patch(
+        "/api/clips/timed_overlays_777/1",
+        json={
+            "clip_title": "Timed Overlay Short",
+            "reason": "Multi-banner + custom captions test.",
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "layout_mode": "fill",
+            "clear_caption_items": True,
+        },
+    )
+    assert reset_resp.status_code == 200, reset_resp.text
+    assert reset_resp.json()["clip"]["caption_items"] is None
+
+
+def test_external_music_upload_instant_save_and_unrestricted_wide_zoom_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify uploading external music, unrestricted wide zoom-out (0.22x), instant zero-render save,
+    and FFmpeg audio mixing + 1080x1920 export."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "music_zoom_888"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_music_zoom.mp4"
+    music_wav = tmp_path / "lofi_beat.wav"
+
+    # 3s 16:9 video with voice-like sine tone
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    # 5s external music track (.wav)
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=5",
+            str(music_wav),
+        ],
+        check=True,
+    )
+
+    manifest = {
+        "video_title": "Music & Zoom Test",
+        "video_url": "https://www.youtube.com/watch?v=888",
+        "video_duration": 3.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Wide Zoom + Music",
+                "start_seconds": 0.0,
+                "end_seconds": 3.0,
+                "virality_score": 9,
+                "reason": "Testing zoom-out & music mixing.",
+                "file_path": str(out_mp4),
+                "word_count": 0,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "wide",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Upload external music track -> instant, zero re-render
+    up_resp = client.post(
+        "/api/clips/music_zoom_888/1/audio",
+        files={"file": ("lofi_beat.wav", music_wav.read_bytes(), "audio/wav")},
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    aud = up_resp.json()["audio"]
+    assert 4.7 <= aud["duration"] <= 5.3
+    assert aud["media_url"].startswith("/api/clips/music_zoom_888/1/audio/")
+
+    # Stream audio track back cleanly
+    stream_resp = client.get(aud["media_url"])
+    assert stream_resp.status_code == 200
+    assert stream_resp.headers["content-type"].startswith("audio/")
+
+    # 2. Save unrestricted zoom-out (0.22x, well below 0.56x) + external music -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/music_zoom_888/1",
+        json={
+            "clip_title": "Wide Zoom + Music",
+            "reason": "Testing zoom-out & music mixing.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "wide",
+            "crop_zoom": 0.22,
+            "crop_x": 0.0,
+            "crop_y": 0.0,
+            "audio_items": [
+                {
+                    "id": aud["id"],
+                    "label": "LoFi Beat",
+                    "source_filename": aud["source_filename"],
+                    "duration": aud["duration"],
+                    "start_seconds": 0.2,
+                    "end_seconds": 2.8,
+                    "trim_start": 1.0,
+                    "volume": 0.32,
+                    "fade_in": 0.3,
+                    "fade_out": 0.4,
+                    "muted": False,
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert abs(pbody["clip"]["crop_zoom"] - 0.22) < 0.01
+    assert len(pbody["clip"]["audio_items"]) == 1
+    assert pbody["clip"]["audio_items"][0]["media_url"].startswith("/api/clips/music_zoom_888/1/audio/")
+
+    # 3. Export MP4 renders 1080x1920 wide zoomed-out card + mixed external music audio!
+    exp_resp = client.post("/api/clips/music_zoom_888/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked_path = Path(exp_resp.json()["clip"]["file_path"])
+    baked = renderer.probe_video(baked_path)
+    assert baked.width == 1080 and baked.height == 1920
+    assert renderer.has_audio_stream(baked_path) is True
+    assert 2.6 <= baked.duration <= 3.5
+
+    # 4. Thumbnail generation also supports 0.22x zoom-out cleanly
+    thumb_resp = client.post(
+        "/api/clips/music_zoom_888/1/thumbnail",
+        json={"timestamp_seconds": 1.0, "text_enabled": False, "layout_mode": "wide", "crop_zoom": 0.22},
+    )
+    assert thumb_resp.status_code == 200, thumb_resp.text
+
+
+
+
+
+
 
 
 

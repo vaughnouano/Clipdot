@@ -48,6 +48,15 @@ export interface EntitlementsInfo {
 export type AiProvider = "ollama" | "offline" | "gemini";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
 export type HookStyle = "pill" | "dark" | "highlight" | "bold";
+export type TransitionType =
+  | "none"
+  | "fade"
+  | "fadeblack"
+  | "fadewhite"
+  | "slideleft"
+  | "slideright"
+  | "wipeleft"
+  | "smoothleft";
 export type ThemeMode = "light" | "dark";
 
 export interface WordCue {
@@ -56,9 +65,44 @@ export interface WordCue {
   end: number;
 }
 
+export interface HookTrackItem {
+  id: string;
+  text: string;
+  start_seconds: number;
+  end_seconds: number;
+  style: HookStyle;
+  y: number;
+  scale: number;
+}
+
+export interface CaptionTrackItem {
+  id: string;
+  text: string;
+  start_seconds: number;
+  end_seconds: number;
+  words?: WordCue[];
+  y?: number | null;
+  scale?: number | null;
+}
+
+export interface AudioTrackItem {
+  id: string;
+  label: string;
+  source_filename: string;
+  media_url?: string;
+  duration: number;
+  start_seconds: number;
+  end_seconds: number;
+  trim_start: number;
+  volume: number;
+  fade_in: number;
+  fade_out: number;
+  muted: boolean;
+}
+
 export interface TimelineSegment {
   id: string;
-  kind: "main" | "attachment" | "library_clip";
+  kind: "main" | "attachment" | "library_clip" | "source_range";
   label: string;
   source_filename?: string | null;
   source_video_slug?: string | null;
@@ -68,6 +112,8 @@ export interface TimelineSegment {
   trim_end: number;
   fit_mode: "cover" | "contain";
   muted: boolean;
+  transition_type?: TransitionType;
+  transition_duration?: number;
   media_url?: string;
   thumb_url?: string;
 }
@@ -165,6 +211,9 @@ export interface RenderedClip {
   thumbnail_scale?: number;
   thumbnail_vibrancy?: boolean;
   timeline_segments?: TimelineSegment[];
+  hook_items?: HookTrackItem[] | null;
+  caption_items?: CaptionTrackItem[] | null;
+  audio_items?: AudioTrackItem[] | null;
   total_timeline_duration?: number;
   inserted_clip_count?: number;
   has_raw_workspace: boolean;
