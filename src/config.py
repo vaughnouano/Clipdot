@@ -45,6 +45,8 @@ DEFAULT_AI_PROVIDER: str = "ollama"
 DEFAULT_OLLAMA_URL: str = "http://127.0.0.1:11434"
 RECOMMENDED_OLLAMA_MODELS: tuple[str, ...] = (
     "qwen2.5:3b",
+    "qwen3:4b",
+    "qwen2.5:7b",
     "llama3.2:3b",
     "gemma3:4b",
     "phi4-mini",
@@ -71,6 +73,181 @@ DEFAULT_MAX_DURATION: int = 60
 # Video layout modes (9:16 fill, streamer+gameplay split screen, wide blur, uncropped 16:9 draft)
 LAYOUT_MODES: tuple[str, ...] = ("fill", "split", "wide", "uncropped")
 DEFAULT_LAYOUT_MODE: str = "fill"
+
+
+# ---------------------------------------------------------------------------
+# AI Prompt Scenario Presets (Custom Prompts v1 — Pro Tier)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PromptPreset:
+    """Premade video scenario direction for Stage 2 viral highlight selection."""
+
+    id: str
+    label: str
+    short_description: str
+    tier: Literal["free", "pro"]
+    scenario_instructions: str
+    placeholder_example: str
+    offline_boost_words: tuple[str, ...] = ()
+    heatmap_weight: float = 8.0
+
+
+DEFAULT_PROMPT_PRESET: str = "general"
+MAX_CUSTOM_PROMPT_LENGTH: int = 600
+
+PROMPT_PRESETS: dict[str, PromptPreset] = {
+    "general": PromptPreset(
+        id="general",
+        label="General Viral",
+        short_description="Balanced scroll-stopping hooks with clean standalone payoffs.",
+        tier="free",
+        scenario_instructions=(
+            "Target broad short-form virality: open on an immediate hook (bold claim, surprising question, "
+            "or emotional spark) and end right after a satisfying, self-contained payoff."
+        ),
+        placeholder_example="e.g. Focus on the most surprising reveal and skip intros or sponsor reads",
+        offline_boost_words=("wait", "never", "secret", "crazy", "actually", "shocking", "finally"),
+        heatmap_weight=8.0,
+    ),
+    "podcast": PromptPreset(
+        id="podcast",
+        label="Podcast & Debate",
+        short_description="Hot takes, disagreements, quotable advice & mic-drop moments.",
+        tier="pro",
+        scenario_instructions=(
+            "Treat this as a podcast or interview: prioritize bold opinions, counter-intuitive takes, "
+            "heated disagreements, vulnerable confessions, or quotable standalone advice. "
+            "Skip greetings, small talk, sponsor ads, and mid-topic rambling without a clear point."
+        ),
+        placeholder_example="e.g. Only pick heated debates or actionable career advice; ignore sponsor segments",
+        offline_boost_words=(
+            "truth",
+            "wrong",
+            "disagree",
+            "problem",
+            "mistake",
+            "honestly",
+            "unpopular",
+            "actually",
+            "advice",
+            "listen",
+            "money",
+            "never",
+            "always",
+        ),
+        heatmap_weight=7.5,
+    ),
+    "gaming": PromptPreset(
+        id="gaming",
+        label="Gaming & Streamer",
+        short_description="Clutches, hype reactions, funny fails & high-energy banter.",
+        tier="pro",
+        scenario_instructions=(
+            "Treat this as gaming/streamer content: prioritize clutch moments, sudden hype spikes, "
+            "hilarious fails, unexpected plot twists, rage/laugh outbursts, and rapid banter. "
+            "Weight YouTube 'Most Replayed' heatmap peaks strongly and favor tight, punchy clips over slow lobby talk."
+        ),
+        placeholder_example="e.g. Find the funniest fails and clutch rounds; skip queue time and menu setup",
+        offline_boost_words=(
+            "clutch",
+            "bro",
+            "what",
+            "no way",
+            "clip",
+            "insane",
+            "dead",
+            "win",
+            "lost",
+            "oh my",
+            "wait",
+            "crazy",
+            "gg",
+        ),
+        heatmap_weight=9.5,
+    ),
+    "storytime": PromptPreset(
+        id="storytime",
+        label="Storytime",
+        short_description="Complete mini-stories with setup, tension & clear twist/resolution.",
+        tier="pro",
+        scenario_instructions=(
+            "Treat this as storytelling/commentary: select self-contained anecdotes that clearly introduce "
+            "a compelling setup, escalate tension or curiosity, and land on a real twist, lesson, or resolution. "
+            "NEVER cut off the climax or final reveal."
+        ),
+        placeholder_example="e.g. Pick complete stories with a shocking twist at the end; skip channel announcements",
+        offline_boost_words=(
+            "story",
+            "happened",
+            "remember",
+            "suddenly",
+            "realized",
+            "turned out",
+            "finally",
+            "moment",
+            "told me",
+            "secret",
+            "worst",
+            "best",
+        ),
+        heatmap_weight=7.0,
+    ),
+    "educational": PromptPreset(
+        id="educational",
+        label="Educational",
+        short_description="Crisp 'aha!' takeaways, actionable tips & myth-busting facts.",
+        tier="pro",
+        scenario_instructions=(
+            "Treat this as educational/tutorial content: prioritize clear, high-retention explanations, "
+            "myth-busting facts, concrete before/after comparisons, or actionable step-by-step tips that "
+            "make complete sense on their own. Skip channel intros, recaps, and filler."
+        ),
+        placeholder_example="e.g. Extract practical technique tips and myth-busting facts; skip intros and outros",
+        offline_boost_words=(
+            "how to",
+            "tip",
+            "trick",
+            "secret",
+            "mistake",
+            "reason",
+            "why",
+            "actually",
+            "step",
+            "works",
+            "science",
+            "study",
+            "example",
+        ),
+        heatmap_weight=6.5,
+    ),
+    "comedy": PromptPreset(
+        id="comedy",
+        label="Comedy & Roasts",
+        short_description="Setups, punchlines, witty banter & unexpected funny turns.",
+        tier="pro",
+        scenario_instructions=(
+            "Treat this as comedy/entertainment: protect comedic timing by starting just before the setup "
+            "or question, keeping the banter intact, and ending right after the punchline or laugh peak. "
+            "Skip dry exposition or repetitive transitions."
+        ),
+        placeholder_example="e.g. Pick the funniest roasts and awkward banter; end right after the punchline",
+        offline_boost_words=(
+            "funny",
+            "joke",
+            "laugh",
+            "bro",
+            "roast",
+            "ridiculous",
+            "literally",
+            "awkward",
+            "imagine",
+            "crazy",
+            "hilarious",
+            "wait",
+        ),
+        heatmap_weight=8.5,
+    ),
+}
 
 
 class JobCancelledError(RuntimeError):

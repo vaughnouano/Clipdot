@@ -22,6 +22,29 @@ export interface CaptionPresetInfo {
   active_word_highlight: boolean;
 }
 
+export interface PromptPresetInfo {
+  id: string;
+  label: string;
+  short_description: string;
+  tier: "free" | "pro";
+  placeholder_example: string;
+}
+
+export interface ProFeatureEntitlement {
+  key: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface EntitlementsInfo {
+  tier: "free" | "pro";
+  pro_preview_unlocked: boolean;
+  free_features: string[];
+  pro_features: Record<string, ProFeatureEntitlement>;
+}
+
 export type AiProvider = "ollama" | "offline" | "gemini";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
 export type ThemeMode = "light" | "dark";
@@ -48,6 +71,9 @@ export interface AppConfig {
   default_whisper_model: string;
   caption_presets: CaptionPresetInfo[];
   default_caption_preset: string;
+  prompt_presets: PromptPresetInfo[];
+  default_prompt_preset: string;
+  max_custom_prompt_length: number;
   min_clip_count: number;
   max_clip_count: number;
   default_clip_count: number;
@@ -117,6 +143,7 @@ export interface BootstrapResponse {
   hardware: HardwareInfo;
   ollama: OllamaStatus;
   config: AppConfig;
+  entitlements: EntitlementsInfo;
   api_key_configured: boolean;
   api_key_masked: string;
   cookies_active: boolean;

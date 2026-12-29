@@ -37,6 +37,8 @@ export function App() {
 
   // User controls
   const [url, setUrl] = useState("");
+  const [promptPreset, setPromptPreset] = useState("general");
+  const [customPrompt, setCustomPrompt] = useState("");
   const [aiProvider, setAiProvider] = useState<AiProvider>("ollama");
   const [ollamaModel, setOllamaModel] = useState("qwen2.5:3b");
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("fill");
@@ -112,6 +114,7 @@ export function App() {
       setWhisperModel(data.config.default_whisper_model);
       setCaptionPreset(data.config.default_caption_preset);
       setGeminiModel(data.config.default_gemini_model);
+      setPromptPreset(data.config.default_prompt_preset || "general");
       if (data.recent_jobs.length > 0) {
         setSelectedJobSlug((prev) => prev ?? data.recent_jobs[0].video_slug);
       }
@@ -362,6 +365,8 @@ export function App() {
           max_duration: durationRange[1],
           whisper_model: whisperModel,
           caption_preset: captionPreset,
+          prompt_preset: promptPreset,
+          custom_prompt: customPrompt.trim(),
           auto_clean_temp: autoCleanTemp,
         }),
       });
@@ -595,6 +600,15 @@ export function App() {
           <HeroWorkspace
             url={url}
             onUrlChange={setUrl}
+            promptPresets={bootstrap.config.prompt_presets || []}
+            promptPreset={promptPreset}
+            onPromptPresetChange={setPromptPreset}
+            customPrompt={customPrompt}
+            onCustomPromptChange={setCustomPrompt}
+            maxCustomPromptLength={bootstrap.config.max_custom_prompt_length || 600}
+            proCustomPromptsEnabled={Boolean(
+              bootstrap.entitlements?.pro_features?.pro_custom_prompts?.enabled ?? true
+            )}
             onGenerate={handleGenerate}
             onCancel={handleCancelJob}
             isRunning={isRunning}

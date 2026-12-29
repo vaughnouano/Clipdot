@@ -1,23 +1,28 @@
 import React, { useState } from "react";
 import {
   AlertCircle,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
   HardDriveUpload,
   Loader2,
   Play,
+  Plus,
   Sparkles,
   Square,
   Terminal,
   Timer,
+  Wand2,
+  X,
 } from "lucide-react";
 import { ClipdotLogo } from "@/components/ClipdotLogo";
+import { PromptGuideDialog } from "@/components/PromptGuideDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import type { ActiveVideoMeta, AiProvider, HardwareInfo } from "@/types";
+import type { ActiveVideoMeta, AiProvider, HardwareInfo, PromptPresetInfo } from "@/types";
 
 const PIPELINE_STEPS = [
   { id: 1, num: "01", label: "Transcript" },
@@ -26,6 +31,12 @@ const PIPELINE_STEPS = [
   { id: 4, num: "04", label: "Whisper" },
   { id: 5, num: "05", label: "Captions" },
   { id: 6, num: "06", label: "Render" },
+];
+
+const QUICK_CUE_CHIPS = [
+  { label: "Skip sponsors & intros", text: "Skip channel intros, sponsor reads, and subscribe plugs." },
+  { label: "Highest-energy reactions", text: "Prioritize the highest-energy reactions and surprising twists." },
+  { label: "Standalone takeaways", text: "Only pick clips that make complete sense on their own without extra context." },
 ];
 
 function formatStopwatch(totalSeconds: number): string {
@@ -38,6 +49,13 @@ function formatStopwatch(totalSeconds: number): string {
 interface HeroWorkspaceProps {
   url: string;
   onUrlChange: (v: string) => void;
+  promptPresets: PromptPresetInfo[];
+  promptPreset: string;
+  onPromptPresetChange: (presetId: string) => void;
+  customPrompt: string;
+  onCustomPromptChange: (value: string) => void;
+  maxCustomPromptLength: number;
+  proCustomPromptsEnabled: boolean;
   onGenerate: () => void;
   onCancel: () => void;
   isRunning: boolean;
@@ -58,6 +76,13 @@ interface HeroWorkspaceProps {
 export function HeroWorkspace({
   url,
   onUrlChange,
+  promptPresets,
+  promptPreset,
+  onPromptPresetChange,
+  customPrompt,
+  onCustomPromptChange,
+  maxCustomPromptLength,
+  proCustomPromptsEnabled,
   onGenerate,
   onCancel,
   isRunning,
@@ -75,10 +100,21 @@ export function HeroWorkspace({
   apiKeyConfigured,
 }: HeroWorkspaceProps) {
   const [logsExpanded, setLogsExpanded] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const selectedPresetObj =
+    promptPresets.find((p) => p.id === promptPreset) ?? promptPresets[0] ?? null;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!isRunning) onGenerate();
+  }
+
+  function handleAppendCue(snippet: string) {
+    const trimmed = customPrompt.trim();
+    if (trimmed.toLowerCase().includes(snippet.toLowerCase())) return;
+    const combined = trimmed ? `${trimmed} ${snippet}` : snippet;
+    onCustomPromptChange(combined.slice(0, maxCustomPromptLength));
   }
 
   const isCompletedRun = !isRunning && activeStage === 6 && !errorMessage;
@@ -224,6 +260,112 @@ export function HeroWorkspace({
         )}
       </form>
 
+      {/* AI Clip Direction — Premade Video Scenarios + Custom Prompts v1 (Pro) + Prompting Guide */}
+      <div className="surface-tray rounded-2xl p-3.5 sm:p-4 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Wand2 className="h-3.5 w-3.5 text-foreground/80" />
+            <span className="text-xs font-semibold tracking-[-0.01em] text-foreground">
+              Clip Direction &amp; Scenarios
+            </span>
+            <Badge variant="outline" className="text-[10px] px-2 py-0 font-semibold tracking-wide">
+              PRO · v1
+            </Badge>
+          </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setGuideOpen(true)}
+            className="h-7 px-2.5 text-[11px] rounded-xl gap-1.5"
+          >
+            <BookOpen className="h-3 w-3" />
+            Prompting Guide
+          </Button>
+        </div>
+
+        {/* Premade Scenario Preset Pills */}
+        <div className="flex flex-wrap gap-1.5">
+          {promptPresets.map((preset) => {
+            const active = preset.id === promptPreset;
+            const locked = preset.tier === "pro" && !proCustomPromptsEnabled;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={isRunning || locked}
+                onClick={() => onPromptPresetChange(preset.id)}
+                title={locked ? "Requires Clipdot Pro" : preset.short_description}
+                className={`rounded-full px-3 py-1.5 text-[11.5px] transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                  active
+                    ? "bg-primary text-primary-foreground font-medium shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+                    : "micro-pill text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {selectedPresetObj && (
+          <p className="text-[11.5px] text-muted-foreground leading-relaxed -mt-1">
+            {selectedPresetObj.short_description}
+          </p>
+        )}
+
+        {/* Optional Custom Prompt Textarea */}
+        <div className="space-y-2">
+          <div className="relative">
+            <textarea
+              id="custom-ai-prompt"
+              rows={2}
+              maxLength={maxCustomPromptLength}
+              value={customPrompt}
+              onChange={(e) => onCustomPromptChange(e.target.value)}
+              disabled={isRunning || !proCustomPromptsEnabled}
+              placeholder={
+                selectedPresetObj?.placeholder_example ||
+                "Optional custom instructions: e.g. Focus on the funniest roasts and skip sponsor reads..."
+              }
+              className="w-full rounded-xl border border-input bg-card/90 px-3.5 py-2.5 pr-9 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 focus-visible:border-ring/50 resize-y min-h-[60px] max-h-[150px] transition-all disabled:opacity-50"
+            />
+            {customPrompt.length > 0 && !isRunning && (
+              <button
+                type="button"
+                onClick={() => onCustomPromptChange("")}
+                title="Clear custom instructions"
+                className="absolute top-2 right-2 h-6 w-6 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-secondary/80 transition-colors cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {QUICK_CUE_CHIPS.map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  disabled={isRunning || !proCustomPromptsEnabled}
+                  onClick={() => handleAppendCue(chip.text)}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] bg-card/70 border border-border text-muted-foreground hover:text-foreground hover:bg-card transition-colors cursor-pointer disabled:opacity-45"
+                >
+                  <Plus className="h-2.5 w-2.5 opacity-75" />
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+
+            <span className="text-[10.5px] text-muted-foreground tabular-nums ml-auto">
+              {customPrompt.length}/{maxCustomPromptLength}
+            </span>
+          </div>
+        </div>
+      </div>
+
       {/* Subtle hint if Gemini cloud mode selected without a key */}
       {aiProvider === "gemini" && !apiKeyConfigured && !errorMessage && (
         <p className="text-xs text-muted-foreground -mt-2">
@@ -328,6 +470,16 @@ export function HeroWorkspace({
           );
         })}
       </div>
+
+      {/* Interactive Prompting Guide Dialog */}
+      <PromptGuideDialog
+        open={guideOpen}
+        onOpenChange={setGuideOpen}
+        onApplyTemplate={(presetId, promptText) => {
+          onPromptPresetChange(presetId);
+          onCustomPromptChange(promptText.slice(0, maxCustomPromptLength));
+        }}
+      />
     </Card>
   );
 }

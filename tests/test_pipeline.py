@@ -970,6 +970,75 @@ def test_desktop_titlebar_colorref_and_bridge_theme_sync() -> None:
     assert res == {"applied": False, "mode": "dark"}
 
 
+def test_prompt_presets_and_custom_prompt_injected_in_llm_prompt() -> None:
+    prompt = viral_finder._build_prompt(
+        title="Valorant Ranked Clutch",
+        duration_seconds=420.0,
+        transcript_text="[01:10] Bro no way I just clutched that 1v4!",
+        clip_count=3,
+        min_duration=25,
+        max_duration=55,
+        prompt_preset="gaming",
+        custom_prompt="Focus on 1v4 clutches and funny fails; skip lobby waiting.",
+    )
+    assert "Selected Content Scenario — Gaming & Streamer:" in prompt
+    assert "User Custom Direction (HIGHEST PRIORITY" in prompt
+    assert "Focus on 1v4 clutches and funny fails; skip lobby waiting." in prompt
+
+
+def test_offline_mode_respects_custom_prompt_positive_and_skip_cues() -> None:
+    pos, avoid = viral_finder._parse_custom_prompt_keywords(
+        "Focus on takedown technique and striking; skip sponsor reads."
+    )
+    assert "takedown" in pos and "technique" in pos
+    assert "sponsor" in avoid
+
+    segments = [
+        downloader.TranscriptSegment(0.0, 35.0, "Today's video is sponsored by this amazing sponsor VPN offer!"),
+        downloader.TranscriptSegment(35.0, 75.0, "Here is the exact takedown technique and striking counter that works."),
+    ]
+    clips = viral_finder.find_viral_clips_offline(
+        title="MMA Breakdown",
+        duration_seconds=75.0,
+        transcript_segments=segments,
+        clip_count=1,
+        min_duration=25,
+        max_duration=45,
+        prompt_preset="educational",
+        custom_prompt="Focus on takedown technique and striking; skip sponsor reads.",
+    )
+    assert len(clips) == 1
+    assert clips[0].start_seconds >= 30.0
+
+
+def test_entitlements_gate_pro_custom_prompts_on_free_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    import server
+
+    client = TestClient(server.app)
+
+    boot = client.get("/api/bootstrap").json()
+    preset_ids = [p["id"] for p in boot["config"]["prompt_presets"]]
+    assert preset_ids == ["general", "podcast", "gaming", "storytime", "educational", "comedy"]
+    assert boot["entitlements"]["pro_features"]["pro_custom_prompts"]["enabled"] is True
+
+    # Simulate Free-tier gating: non-default scenario or custom prompt must return 403
+    monkeypatch.setenv("CLIPDOT_TIER", "free")
+    resp = client.post(
+        "/api/jobs",
+        json={
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "ai_provider": "offline",
+            "prompt_preset": "gaming",
+            "custom_prompt": "Find the funniest rage moments",
+        },
+    )
+    assert resp.status_code == 403
+    assert "Pro" in resp.json()["detail"]
+
+
+
 
 
 
