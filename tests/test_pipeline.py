@@ -1254,6 +1254,145 @@ def test_fastapi_instant_hook_and_caption_edit_and_words_endpoint(
     assert exp_resp.json()["clip"]["render_dirty"] is False
 
 
+def test_fastapi_thumbnail_studio_frame_picker_and_1080x1920_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify frame-picker ?t= endpoint, 1080x1920 styled JPG thumbnail generation, and Pro gating."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import desktop
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "thumb_demo_456"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_thumb_clip.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    manifest = {
+        "video_title": "Thumbnail Demo",
+        "video_url": "https://www.youtube.com/watch?v=456",
+        "video_duration": 120.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Thumb Clip",
+                "hook_text": "Why doomscrolling is an addiction",
+                "start_seconds": 0.0,
+                "end_seconds": 4.0,
+                "virality_score": 9,
+                "reason": "Punchy hook.",
+                "file_path": str(out_mp4),
+                "word_count": 5,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    monkeypatch.setattr(desktop, "OUTPUT_DIR", fake_out)
+
+    client = TestClient(server.app)
+
+    # 1. Pick a specific filmstrip frame at t=2.4s resized to 180px
+    frame_resp = client.get("/api/clips/thumb_demo_456/1/frame?t=2.4&thumb_w=180")
+    assert frame_resp.status_code == 200
+    assert frame_resp.headers["content-type"].startswith("image/jpeg")
+    assert len(frame_resp.content) > 500
+
+    # 2. Generate styled 1080x1920 cover thumbnail with headline overlay + vibrancy boost
+    gen_resp = client.post(
+        "/api/clips/thumb_demo_456/1/thumbnail",
+        json={
+            "timestamp_seconds": 2.4,
+            "text_enabled": True,
+            "text": "Why doomscrolling is an addiction",
+            "style": "highlight",
+            "text_y": 0.22,
+            "text_scale": 1.2,
+            "enhance_vibrancy": True,
+            "layout_mode": "fill",
+        },
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    gbody = gen_resp.json()
+    thumb_name = gbody["thumbnail_filename"]
+    assert thumb_name and thumb_name.endswith("_thumb.jpg")
+    thumb_path = slug_dir / thumb_name
+    assert thumb_path.is_file()
+
+    # Probe exact output dimensions (1080x1920)
+    thumb_info = renderer.probe_video(thumb_path)
+    assert thumb_info.width == 1080 and thumb_info.height == 1920
+
+    # 3. Serve & download endpoints return JPEG
+    serve_resp = client.get(gbody["thumbnail_url"])
+    assert serve_resp.status_code == 200
+    assert serve_resp.headers["content-type"].startswith("image/jpeg")
+
+    dl_resp = client.get(gbody["thumbnail_download_url"])
+    assert dl_resp.status_code == 200
+    assert dl_resp.headers["content-type"].startswith("image/jpeg")
+
+    # 4. Native DesktopBridge.save_thumbnail copies the generated JPG
+    dest_jpg = tmp_path / "saved_cover.jpg"
+
+    class FakeWin:
+        def create_file_dialog(self, *_args, **_kwargs):
+            return (str(dest_jpg),)
+
+    bridge = desktop.DesktopBridge()
+    bridge._window = FakeWin()
+    save_res = bridge.save_thumbnail("thumb_demo_456", thumb_name)
+    assert save_res["saved"] is True
+    assert dest_jpg.is_file() and dest_jpg.stat().st_size > 10_000
+
+    # 5. Free-tier gating rejects Thumbnail Studio with 403
+    monkeypatch.setenv("CLIPDOT_TIER", "free")
+    free_resp = client.post(
+        "/api/clips/thumb_demo_456/1/thumbnail",
+        json={"timestamp_seconds": 1.0, "text_enabled": False},
+    )
+    assert free_resp.status_code == 403
+
+
+
 
 
 

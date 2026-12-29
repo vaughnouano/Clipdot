@@ -138,6 +138,16 @@ export interface RenderedClip {
   caption_preset: string;
   caption_position_y: number;
   caption_scale: number;
+  thumbnail_url?: string | null;
+  thumbnail_download_url?: string | null;
+  thumbnail_filename?: string | null;
+  thumbnail_time?: number;
+  thumbnail_text_enabled?: boolean;
+  thumbnail_text?: string;
+  thumbnail_style?: HookStyle;
+  thumbnail_y?: number;
+  thumbnail_scale?: number;
+  thumbnail_vibrancy?: boolean;
   has_raw_workspace: boolean;
   render_dirty?: boolean;
   raw_video_url?: string | null;

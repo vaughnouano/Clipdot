@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
+  Check,
   Clock,
   Crop,
+  Download,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -62,16 +64,39 @@ export interface ClipEditPayload {
   caption_scale: number;
 }
 
+export interface ThumbnailGeneratePayload {
+  timestamp_seconds: number;
+  text_enabled: boolean;
+  text: string;
+  style: HookStyle;
+  text_y: number;
+  text_scale: number;
+  enhance_vibrancy: boolean;
+  layout_mode: LayoutMode;
+  crop_zoom: number;
+  crop_x: number;
+  crop_y: number;
+  split_ratio: number;
+  face_x: number;
+  face_y: number;
+  face_zoom: number;
+  game_x: number;
+  game_y: number;
+  game_zoom: number;
+}
+
+export type EditorTab = "overlays" | "framing" | "thumbnail" | "details";
+
 interface ClipEditorDialogProps {
   clip: RenderedClip | null;
   videoDuration: number;
   captionPresets: CaptionPresetInfo[];
+  initialTab?: EditorTab;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSave: (clip: RenderedClip, payload: ClipEditPayload) => Promise<void>;
+  onGenerateThumbnail: (clip: RenderedClip, payload: ThumbnailGeneratePayload) => Promise<RenderedClip>;
 }
-
-type EditorTab = "overlays" | "framing" | "details";
 
 function formatMmss(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
@@ -84,11 +109,13 @@ export function ClipEditorDialog({
   clip,
   videoDuration,
   captionPresets,
+  initialTab = "overlays",
   open,
   onOpenChange,
   onSave,
+  onGenerateThumbnail,
 }: ClipEditorDialogProps) {
-  const [activeTab, setActiveTab] = useState<EditorTab>("overlays");
+  const [activeTab, setActiveTab] = useState<EditorTab>(initialTab);
   const [title, setTitle] = useState("");
   const [reason, setReason] = useState("");
   const [startSec, setStartSec] = useState(0);
@@ -120,6 +147,18 @@ export function ClipEditorDialog({
   const [captionY, setCaptionY] = useState(0.78);
   const [captionScale, setCaptionScale] = useState(1.0);
 
+  // Thumbnail Studio state (Frame picker + styled 1080x1920 cover creator)
+  const [thumbTime, setThumbTime] = useState(1.2);
+  const [thumbFrameSrc, setThumbFrameSrc] = useState<string>("");
+  const [thumbTextEnabled, setThumbTextEnabled] = useState(true);
+  const [thumbText, setThumbText] = useState("");
+  const [thumbStyle, setThumbStyle] = useState<HookStyle>("pill");
+  const [thumbY, setThumbY] = useState(0.2);
+  const [thumbScale, setThumbScale] = useState(1.15);
+  const [thumbVibrancy, setThumbVibrancy] = useState(true);
+  const [generatingThumb, setGeneratingThumb] = useState(false);
+  const [thumbSavedFlash, setThumbSavedFlash] = useState(false);
+
   const [sourcePreviewLoaded, setSourcePreviewLoaded] = useState(false);
   const [loadingSourceFrame, setLoadingSourceFrame] = useState(false);
   const [frameSrc, setFrameSrc] = useState<string>("");
@@ -129,7 +168,7 @@ export function ClipEditorDialog({
 
   useEffect(() => {
     if (!clip || !open) return;
-    setActiveTab("overlays");
+    setActiveTab(initialTab);
     setTitle(clip.clip_title);
     setReason(clip.reason);
     setStartSec(clip.start_seconds);
@@ -158,13 +197,43 @@ export function ClipEditorDialog({
     setCaptionY(Number((clip.caption_position_y ?? 0.78).toFixed(2)));
     setCaptionScale(Number((clip.caption_scale ?? 1.0).toFixed(2)));
 
+    const initThumbT = Number((clip.thumbnail_time ?? Math.min(1.2, Math.max(0.2, (clip.end_seconds - clip.start_seconds) * 0.2))).toFixed(1));
+    setThumbTime(initThumbT);
+    setThumbTextEnabled(clip.thumbnail_text_enabled ?? true);
+    setThumbText(clip.thumbnail_text ?? clip.hook_text ?? clip.clip_title ?? "");
+    setThumbStyle(clip.thumbnail_style || clip.hook_style || "pill");
+    setThumbY(Number((clip.thumbnail_y ?? 0.2).toFixed(2)));
+    setThumbScale(Number((clip.thumbnail_scale ?? 1.15).toFixed(2)));
+    setThumbVibrancy(clip.thumbnail_vibrancy ?? true);
+    setThumbSavedFlash(false);
+
     setSourcePreviewLoaded(Boolean(clip.has_raw_workspace));
     setCancellingEdit(false);
     setError(null);
-    setFrameSrc(
-      `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?v=${Date.now()}`
+    const defaultFrameUrl = `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=${initThumbT}&v=${Date.now()}`;
+    setFrameSrc(defaultFrameUrl);
+    setThumbFrameSrc(defaultFrameUrl);
+  }, [clip, open, initialTab, captionPresets]);
+
+  // Debounced frame fetch when scrubbing Thumbnail timestamp
+  useEffect(() => {
+    if (!clip || !open || activeTab !== "thumbnail") return;
+    const handle = window.setTimeout(() => {
+      const tVal = Math.max(0, Number(thumbTime.toFixed(1)));
+      setThumbFrameSrc(
+        `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=${tVal}`
+      );
+    }, 140);
+    return () => window.clearTimeout(handle);
+  }, [clip, open, activeTab, thumbTime]);
+
+  const clipDurForThumb = clip ? Math.max(1, clip.end_seconds - clip.start_seconds) : 30;
+  const filmstripTimes = useMemo(() => {
+    const dur = Math.max(1, clipDurForThumb);
+    return [0.06, 0.22, 0.4, 0.58, 0.76, 0.92].map((frac) =>
+      Number(Math.max(0, Math.min(dur - 0.1, dur * frac)).toFixed(1))
     );
-  }, [clip, open, captionPresets]);
+  }, [clipDurForThumb]);
 
   if (!clip) return null;
 
@@ -201,6 +270,60 @@ export function ClipEditorDialog({
 
   const activeCaptionStyle = resolveCaptionPreset(captionPresets, captionPreset);
   const hookVisual = getHookBannerStyle(hookStyle, hookScale, 12);
+  const thumbVisual = getHookBannerStyle(thumbStyle, thumbScale, 13);
+  const activePreviewImg = activeTab === "thumbnail" ? thumbFrameSrc || frameSrc : frameSrc;
+  const previewFilterStyle =
+    activeTab === "thumbnail" && thumbVibrancy
+      ? { filter: "contrast(1.08) saturate(1.18) brightness(1.02)" }
+      : undefined;
+
+  async function handleGenerateThumb(alsoDownload = false) {
+    if (!clip) return;
+    setGeneratingThumb(true);
+    setError(null);
+    try {
+      const updated = await onGenerateThumbnail(clip, {
+        timestamp_seconds: thumbTime,
+        text_enabled: thumbTextEnabled,
+        text: thumbText.trim(),
+        style: thumbStyle,
+        text_y: thumbY,
+        text_scale: thumbScale,
+        enhance_vibrancy: thumbVibrancy,
+        layout_mode: layoutMode,
+        crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.92) : cropZoom,
+        crop_x: cropX,
+        crop_y: cropY,
+        split_ratio: splitRatio,
+        face_x: faceX,
+        face_y: faceY,
+        face_zoom: faceZoom,
+        game_x: gameX,
+        game_y: gameY,
+        game_zoom: gameZoom,
+      });
+      setThumbSavedFlash(true);
+      setTimeout(() => setThumbSavedFlash(false), 2400);
+
+      if (alsoDownload && updated.thumbnail_filename) {
+        const nativeSaveThumb = window.pywebview?.api?.save_thumbnail;
+        if (nativeSaveThumb) {
+          await nativeSaveThumb(updated.video_slug, updated.thumbnail_filename);
+        } else if (updated.thumbnail_download_url) {
+          const link = document.createElement("a");
+          link.href = updated.thumbnail_download_url;
+          link.download = updated.thumbnail_filename;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate thumbnail.");
+    } finally {
+      setGeneratingThumb(false);
+    }
+  }
 
   async function handleLoadFullSourceFrame() {
     if (!clip) return;
@@ -347,15 +470,15 @@ export function ClipEditorDialog({
                 layoutMode === "uncropped" ? "aspect-video my-auto" : "aspect-[9/16]"
               }`}
             >
-              {frameSrc && layoutMode === "split" ? (
-                <div className="h-full w-full flex flex-col">
+              {activePreviewImg && layoutMode === "split" ? (
+                <div className="h-full w-full flex flex-col" style={previewFilterStyle}>
                   {/* Top Streamer Facecam Pane */}
                   <div
                     style={{ height: `${Math.round(splitRatio * 100)}%` }}
                     className="relative w-full overflow-hidden border-b border-white/25"
                   >
                     <img
-                      src={frameSrc}
+                      src={activePreviewImg}
                       alt="Facecam layer"
                       style={{
                         objectPosition: `${facePosX} ${facePosY}`,
@@ -371,7 +494,7 @@ export function ClipEditorDialog({
                     className="relative w-full overflow-hidden"
                   >
                     <img
-                      src={frameSrc}
+                      src={activePreviewImg}
                       alt="Gameplay layer"
                       style={{
                         objectPosition: `${gamePosX} ${gamePosY}`,
@@ -382,18 +505,23 @@ export function ClipEditorDialog({
                     />
                   </div>
                 </div>
-              ) : frameSrc && layoutMode === "uncropped" ? (
-                <img src={frameSrc} alt="Uncropped draft" className="h-full w-full object-contain" />
-              ) : frameSrc && isWideMode ? (
-                <>
+              ) : activePreviewImg && layoutMode === "uncropped" ? (
+                <img
+                  src={activePreviewImg}
+                  alt="Uncropped draft"
+                  style={previewFilterStyle}
+                  className="h-full w-full object-contain"
+                />
+              ) : activePreviewImg && isWideMode ? (
+                <div className="relative h-full w-full" style={previewFilterStyle}>
                   <img
-                    src={frameSrc}
+                    src={activePreviewImg}
                     alt="Blurred backdrop"
                     className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl opacity-75"
                   />
                   <div className="relative z-10 h-full w-full flex items-center justify-center">
                     <img
-                      src={frameSrc}
+                      src={activePreviewImg}
                       alt="Wide foreground preview"
                       style={{
                         height: `${Math.round(Math.min(0.95, Math.max(0.55, cropZoom)) * 88)}%`,
@@ -403,12 +531,13 @@ export function ClipEditorDialog({
                       className="w-full object-cover shadow-[0_6px_20px_rgba(0,0,0,0.45)] transition-all duration-100"
                     />
                   </div>
-                </>
-              ) : frameSrc ? (
+                </div>
+              ) : activePreviewImg ? (
                 <img
-                  src={frameSrc}
+                  src={activePreviewImg}
                   alt="9:16 crop preview"
                   style={{
+                    ...previewFilterStyle,
                     objectPosition: `${objPosX} ${objPosY}`,
                     transform: `scale(${Math.max(1, cropZoom)})`,
                     transformOrigin: `${objPosX} ${objPosY}`,
@@ -421,66 +550,90 @@ export function ClipEditorDialog({
                 </div>
               )}
 
-              {/* LIVE TOP HOOK BANNER PREVIEW */}
-              {layoutMode !== "uncropped" && hookEnabled && hookText.trim() && (
-                <div
-                  style={{ top: `${Math.round(hookY * 100)}%` }}
-                  className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
-                >
-                  <div className={`max-w-[94%] ${hookVisual.className}`} style={hookVisual.inlineStyle}>
-                    {hookText.trim()}
-                  </div>
-                </div>
-              )}
-
-              {/* LIVE WORD CAPTION STYLE & POSITION PREVIEW */}
-              {layoutMode !== "uncropped" && captionEnabled && (
-                <div
-                  style={{ top: `${Math.round(captionY * 100)}%` }}
-                  className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
-                >
+              {/* LIVE THUMBNAIL COVER HEADLINE (when Thumbnail tab is active) */}
+              {activeTab === "thumbnail" ? (
+                thumbTextEnabled &&
+                thumbText.trim() && (
                   <div
-                    className="flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-1"
-                    style={{
-                      fontSize: `${captionPreviewPx}px`,
-                      textShadow:
-                        "0 2px 5px rgba(0,0,0,0.9), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
-                    }}
+                    style={{ top: `${Math.round(thumbY * 100)}%` }}
+                    className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
                   >
-                    {sampleWords.map((w, idx) => {
-                      const label = activeCaptionStyle.uppercase ? w : w.charAt(0) + w.slice(1).toLowerCase();
-                      const isActive = activeCaptionStyle.active_word_highlight && idx === 1;
-                      return (
-                        <span
-                          key={w}
-                          style={{
-                            color: isActive
-                              ? activeCaptionStyle.highlight_color_hex
-                              : activeCaptionStyle.primary_color_hex,
-                            transform: isActive ? "scale(1.08)" : undefined,
-                          }}
-                        >
-                          {label}
-                        </span>
-                      );
-                    })}
+                    <div
+                      className={`max-w-[94%] ${thumbVisual.className}`}
+                      style={thumbVisual.inlineStyle}
+                    >
+                      {thumbText.trim()}
+                    </div>
                   </div>
-                </div>
+                )
+              ) : (
+                <>
+                  {/* LIVE TOP HOOK BANNER PREVIEW */}
+                  {layoutMode !== "uncropped" && hookEnabled && hookText.trim() && (
+                    <div
+                      style={{ top: `${Math.round(hookY * 100)}%` }}
+                      className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
+                    >
+                      <div className={`max-w-[94%] ${hookVisual.className}`} style={hookVisual.inlineStyle}>
+                        {hookText.trim()}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* LIVE WORD CAPTION STYLE & POSITION PREVIEW */}
+                  {layoutMode !== "uncropped" && captionEnabled && (
+                    <div
+                      style={{ top: `${Math.round(captionY * 100)}%` }}
+                      className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
+                    >
+                      <div
+                        className="flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-1"
+                        style={{
+                          fontSize: `${captionPreviewPx}px`,
+                          textShadow:
+                            "0 2px 5px rgba(0,0,0,0.9), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
+                        }}
+                      >
+                        {sampleWords.map((w, idx) => {
+                          const label = activeCaptionStyle.uppercase
+                            ? w
+                            : w.charAt(0) + w.slice(1).toLowerCase();
+                          const isActive = activeCaptionStyle.active_word_highlight && idx === 1;
+                          return (
+                            <span
+                              key={w}
+                              style={{
+                                color: isActive
+                                  ? activeCaptionStyle.highlight_color_hex
+                                  : activeCaptionStyle.primary_color_hex,
+                                transform: isActive ? "scale(1.08)" : undefined,
+                              }}
+                            >
+                              {label}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Subtle bottom corner tag */}
               <div className="pointer-events-none absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between z-20">
                 <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium text-white/90 tabular-nums">
-                  {layoutMode === "split"
-                    ? `Split ${Math.round(splitRatio * 100)}/${Math.round((1 - splitRatio) * 100)}`
-                    : layoutMode === "uncropped"
-                      ? "16:9 Draft"
-                      : isWideMode
-                        ? `Wide ${Math.round(cropZoom * 100)}%`
-                        : `${cropZoom.toFixed(2)}x Fill`}
+                  {activeTab === "thumbnail"
+                    ? `Cover · ${thumbTime.toFixed(1)}s`
+                    : layoutMode === "split"
+                      ? `Split ${Math.round(splitRatio * 100)}/${Math.round((1 - splitRatio) * 100)}`
+                      : layoutMode === "uncropped"
+                        ? "16:9 Draft"
+                        : isWideMode
+                          ? `Wide ${Math.round(cropZoom * 100)}%`
+                          : `${cropZoom.toFixed(2)}x Fill`}
                 </span>
                 <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium text-white/90 tabular-nums">
-                  {Math.round(durationLen)}s
+                  {activeTab === "thumbnail" ? "1080×1920" : `${Math.round(durationLen)}s`}
                 </span>
               </div>
             </div>
@@ -506,13 +659,14 @@ export function ClipEditorDialog({
 
           {/* RIGHT: Clean 3-Tab Studio Controls */}
           <div className="flex flex-col gap-4">
-            {/* Tab Switcher */}
-            <div className="surface-tray rounded-xl p-1 grid grid-cols-3 gap-1">
+            {/* 4-Tab Switcher */}
+            <div className="surface-tray rounded-xl p-1 grid grid-cols-4 gap-1">
               {(
                 [
                   { id: "overlays", label: "Hook & Captions", icon: Type },
-                  { id: "framing", label: "Framing & Split", icon: Crop },
-                  { id: "details", label: "Details & Trim", icon: Clock },
+                  { id: "framing", label: "Framing", icon: Crop },
+                  { id: "thumbnail", label: "Thumbnail", icon: ImageIcon },
+                  { id: "details", label: "Details", icon: Clock },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -522,14 +676,14 @@ export function ClipEditorDialog({
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`rounded-lg py-1.5 px-2 text-xs font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    className={`rounded-lg py-1.5 px-1.5 text-[11.5px] font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                       active
                         ? "bg-primary text-primary-foreground shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
                         : "text-muted-foreground hover:text-foreground"
                     }`}
                   >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{tab.label}</span>
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{tab.label}</span>
                   </button>
                 );
               })}
@@ -1000,7 +1154,224 @@ export function ClipEditorDialog({
               </div>
             )}
 
-            {/* TAB 3: DETAILS & DURATION TRIM */}
+            {/* TAB 3: THUMBNAIL STUDIO (Frame Picker + Styled 1080x1920 Cover Creator) */}
+            {activeTab === "thumbnail" && (
+              <div className="space-y-3.5">
+                {/* 6-Frame Auto-Sampled Filmstrip + Fine Scrubber */}
+                <div className="surface-tray rounded-2xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-foreground">Pick Video Frame</span>
+                      <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-semibold">
+                        PRO
+                      </Badge>
+                    </div>
+                    <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                      t = {thumbTime.toFixed(1)}s / {clipDurForThumb.toFixed(1)}s
+                    </span>
+                  </div>
+
+                  {/* 6 clickable filmstrip moments */}
+                  <div className="grid grid-cols-6 gap-1.5">
+                    {filmstripTimes.map((tVal) => {
+                      const selected = Math.abs(thumbTime - tVal) < 0.25;
+                      const url = `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=${tVal}&thumb_w=180`;
+                      return (
+                        <button
+                          key={tVal}
+                          type="button"
+                          onClick={() => setThumbTime(tVal)}
+                          disabled={generatingThumb || saving}
+                          className={`group relative aspect-[9/13] rounded-xl overflow-hidden bg-[#181715] border-2 transition-all cursor-pointer ${
+                            selected
+                              ? "border-primary ring-2 ring-primary/25 scale-[1.02]"
+                              : "border-border hover:border-foreground/45"
+                          }`}
+                          title={`Jump to ${tVal.toFixed(1)}s`}
+                        >
+                          <img
+                            src={url}
+                            alt={`Frame at ${tVal}s`}
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                          <span className="absolute bottom-0.5 inset-x-0.5 text-center rounded bg-black/65 text-[9px] font-mono text-white/90 tabular-nums py-0.5">
+                            {tVal.toFixed(1)}s
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Fine Scrubber */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <Label>Fine Frame Scrubber</Label>
+                      <span className="tabular-nums text-muted-foreground">{thumbTime.toFixed(1)}s</span>
+                    </div>
+                    <Slider
+                      min={0}
+                      max={Math.max(0.5, Number((clipDurForThumb - 0.1).toFixed(1)))}
+                      step={0.2}
+                      value={[Math.min(thumbTime, Math.max(0.5, clipDurForThumb - 0.1))]}
+                      onValueChange={(v) => setThumbTime(v[0])}
+                      disabled={generatingThumb || saving}
+                    />
+                  </div>
+                </div>
+
+                {/* Cover Headline Overlay + Color Pop */}
+                <div className="surface-tray rounded-2xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-foreground">Cover Headline Overlay</span>
+                    <Switch
+                      checked={thumbTextEnabled}
+                      onCheckedChange={setThumbTextEnabled}
+                      disabled={generatingThumb || saving}
+                      aria-label="Toggle thumbnail headline"
+                    />
+                  </div>
+
+                  {thumbTextEnabled && (
+                    <div className="space-y-3">
+                      <div className="flex items-center gap-2">
+                        <Input
+                          value={thumbText}
+                          onChange={(e) => setThumbText(e.target.value)}
+                          maxLength={120}
+                          placeholder="e.g. Why doomscrolling is an addiction"
+                          className="h-9 text-xs flex-1"
+                          disabled={generatingThumb || saving}
+                        />
+                        {hookText.trim() && thumbText.trim() !== hookText.trim() && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-9 px-2.5 text-[11px] rounded-xl shrink-0"
+                            onClick={() => setThumbText(hookText.trim())}
+                          >
+                            Use Hook
+                          </Button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {HOOK_STYLE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setThumbStyle(opt.id)}
+                            disabled={generatingThumb || saving}
+                            className={`rounded-xl py-1.5 px-2 text-[11px] font-medium transition-all cursor-pointer border ${
+                              thumbStyle === opt.id
+                                ? "bg-primary text-primary-foreground border-primary shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+                                : "bg-card/75 text-muted-foreground border-border hover:text-foreground"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <Label>Text Position (Y)</Label>
+                            <span className="tabular-nums text-muted-foreground">
+                              {Math.round(thumbY * 100)}%
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.08}
+                            max={0.86}
+                            step={0.01}
+                            value={[thumbY]}
+                            onValueChange={(v) => setThumbY(v[0])}
+                            disabled={generatingThumb || saving}
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <Label>Text Size</Label>
+                            <span className="tabular-nums text-muted-foreground">
+                              {thumbScale.toFixed(2)}x
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.7}
+                            max={1.55}
+                            step={0.05}
+                            value={[thumbScale]}
+                            onValueChange={(v) => setThumbScale(v[0])}
+                            disabled={generatingThumb || saving}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-border flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[11.5px] font-medium text-foreground">Thumbnail Color Pop</p>
+                      <p className="text-[10.5px] text-muted-foreground">
+                        Subtle contrast &amp; vibrancy boost for clickable Shorts/Reels covers.
+                      </p>
+                    </div>
+                    <Switch
+                      checked={thumbVibrancy}
+                      onCheckedChange={setThumbVibrancy}
+                      disabled={generatingThumb || saving}
+                      aria-label="Toggle thumbnail vibrancy boost"
+                    />
+                  </div>
+                </div>
+
+                {/* Generate & Download Thumbnail Actions */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {clip.thumbnail_filename
+                      ? `Saved cover: ${clip.thumbnail_filename}`
+                      : "Generates a 1080×1920 JPEG in ~0.3s (zero video re-render)."}
+                  </span>
+                  <div className="flex items-center gap-2 ml-auto">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-9 px-3 text-xs rounded-xl"
+                      onClick={() => handleGenerateThumb(false)}
+                      disabled={generatingThumb || saving}
+                    >
+                      {generatingThumb ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : thumbSavedFlash ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      {thumbSavedFlash ? "Cover Saved" : "Save Cover"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-9 px-3.5 text-xs rounded-xl"
+                      onClick={() => handleGenerateThumb(true)}
+                      disabled={generatingThumb || saving}
+                    >
+                      {generatingThumb ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      Download JPG
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 4: DETAILS & DURATION TRIM */}
             {activeTab === "details" && (
               <div className="space-y-4">
                 <div className="space-y-1.5">

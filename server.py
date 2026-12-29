@@ -79,7 +79,13 @@ from src.downloader import (
     load_local_video_metadata,
     slugify,
 )
-from src.renderer import cut_raw_clip, extract_preview_frame, probe_video, render_vertical_clip
+from src.renderer import (
+    cut_raw_clip,
+    extract_preview_frame,
+    probe_video,
+    render_clip_thumbnail,
+    render_vertical_clip,
+)
 from src.subtitles import generate_ass_file
 from src.transcriber import WordTimestamp, transcribe_audio_fallback, transcribe_clip_words
 from src.viral_finder import (
@@ -257,6 +263,11 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
     has_words = ws_words.is_file()
     ws_mtime = int(ws_raw.stat().st_mtime) if has_raw_workspace else 0
     default_hook_text = str(clip.get("hook_text") if clip.get("hook_text") is not None else clip.get("clip_title") or "")
+    thumb_path_str = str(clip.get("thumbnail_path") or "")
+    thumb_file = Path(thumb_path_str) if thumb_path_str else None
+    thumb_exists = bool(thumb_file and thumb_file.is_file())
+    thumb_mtime = int(thumb_file.stat().st_mtime) if thumb_exists and thumb_file else 0
+    thumb_name = thumb_file.name if thumb_exists and thumb_file else None
     return {
         **clip,
         "layout_mode": str(clip.get("layout_mode") or DEFAULT_LAYOUT_MODE),
@@ -279,6 +290,26 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "caption_preset": str(clip.get("caption_preset") or DEFAULT_CAPTION_PRESET),
         "caption_position_y": float(clip.get("caption_position_y", DEFAULT_CAPTION_POSITION_Y)),
         "caption_scale": float(clip.get("caption_scale", DEFAULT_CAPTION_SCALE)),
+        "thumbnail_url": (
+            f"/api/thumbnail/{quote(folder_name)}/{quote(thumb_name)}?v={thumb_mtime}"
+            if thumb_name
+            else None
+        ),
+        "thumbnail_download_url": (
+            f"/api/download-thumbnail/{quote(folder_name)}/{quote(thumb_name)}"
+            if thumb_name
+            else None
+        ),
+        "thumbnail_filename": thumb_name,
+        "thumbnail_time": float(clip.get("thumbnail_time", 1.2)),
+        "thumbnail_text_enabled": bool(clip.get("thumbnail_text_enabled", True)),
+        "thumbnail_text": str(
+            clip.get("thumbnail_text") if clip.get("thumbnail_text") is not None else default_hook_text
+        ),
+        "thumbnail_style": str(clip.get("thumbnail_style") or DEFAULT_HOOK_STYLE),
+        "thumbnail_y": float(clip.get("thumbnail_y", 0.2)),
+        "thumbnail_scale": float(clip.get("thumbnail_scale", 1.15)),
+        "thumbnail_vibrancy": bool(clip.get("thumbnail_vibrancy", True)),
         "has_raw_workspace": has_raw_workspace,
         "render_dirty": bool(clip.get("render_dirty", False)),
         "raw_video_url": (
@@ -452,6 +483,27 @@ class UpdateClipRequest(BaseModel):
     caption_position_y: float | None = Field(default=None, ge=0.15, le=0.92)
     caption_scale: float | None = Field(default=None, ge=0.65, le=1.55)
     bake_now: bool = False
+
+
+class GenerateThumbnailRequest(BaseModel):
+    timestamp_seconds: float = Field(default=1.2, ge=0.0)
+    text_enabled: bool = True
+    text: str = Field(default="", max_length=140)
+    style: Literal["pill", "dark", "highlight", "bold"] = DEFAULT_HOOK_STYLE
+    text_y: float = Field(default=0.2, ge=0.06, le=0.88)
+    text_scale: float = Field(default=1.15, ge=0.65, le=1.6)
+    enhance_vibrancy: bool = True
+    layout_mode: Literal["fill", "split", "wide", "uncropped"] | None = None
+    crop_zoom: float | None = Field(default=None, ge=0.55, le=2.2)
+    crop_x: float | None = Field(default=None, ge=-1.0, le=1.0)
+    crop_y: float | None = Field(default=None, ge=-1.0, le=1.0)
+    split_ratio: float | None = Field(default=None, ge=0.24, le=0.56)
+    face_x: float | None = Field(default=None, ge=-1.0, le=1.0)
+    face_y: float | None = Field(default=None, ge=-1.0, le=1.0)
+    face_zoom: float | None = Field(default=None, ge=1.2, le=4.5)
+    game_x: float | None = Field(default=None, ge=-1.0, le=1.0)
+    game_y: float | None = Field(default=None, ge=-1.0, le=1.0)
+    game_zoom: float | None = Field(default=None, ge=1.0, le=2.5)
 
 
 # ---------------------------------------------------------------------------
@@ -1146,6 +1198,18 @@ def api_download_media(video_slug: str, filename: str) -> FileResponse:
     return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
+@app.get("/api/thumbnail/{video_slug}/{filename}")
+def api_serve_thumbnail(video_slug: str, filename: str) -> FileResponse:
+    path = _resolve_output_media(video_slug, filename)
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/api/download-thumbnail/{video_slug}/{filename}")
+def api_download_thumbnail(video_slug: str, filename: str) -> FileResponse:
+    path = _resolve_output_media(video_slug, filename)
+    return FileResponse(path, media_type="image/jpeg", filename=path.name)
+
+
 @app.delete("/api/clips/{video_slug}/{clip_index}")
 def api_delete_clip(video_slug: str, clip_index: int) -> dict[str, Any]:
     """Delete a single rendered clip MP4 and update its manifest (removes folder if empty)."""
@@ -1158,6 +1222,11 @@ def api_delete_clip(video_slug: str, clip_index: int) -> dict[str, Any]:
     clip_file = Path(target.get("file_path", ""))
     if clip_file.exists() and str(clip_file.resolve()).startswith(str(folder.resolve())):
         clip_file.unlink(missing_ok=True)
+    thumb_str = str(target.get("thumbnail_path") or "")
+    if thumb_str:
+        thumb_file = Path(thumb_str)
+        if thumb_file.exists() and str(thumb_file.resolve()).startswith(str(folder.resolve())):
+            thumb_file.unlink(missing_ok=True)
     ws_dir = _clip_workspace_dir(folder, clip_index)
     if ws_dir.exists():
         shutil.rmtree(ws_dir, ignore_errors=True)
@@ -1192,8 +1261,14 @@ def api_delete_job_group(video_slug: str) -> dict[str, Any]:
 
 
 @app.get("/api/clips/{video_slug}/{clip_index}/frame")
-def api_clip_preview_frame(video_slug: str, clip_index: int, load_source: bool = False) -> FileResponse:
-    """Return a JPEG preview frame for the interactive crop & split-screen editor (prefers uncropped raw_clip.mp4)."""
+def api_clip_preview_frame(
+    video_slug: str,
+    clip_index: int,
+    load_source: bool = False,
+    t: float | None = None,
+    thumb_w: int | None = None,
+) -> FileResponse:
+    """Return a JPEG preview frame at timestamp `t` inside the clip (prefers uncropped raw_clip.mp4)."""
     folder, _manifest_path, data = _load_manifest_or_404(video_slug)
     clips: list[dict[str, Any]] = data.get("clips", [])
     target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
@@ -1207,36 +1282,160 @@ def api_clip_preview_frame(video_slug: str, clip_index: int, load_source: bool =
     source_cache_dir = TEMP_DIR / "_source_cache" / video_slug
     cached_source = source_cache_dir / "source_video.mp4"
     video_url = str(data.get("video_url") or "")
+    start_s = float(target.get("start_seconds", 0.0))
+    end_s = float(target.get("end_seconds", start_s + 5.0))
+    clip_dur = max(0.5, end_s - start_s)
+    rel_ts = max(0.0, min(clip_dur - 0.1, float(t))) if t is not None else min(1.2, clip_dur * 0.25)
 
     source_to_probe: Path
-    sample_ts = 1.0
+    sample_ts = rel_ts
     tag = "out"
     if ws_raw.is_file() and ws_raw.stat().st_size > 0:
         source_to_probe = ws_raw
-        sample_ts = 1.2
+        sample_ts = rel_ts
         tag = "raw"
     elif cached_source.is_file() and cached_source.stat().st_size > 0:
         source_to_probe = cached_source
-        start_s = float(target.get("start_seconds", 0.0))
-        end_s = float(target.get("end_seconds", start_s + 5.0))
-        sample_ts = start_s + min(2.0, max(0.5, (end_s - start_s) * 0.25))
+        sample_ts = start_s + rel_ts
         tag = "src"
     elif load_source and video_url:
         source_to_probe = _ensure_source_video_cached(video_slug, video_url)
-        start_s = float(target.get("start_seconds", 0.0))
-        end_s = float(target.get("end_seconds", start_s + 5.0))
-        sample_ts = start_s + min(2.0, max(0.5, (end_s - start_s) * 0.25))
+        sample_ts = start_s + rel_ts
         tag = "src"
     else:
         clip_path = Path(target.get("file_path", ""))
         if not clip_path.is_file():
             raise HTTPException(status_code=404, detail="Clip file not found.")
         source_to_probe = clip_path
-        sample_ts = 1.0
+        sample_ts = rel_ts
 
-    jpg_path = preview_dir / f"clip_{clip_index}_{tag}.jpg"
-    extract_preview_frame(source_to_probe, sample_ts, jpg_path)
+    ts_slug = f"{int(round(rel_ts * 10)):04d}"
+    w_slug = f"_w{int(thumb_w)}" if thumb_w and thumb_w > 0 else ""
+    jpg_path = preview_dir / f"clip_{clip_index}_{tag}_{ts_slug}{w_slug}.jpg"
+    if not jpg_path.is_file() or jpg_path.stat().st_size == 0:
+        extract_preview_frame(source_to_probe, sample_ts, jpg_path, scale_width=thumb_w)
     return FileResponse(jpg_path, media_type="image/jpeg")
+
+
+@app.post("/api/clips/{video_slug}/{clip_index}/thumbnail")
+def api_generate_clip_thumbnail(
+    video_slug: str,
+    clip_index: int,
+    payload: GenerateThumbnailRequest,
+) -> dict[str, Any]:
+    """
+    Generate a crisp 1080x1920 (or 16:9 draft) JPEG cover thumbnail from any exact frame
+    of the clip with optional styled headline text & vibrancy pop (~0.25s, zero AI re-run).
+    """
+    if not has_feature("pro_thumbnail_studio"):
+        raise HTTPException(status_code=403, detail="Thumbnail Studio requires Clipdot Pro.")
+
+    hw = detect_hardware()
+    if not hw.ffmpeg_available:
+        raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
+
+    folder, manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    ws_raw = _clip_workspace_dir(folder, clip_index) / "raw_clip.mp4"
+    clip_path = Path(target.get("file_path", ""))
+    if ws_raw.is_file() and ws_raw.stat().st_size > 0:
+        source_video = ws_raw
+        is_raw = True
+    elif clip_path.is_file():
+        source_video = clip_path
+        is_raw = False
+    else:
+        raise HTTPException(status_code=404, detail="Clip video file not found for thumbnail.")
+
+    clip_dur = max(0.5, float(target.get("end_seconds", 30.0)) - float(target.get("start_seconds", 0.0)))
+    ts = max(0.0, min(clip_dur - 0.05, float(payload.timestamp_seconds)))
+
+    layout_mode = payload.layout_mode or str(target.get("layout_mode") or DEFAULT_LAYOUT_MODE)
+    crop_zoom = payload.crop_zoom if payload.crop_zoom is not None else float(target.get("crop_zoom", 1.0))
+    crop_x = payload.crop_x if payload.crop_x is not None else float(target.get("crop_x", 0.0))
+    crop_y = payload.crop_y if payload.crop_y is not None else float(target.get("crop_y", 0.0))
+    split_ratio = payload.split_ratio if payload.split_ratio is not None else float(target.get("split_ratio", 0.36))
+    face_x = payload.face_x if payload.face_x is not None else float(target.get("face_x", 0.78))
+    face_y = payload.face_y if payload.face_y is not None else float(target.get("face_y", -0.75))
+    face_zoom = payload.face_zoom if payload.face_zoom is not None else float(target.get("face_zoom", 2.4))
+    game_x = payload.game_x if payload.game_x is not None else float(target.get("game_x", 0.0))
+    game_y = payload.game_y if payload.game_y is not None else float(target.get("game_y", 0.0))
+    game_zoom = payload.game_zoom if payload.game_zoom is not None else float(target.get("game_zoom", 1.1))
+
+    thumb_work_dir = TEMP_DIR / f"thumb_{uuid.uuid4().hex[:8]}"
+    thumb_work_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        ass_path: Path | None = None
+        cleaned_text = payload.text.strip()
+        if payload.text_enabled and cleaned_text:
+            ass_path = generate_ass_file(
+                words=[],
+                output_path=thumb_work_dir / "thumb.ass",
+                preset_name=str(target.get("caption_preset") or DEFAULT_CAPTION_PRESET),
+                caption_enabled=False,
+                hook_enabled=True,
+                hook_text=cleaned_text,
+                hook_style=payload.style,
+                hook_y=payload.text_y,
+                hook_scale=payload.text_scale,
+                clip_duration=max(10.0, ts + 5.0),
+            )
+
+        thumb_filename = f"{clip_index:02d}_{slugify(str(target.get('clip_title', 'clip')), max_len=36)}_thumb.jpg"
+        final_thumb = folder / thumb_filename
+        # If falling back to an already-cropped MP4, avoid double-cropping
+        effective_mode = layout_mode if is_raw else "uncropped"
+
+        render_clip_thumbnail(
+            source_video=source_video,
+            timestamp_seconds=ts,
+            output_jpg=final_thumb,
+            ass_path=ass_path,
+            layout_mode=effective_mode,
+            crop_zoom=crop_zoom,
+            crop_x=crop_x,
+            crop_y=crop_y,
+            split_ratio=split_ratio,
+            face_x=face_x,
+            face_y=face_y,
+            face_zoom=face_zoom,
+            game_x=game_x,
+            game_y=game_y,
+            game_zoom=game_zoom,
+            enhance_vibrancy=payload.enhance_vibrancy,
+        )
+
+        old_thumb = str(target.get("thumbnail_path") or "")
+        if old_thumb:
+            old_p = Path(old_thumb)
+            if old_p.exists() and old_p.resolve() != final_thumb.resolve():
+                old_p.unlink(missing_ok=True)
+
+        target["thumbnail_path"] = str(final_thumb)
+        target["thumbnail_time"] = round(ts, 2)
+        target["thumbnail_text_enabled"] = bool(payload.text_enabled)
+        target["thumbnail_text"] = cleaned_text
+        target["thumbnail_style"] = payload.style
+        target["thumbnail_y"] = round(payload.text_y, 3)
+        target["thumbnail_scale"] = round(payload.text_scale, 3)
+        target["thumbnail_vibrancy"] = bool(payload.enhance_vibrancy)
+
+        manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        enriched = _enrich_clip_dict(target, video_slug)
+        return {
+            "clip": enriched,
+            "thumbnail_url": enriched["thumbnail_url"],
+            "thumbnail_download_url": enriched["thumbnail_download_url"],
+            "thumbnail_filename": enriched["thumbnail_filename"],
+            "recent_jobs": _load_recent_jobs(),
+        }
+    finally:
+        shutil.rmtree(thumb_work_dir, ignore_errors=True)
 
 
 @app.get("/api/clips/{video_slug}/{clip_index}/raw")
