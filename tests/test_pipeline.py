@@ -1966,6 +1966,194 @@ def test_split_main_delete_cut_transitions_and_caption_remap(
     assert "0:00:00.00,0:00:03.60" in baked_hook_lines[0]
 
 
+def test_timed_hook_banners_and_custom_caption_blocks_instant_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multiple timed Hook Banners + editable/draggable/removable Caption Blocks save instantly
+    (zero re-render) and bake accurately into single-pass .ass & 1080x1920 MP4."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "timed_overlays_777"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_timed_overlays.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([
+            {"word": "Original", "start": 0.2, "end": 0.8},
+            {"word": "Removed", "start": 1.2, "end": 1.8},
+        ]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Timed Overlays Demo",
+        "video_url": "https://www.youtube.com/watch?v=777",
+        "video_duration": 4.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Timed Overlay Short",
+                "start_seconds": 0.0,
+                "end_seconds": 4.0,
+                "virality_score": 9,
+                "reason": "Multi-banner + custom captions test.",
+                "file_path": str(out_mp4),
+                "word_count": 2,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    captured_ass: list[str] = []
+    real_generate_ass = server.generate_ass_file
+
+    def _spy_generate_ass(*args, **kwargs):
+        out_p = real_generate_ass(*args, **kwargs)
+        captured_ass.append(out_p.read_text(encoding="utf-8"))
+        return out_p
+
+    monkeypatch.setattr(server, "generate_ass_file", _spy_generate_ass)
+
+    client = TestClient(server.app)
+
+    # 1. Save 2 separate timed Hook Banners + 2 custom Caption Blocks -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/timed_overlays_777/1",
+        json={
+            "clip_title": "Timed Overlay Short",
+            "reason": "Multi-banner + custom captions test.",
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "layout_mode": "fill",
+            "hook_items": [
+                {
+                    "id": "h1",
+                    "text": "WAIT FOR IT",
+                    "start_seconds": 0.0,
+                    "end_seconds": 1.5,
+                    "style": "highlight",
+                    "y": 0.16,
+                    "scale": 1.15,
+                },
+                {
+                    "id": "h2",
+                    "text": "COLD START REVEAL",
+                    "start_seconds": 2.2,
+                    "end_seconds": 3.8,
+                    "style": "dark",
+                    "y": 0.72,
+                    "scale": 1.0,
+                },
+            ],
+            "caption_items": [
+                {
+                    "id": "c1",
+                    "text": "Custom Intro Line",
+                    "start_seconds": 0.3,
+                    "end_seconds": 1.4,
+                    "y": 0.80,
+                    "scale": 1.1,
+                },
+                {
+                    "id": "c2",
+                    "text": "Exhaust Sounds Insane",
+                    "start_seconds": 2.4,
+                    "end_seconds": 3.6,
+                    "y": 0.55,
+                    "scale": 1.0,
+                },
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert len(pbody["clip"]["hook_items"]) == 2
+    assert len(pbody["clip"]["caption_items"]) == 2
+
+    # 2. Export MP4 bakes both distinct Hook Banners (with their exact styles & Y coords) and custom captions
+    exp_resp = client.post("/api/clips/timed_overlays_777/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    assert len(captured_ass) == 1
+    ass_text = captured_ass[0]
+    assert "Dialogue: 1,0:00:00.00,0:00:01.50,Hook_highlight," in ass_text
+    assert "WAIT FOR IT" in ass_text
+    assert "Dialogue: 1,0:00:02.20,0:00:03.80,Hook_dark," in ass_text
+    assert "COLD START REVEAL" in ass_text
+    assert "CUSTOM" in ass_text.upper()
+    assert "EXHAUST" in ass_text.upper()
+    assert "REMOVED" not in ass_text.upper()
+
+    baked = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked.width == 1080 and baked.height == 1920
+
+    # 3. Reset captions back to Whisper auto-sync via clear_caption_items=True
+    reset_resp = client.patch(
+        "/api/clips/timed_overlays_777/1",
+        json={
+            "clip_title": "Timed Overlay Short",
+            "reason": "Multi-banner + custom captions test.",
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "layout_mode": "fill",
+            "clear_caption_items": True,
+        },
+    )
+    assert reset_resp.status_code == 200, reset_resp.text
+    assert reset_resp.json()["clip"]["caption_items"] is None
+
+
+
 
 
 

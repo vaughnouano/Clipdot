@@ -89,7 +89,12 @@ from src.renderer import (
     render_stitched_clip,
     render_vertical_clip,
 )
-from src.subtitles import generate_ass_file, remap_words_for_timeline
+from src.subtitles import (
+    TimedCaptionBlock,
+    TimedHookBanner,
+    generate_ass_file,
+    remap_words_for_timeline,
+)
 from src.transcriber import WordTimestamp, transcribe_audio_fallback, transcribe_clip_words
 from src.viral_finder import (
     GeminiUsageMetadata,
@@ -543,6 +548,8 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "thumbnail_scale": float(clip.get("thumbnail_scale", 1.15)),
         "thumbnail_vibrancy": bool(clip.get("thumbnail_vibrancy", True)),
         "timeline_segments": timeline_segments,
+        "hook_items": clip.get("hook_items"),
+        "caption_items": clip.get("caption_items"),
         "total_timeline_duration": total_timeline_duration,
         "inserted_clip_count": inserted_clip_count,
         "has_raw_workspace": has_raw_workspace,
@@ -706,6 +713,32 @@ class TimelineSegmentPayload(BaseModel):
     transition_duration: float = Field(default=0.4, ge=0.1, le=1.5)
 
 
+class HookTrackItemPayload(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    text: str = Field(default="", max_length=160)
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    end_seconds: float = Field(default=4.0, gt=0.0)
+    style: Literal["pill", "dark", "highlight", "bold"] = DEFAULT_HOOK_STYLE
+    y: float = Field(default=DEFAULT_HOOK_Y, ge=0.06, le=0.88)
+    scale: float = Field(default=DEFAULT_HOOK_SCALE, ge=0.65, le=1.55)
+
+
+class WordCuePayload(BaseModel):
+    word: str = Field(default="", max_length=80)
+    start: float = Field(default=0.0, ge=0.0)
+    end: float = Field(default=0.2, ge=0.0)
+
+
+class CaptionTrackItemPayload(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    text: str = Field(default="", max_length=240)
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    end_seconds: float = Field(default=2.0, gt=0.0)
+    words: list[WordCuePayload] | None = None
+    y: float | None = Field(default=None, ge=0.12, le=0.92)
+    scale: float | None = Field(default=None, ge=0.65, le=1.55)
+
+
 class UpdateClipRequest(BaseModel):
     clip_title: str = Field(..., min_length=1, max_length=160)
     reason: str = Field(default="", max_length=500)
@@ -725,13 +758,16 @@ class UpdateClipRequest(BaseModel):
     hook_enabled: bool | None = None
     hook_text: str | None = Field(default=None, max_length=140)
     hook_style: Literal["pill", "dark", "highlight", "bold"] | None = None
-    hook_y: float | None = Field(default=None, ge=0.06, le=0.45)
+    hook_y: float | None = Field(default=None, ge=0.06, le=0.88)
     hook_scale: float | None = Field(default=None, ge=0.65, le=1.55)
     caption_enabled: bool | None = None
     caption_preset: str | None = None
-    caption_position_y: float | None = Field(default=None, ge=0.15, le=0.92)
+    caption_position_y: float | None = Field(default=None, ge=0.12, le=0.92)
     caption_scale: float | None = Field(default=None, ge=0.65, le=1.55)
     timeline_segments: list[TimelineSegmentPayload] | None = None
+    hook_items: list[HookTrackItemPayload] | None = None
+    caption_items: list[CaptionTrackItemPayload] | None = None
+    clear_caption_items: bool = False
     bake_now: bool = False
 
 
@@ -2081,11 +2117,72 @@ def _bake_clip_from_workspace(
 
         effective_words = remap_words_for_timeline(words, main_slices)
 
+    # Parse optional multi-item timeline Hook Banners and custom/edited Caption Blocks
+    raw_hook_items = target.get("hook_items")
+    parsed_hook_items: list[TimedHookBanner] | None = None
+    if isinstance(raw_hook_items, list):
+        parsed_hook_items = [
+            TimedHookBanner(
+                text=str(h.get("text") or "").strip(),
+                start_seconds=max(0.0, float(h.get("start_seconds", 0.0))),
+                end_seconds=max(0.1, float(h.get("end_seconds", 4.0))),
+                style=str(h.get("style") or DEFAULT_HOOK_STYLE),
+                y=float(h.get("y", DEFAULT_HOOK_Y)),
+                scale=float(h.get("scale", DEFAULT_HOOK_SCALE)),
+            )
+            for h in raw_hook_items
+            if isinstance(h, dict) and str(h.get("text") or "").strip()
+        ]
+
+    raw_caption_items = target.get("caption_items")
+    parsed_caption_items: list[TimedCaptionBlock] | None = None
+    if isinstance(raw_caption_items, list):
+        parsed_caption_items = []
+        for c_item in raw_caption_items:
+            if not isinstance(c_item, dict):
+                continue
+            c_text = str(c_item.get("text") or "").strip()
+            if not c_text:
+                continue
+            c_words_raw = c_item.get("words")
+            c_words: list[WordTimestamp] | None = None
+            if isinstance(c_words_raw, list) and c_words_raw:
+                c_words = [
+                    WordTimestamp(
+                        word=str(w.get("word") or ""),
+                        start=float(w.get("start", 0.0)),
+                        end=float(w.get("end", 0.2)),
+                        probability=1.0,
+                    )
+                    for w in c_words_raw
+                    if isinstance(w, dict) and str(w.get("word") or "").strip()
+                ]
+            parsed_caption_items.append(
+                TimedCaptionBlock(
+                    text=c_text,
+                    start_seconds=max(0.0, float(c_item.get("start_seconds", 0.0))),
+                    end_seconds=max(0.1, float(c_item.get("end_seconds", 2.0))),
+                    words=c_words,
+                    y=float(c_item["y"]) if c_item.get("y") is not None else None,
+                    scale=float(c_item["scale"]) if c_item.get("scale") is not None else None,
+                )
+            )
+
+    has_any_captions = (
+        clip_caption_enabled
+        and (
+            (parsed_caption_items is not None and len(parsed_caption_items) > 0)
+            or (parsed_caption_items is None and len(effective_words) > 0)
+        )
+    )
+    has_any_hooks = (
+        (parsed_hook_items is not None and len(parsed_hook_items) > 0)
+        or (parsed_hook_items is None and clip_hook_enabled and bool(clip_hook_text.strip()))
+    )
+
     try:
         ass_path: Path | None = None
-        if (layout_mode != "uncropped" or use_stitched) and (
-            (clip_caption_enabled and effective_words) or (clip_hook_enabled and clip_hook_text.strip())
-        ):
+        if (layout_mode != "uncropped" or use_stitched) and (has_any_captions or has_any_hooks):
             ass_path = generate_ass_file(
                 words=effective_words,
                 output_path=edit_work_dir / "captions.ass",
@@ -2100,6 +2197,8 @@ def _bake_clip_from_workspace(
                 hook_scale=clip_hook_scale,
                 clip_duration=clip_dur,
                 hook_spans=hook_spans if use_stitched else None,
+                hook_items=parsed_hook_items,
+                caption_items=parsed_caption_items,
             )
 
         existing_file = Path(target.get("file_path", ""))
@@ -2266,6 +2365,25 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     )
     timeline_changed = payload.timeline_segments is not None and new_timeline_dicts != old_timeline
 
+    old_hook_items = target.get("hook_items")
+    new_hook_items_dicts = (
+        [item.model_dump() for item in payload.hook_items]
+        if payload.hook_items is not None
+        else old_hook_items
+    )
+    hook_items_changed = payload.hook_items is not None and new_hook_items_dicts != old_hook_items
+
+    old_caption_items = target.get("caption_items")
+    if payload.clear_caption_items:
+        new_caption_items_dicts = None
+        caption_items_changed = old_caption_items is not None
+    elif payload.caption_items is not None:
+        new_caption_items_dicts = [item.model_dump() for item in payload.caption_items]
+        caption_items_changed = new_caption_items_dicts != old_caption_items
+    else:
+        new_caption_items_dicts = old_caption_items
+        caption_items_changed = False
+
     timing_changed = abs(payload.start_seconds - old_start) > 0.1 or abs(payload.end_seconds - old_end) > 0.1
     visual_changed = (
         payload.layout_mode != old_mode
@@ -2289,6 +2407,8 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or abs(new_cap_y - old_cap_y) > 0.005
         or abs(new_cap_scale - old_cap_scale) > 0.005
         or timeline_changed
+        or hook_items_changed
+        or caption_items_changed
     )
 
     target["clip_title"] = payload.clip_title.strip()
@@ -2325,6 +2445,15 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         target["caption_scale"] = round(new_cap_scale, 3)
         if payload.timeline_segments is not None:
             target["timeline_segments"] = new_timeline_dicts
+        if payload.hook_items is not None:
+            target["hook_items"] = new_hook_items_dicts
+            target["hook_enabled"] = len(new_hook_items_dicts or []) > 0
+            if new_hook_items_dicts:
+                target["hook_text"] = str(new_hook_items_dicts[0].get("text") or new_hook_text)
+        if payload.clear_caption_items:
+            target.pop("caption_items", None)
+        elif payload.caption_items is not None:
+            target["caption_items"] = new_caption_items_dicts
         target["render_dirty"] = True
         reused_workspace = True
         instant_saved = True

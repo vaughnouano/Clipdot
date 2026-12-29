@@ -35,6 +35,30 @@ class CaptionChunk:
         return self.words[-1].end
 
 
+@dataclass(frozen=True)
+class TimedHookBanner:
+    """A single independently timed & positioned Hook Banner on the timeline."""
+
+    text: str
+    start_seconds: float
+    end_seconds: float
+    style: str = DEFAULT_HOOK_STYLE
+    y: float = DEFAULT_HOOK_Y
+    scale: float = DEFAULT_HOOK_SCALE
+
+
+@dataclass(frozen=True)
+class TimedCaptionBlock:
+    """A single draggable, trimmable, editable caption phrase block on the timeline."""
+
+    text: str
+    start_seconds: float
+    end_seconds: float
+    words: list[WordTimestamp] | None = None
+    y: float | None = None
+    scale: float | None = None
+
+
 def hex_to_ass_color(hex_color: str, alpha: int = 0) -> str:
     """Convert `#RRGGBB` into ASS `&HAABBGGRR` color string."""
     cleaned = hex_color.strip().lstrip("#")
@@ -165,8 +189,13 @@ def group_words_into_chunks(
     return chunks
 
 
-def _build_hook_style_line(font_name: str, hook_style: str, hook_scale: float) -> str:
-    """Build the ASS `[V4+ Styles]` definition for the persistent Top Hook Banner."""
+def _build_hook_style_line(
+    font_name: str,
+    hook_style: str,
+    hook_scale: float,
+    style_name: str = "Hook",
+) -> str:
+    """Build an ASS `[V4+ Styles]` definition for a Top Hook Banner style."""
     mode = (hook_style or DEFAULT_HOOK_STYLE).strip().lower()
     scale = max(0.65, min(1.55, float(hook_scale)))
     font_size = max(32, int(round(56 * scale)))
@@ -205,9 +234,42 @@ def _build_hook_style_line(font_name: str, hook_style: str, hook_scale: float) -
         shadow = 0.0
 
     return (
-        f"Style: Hook,{font_name},{font_size},{primary},{primary},{box_fill},{back},"
+        f"Style: {style_name},{font_name},{font_size},{primary},{primary},{box_fill},{back},"
         f"-1,0,0,0,100,100,0,0,{border_style},{outline:.1f},{shadow:.1f},5,70,70,80,1"
     )
+
+
+def _synthesize_block_words(
+    text: str,
+    start_seconds: float,
+    end_seconds: float,
+    existing_words: list[WordTimestamp] | None = None,
+) -> list[WordTimestamp]:
+    """Return usable per-word timestamps for a TimedCaptionBlock."""
+    tokens = [t for t in text.strip().split() if t]
+    if not tokens:
+        return []
+    s = max(0.0, float(start_seconds))
+    e = max(s + 0.1, float(end_seconds))
+
+    if existing_words and len(existing_words) == len(tokens):
+        out: list[WordTimestamp] = []
+        for tok, w in zip(tokens, existing_words):
+            ws = max(s, min(e - 0.04, float(w.start)))
+            we = max(ws + 0.04, min(e, float(w.end)))
+            out.append(WordTimestamp(word=tok, start=ws, end=we, probability=w.probability))
+        return out
+
+    step = (e - s) / len(tokens)
+    return [
+        WordTimestamp(
+            word=tok,
+            start=round(s + idx * step, 3),
+            end=round(s + (idx + 1) * step, 3),
+            probability=1.0,
+        )
+        for idx, tok in enumerate(tokens)
+    ]
 
 
 def build_ass_content(
@@ -226,12 +288,14 @@ def build_ass_content(
     clip_duration: float | None = None,
     time_offset: float = 0.0,
     hook_spans: list[tuple[float, float]] | None = None,
+    hook_items: list[TimedHookBanner] | None = None,
+    caption_items: list[TimedCaptionBlock] | None = None,
 ) -> str:
     """
     Generate complete Advanced SubStation Alpha (.ass) subtitle text for 1080x1920 video.
 
-    Supports both dynamic word-by-word captions (with custom vertical position & scale)
-    and an optional persistent AI Top Hook Banner rendered in the same single FFmpeg pass.
+    Supports both legacy auto-chunked captions + persistent top hook AND full timeline-level
+    multi-item `hook_items` and editable/draggable `caption_items` anywhere on the video.
     """
     style = preset or CAPTION_PRESETS[DEFAULT_CAPTION_PRESET]
     cap_scale = max(0.65, min(1.55, float(caption_scale)))
@@ -253,7 +317,13 @@ def build_ass_content(
         cap_y_px = int(round(clamped_y * play_res_y))
         cap_pos_tag = f"{{\\an5\\pos({play_res_x // 2},{cap_y_px})}}"
 
-    hook_style_line = _build_hook_style_line(style.font_name, hook_style, hook_scale)
+    hook_style_lines = [
+        _build_hook_style_line(style.font_name, hook_style, hook_scale, "Hook"),
+        _build_hook_style_line(style.font_name, "pill", 1.0, "Hook_pill"),
+        _build_hook_style_line(style.font_name, "dark", 1.0, "Hook_dark"),
+        _build_hook_style_line(style.font_name, "highlight", 1.0, "Hook_highlight"),
+        _build_hook_style_line(style.font_name, "bold", 1.0, "Hook_bold"),
+    ]
 
     header = f"""[Script Info]
 Title: Clipdot Auto-Captions
@@ -266,7 +336,7 @@ PlayResY: {play_res_y}
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{style.font_name},{font_size},{primary_ass},{highlight_ass},{outline_ass},{shadow_ass},-1,0,0,0,100,100,0,0,1,{outline_w:.1f},{shadow_d:.1f},{cap_alignment},{style.margin_lr},{style.margin_lr},{style.margin_v},1
-{hook_style_line}
+{chr(10).join(hook_style_lines)}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -275,42 +345,126 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events: list[str] = []
     offset = max(0.0, float(time_offset))
 
-    # Optional persistent Top Hook Banner (Layer 1 so it sits cleanly above any video/caption layer)
-    cleaned_hook = (hook_text or "").strip()
-    if hook_enabled and cleaned_hook:
-        clamped_hook_y = max(0.06, min(0.88, float(hook_y)))
-        hook_y_px = int(round(clamped_hook_y * play_res_y))
-        wrapped_hook = _wrap_hook_lines(cleaned_hook, max_chars=24)
-        if wrapped_hook:
-            if hook_spans:
-                merged_spans: list[tuple[float, float]] = []
-                for raw_s, raw_e in sorted(hook_spans):
-                    if raw_e <= raw_s + 0.05:
-                        continue
-                    if merged_spans and raw_s <= merged_spans[-1][1] + 0.05:
-                        merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], raw_e))
-                    else:
-                        merged_spans.append((raw_s, raw_e))
-                for span_s, span_e in merged_spans:
+    # Layer 1: Multi-item timed Hook Banners (preferred) OR legacy single persistent hook
+    if hook_items is not None:
+        for h_item in sorted(hook_items, key=lambda x: x.start_seconds):
+            wrapped = _wrap_hook_lines(h_item.text, max_chars=24)
+            s_t = max(0.0, float(h_item.start_seconds))
+            e_t = float(h_item.end_seconds)
+            if not wrapped or e_t <= s_t + 0.05:
+                continue
+            mode = (h_item.style or DEFAULT_HOOK_STYLE).strip().lower()
+            if mode not in ("pill", "dark", "highlight", "bold"):
+                mode = "pill"
+            clamped_y = max(0.06, min(0.88, float(h_item.y)))
+            y_px = int(round(clamped_y * play_res_y))
+            sc_pct = int(round(max(0.65, min(1.55, float(h_item.scale))) * 100))
+            events.append(
+                f"Dialogue: 1,{format_ass_time(s_t)},{format_ass_time(e_t)},"
+                f"Hook_{mode},,0,0,0,,{{\\an5\\pos({play_res_x // 2},{y_px})\\fscx{sc_pct}\\fscy{sc_pct}}}{wrapped}"
+            )
+    else:
+        cleaned_hook = (hook_text or "").strip()
+        if hook_enabled and cleaned_hook:
+            clamped_hook_y = max(0.06, min(0.88, float(hook_y)))
+            hook_y_px = int(round(clamped_hook_y * play_res_y))
+            wrapped_hook = _wrap_hook_lines(cleaned_hook, max_chars=24)
+            if wrapped_hook:
+                if hook_spans:
+                    merged_spans: list[tuple[float, float]] = []
+                    for raw_s, raw_e in sorted(hook_spans):
+                        if raw_e <= raw_s + 0.05:
+                            continue
+                        if merged_spans and raw_s <= merged_spans[-1][1] + 0.05:
+                            merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], raw_e))
+                        else:
+                            merged_spans.append((raw_s, raw_e))
+                    for span_s, span_e in merged_spans:
+                        events.append(
+                            f"Dialogue: 1,{format_ass_time(span_s)},{format_ass_time(span_e)},"
+                            f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
+                        )
+                else:
+                    max_word_end = words[-1].end if words else 0.0
+                    banner_len = max(
+                        float(clip_duration or 0.0),
+                        max_word_end + 1.0,
+                        60.0 if clip_duration is None else 0.5,
+                    )
+                    banner_start = offset
+                    banner_end = offset + banner_len
                     events.append(
-                        f"Dialogue: 1,{format_ass_time(span_s)},{format_ass_time(span_e)},"
+                        f"Dialogue: 1,{format_ass_time(banner_start)},{format_ass_time(banner_end)},"
                         f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
                     )
-            else:
-                max_word_end = words[-1].end if words else 0.0
-                banner_len = max(
-                    float(clip_duration or 0.0),
-                    max_word_end + 1.0,
-                    60.0 if clip_duration is None else 0.5,
-                )
-                banner_start = offset
-                banner_end = offset + banner_len
-                events.append(
-                    f"Dialogue: 1,{format_ass_time(banner_start)},{format_ass_time(banner_end)},"
-                    f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
-                )
 
-    if caption_enabled and words:
+    # Layer 0: Custom/edited timeline Caption Blocks (when provided) OR auto-chunked Whisper words
+    if caption_items is not None:
+        if caption_enabled:
+            sorted_blocks = sorted(caption_items, key=lambda b: b.start_seconds)
+            for blk_idx, blk in enumerate(sorted_blocks):
+                blk_words = _synthesize_block_words(
+                    blk.text, blk.start_seconds, blk.end_seconds, blk.words
+                )
+                if not blk_words:
+                    continue
+                next_blk_start = (
+                    sorted_blocks[blk_idx + 1].start_seconds
+                    if blk_idx + 1 < len(sorted_blocks)
+                    else None
+                )
+                blk_y = blk.y if blk.y is not None else (caption_position_y if use_custom_pos else 0.78)
+                blk_y_px = int(round(max(0.12, min(0.92, float(blk_y))) * play_res_y))
+                blk_scale_ratio = (
+                    max(0.65, min(1.55, float(blk.scale))) / cap_scale
+                    if blk.scale is not None
+                    else 1.0
+                )
+                base_sc = int(round(blk_scale_ratio * 100))
+                active_sc = int(round(blk_scale_ratio * 106))
+                blk_pos_tag = (
+                    f"{{\\an5\\pos({play_res_x // 2},{blk_y_px})\\fscx{base_sc}\\fscy{base_sc}}}"
+                )
+                display_tokens = [
+                    escape_ass_text(w.word.upper() if style.uppercase else w.word) for w in blk_words
+                ]
+
+                if not style.active_word_highlight:
+                    s_t = max(0.0, float(blk.start_seconds))
+                    e_t = max(s_t + 0.08, float(blk.end_seconds))
+                    if next_blk_start is not None and e_t > next_blk_start:
+                        e_t = max(s_t + 0.04, next_blk_start)
+                    events.append(
+                        f"Dialogue: 0,{format_ass_time(s_t)},{format_ass_time(e_t)},"
+                        f"Default,,0,0,0,,{blk_pos_tag}{' '.join(display_tokens)}"
+                    )
+                    continue
+
+                for word_idx, w in enumerate(blk_words):
+                    w_start = w.start
+                    if word_idx + 1 < len(blk_words):
+                        w_end = max(w.end, blk_words[word_idx + 1].start)
+                    else:
+                        w_end = max(w.end, float(blk.end_seconds))
+                        if next_blk_start is not None and w_end > next_blk_start:
+                            w_end = max(w_start + 0.04, next_blk_start)
+                    if w_end <= w_start:
+                        w_end = w_start + 0.04
+
+                    styled_parts: list[str] = []
+                    for idx, tok in enumerate(display_tokens):
+                        if idx == word_idx:
+                            styled_parts.append(
+                                f"{{\\c{highlight_ass}\\fscx{active_sc}\\fscy{active_sc}}}{tok}"
+                                f"{{\\c{primary_ass}\\fscx{base_sc}\\fscy{base_sc}}}"
+                            )
+                        else:
+                            styled_parts.append(tok)
+                    events.append(
+                        f"Dialogue: 0,{format_ass_time(w_start)},{format_ass_time(w_end)},"
+                        f"Default,,0,0,0,,{blk_pos_tag}{' '.join(styled_parts)}"
+                    )
+    elif caption_enabled and words:
         chunks = group_words_into_chunks(
             words=words,
             max_words=style.max_words_per_chunk,
@@ -382,8 +536,10 @@ def generate_ass_file(
     clip_duration: float | None = None,
     time_offset: float = 0.0,
     hook_spans: list[tuple[float, float]] | None = None,
+    hook_items: list[TimedHookBanner] | None = None,
+    caption_items: list[TimedCaptionBlock] | None = None,
 ) -> Path:
-    """Write a styled .ass subtitle file (word captions + optional top hook banner) and return its Path."""
+    """Write a styled .ass subtitle file (word captions + optional top hook banners) and return its Path."""
     preset = CAPTION_PRESETS.get(preset_name, CAPTION_PRESETS[DEFAULT_CAPTION_PRESET])
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ass_text = build_ass_content(
@@ -400,6 +556,8 @@ def generate_ass_file(
         clip_duration=clip_duration,
         time_offset=time_offset,
         hook_spans=hook_spans,
+        hook_items=hook_items,
+        caption_items=caption_items,
     )
     output_path.write_text(ass_text, encoding="utf-8")
     return output_path

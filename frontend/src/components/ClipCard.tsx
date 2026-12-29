@@ -17,12 +17,21 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
-  findActiveCaptionState,
+  buildAutoCaptionItemsFromWords,
+  computeTimelineSpans,
+  findActiveCaptionItem,
+  findActiveHookItems,
   getHookBannerStyle,
-  groupWordsIntoChunks,
   resolveCaptionPreset,
 } from "@/lib/overlays";
-import type { CaptionPresetInfo, RenderedClip, TimelineSegment, WordCue } from "@/types";
+import type {
+  CaptionPresetInfo,
+  CaptionTrackItem,
+  HookTrackItem,
+  RenderedClip,
+  TimelineSegment,
+  WordCue,
+} from "@/types";
 
 declare global {
   interface Window {
@@ -193,17 +202,54 @@ export function ClipCard({
     return () => cancelAnimationFrame(rafId);
   }, [isLivePreview, isPlaying, safeSegIdx, segments.length, currentSeg]);
 
-  const captionChunks = useMemo(() => groupWordsIntoChunks(words), [words]);
+  const { spans } = useMemo(() => computeTimelineSpans(segments), [segments]);
+  const currentSpan = spans[safeSegIdx] ?? spans[0];
+  const timelinePlayTime = currentSpan
+    ? Math.max(
+        0,
+        currentSpan.actualStart + Math.max(0, playTime - (currentSpan.segment.trim_start ?? 0))
+      )
+    : playTime;
+
+  const effectiveHookItems: HookTrackItem[] = useMemo(() => {
+    if (Array.isArray(clip.hook_items)) return clip.hook_items;
+    if (clip.hook_enabled && clip.hook_text?.trim()) {
+      const mSpans = spans.filter((s) => s.role === "main");
+      const s = mSpans[0]?.timelineStart ?? 0;
+      const e = mSpans[mSpans.length - 1]?.timelineEnd ?? Math.max(1, durationSecs);
+      return [
+        {
+          id: "legacy_hook",
+          text: clip.hook_text.trim(),
+          start_seconds: s,
+          end_seconds: e,
+          style: clip.hook_style || "pill",
+          y: clip.hook_y ?? 0.14,
+          scale: clip.hook_scale ?? 1.0,
+        },
+      ];
+    }
+    return [];
+  }, [clip, spans, durationSecs]);
+
+  const effectiveCaptionItems: CaptionTrackItem[] = useMemo(() => {
+    if (Array.isArray(clip.caption_items)) return clip.caption_items;
+    return buildAutoCaptionItemsFromWords(words, spans);
+  }, [clip.caption_items, words, spans]);
+
+  const activeCardHooks = useMemo(
+    () => (isLivePreview ? findActiveHookItems(effectiveHookItems, timelinePlayTime) : []),
+    [isLivePreview, effectiveHookItems, timelinePlayTime]
+  );
   const activeCaption = useMemo(
     () =>
-      isLivePreview && isCurrentMain && clip.caption_enabled
-        ? findActiveCaptionState(captionChunks, playTime)
+      isLivePreview && clip.caption_enabled
+        ? findActiveCaptionItem(effectiveCaptionItems, timelinePlayTime)
         : null,
-    [isLivePreview, isCurrentMain, clip.caption_enabled, captionChunks, playTime]
+    [isLivePreview, clip.caption_enabled, effectiveCaptionItems, timelinePlayTime]
   );
 
   const activeCaptionStyle = resolveCaptionPreset(captionPresets, clip.caption_preset);
-  const hookVisual = getHookBannerStyle(clip.hook_style || "pill", clip.hook_scale ?? 1.0, 12.5);
 
   const hasCustomCrop =
     mode !== "fill" ||
@@ -228,7 +274,6 @@ export function ClipCard({
   const gamePosY = `${Math.round((0.5 + 0.5 * (clip.game_y ?? 0)) * 100)}%`;
   const splitPct = Math.round((clip.split_ratio ?? 0.36) * 100);
   const wideScale = Math.min(0.95, Math.max(0.55, clip.crop_zoom ?? 0.58));
-  const liveCapFontPx = Math.round(14.5 * (clip.caption_scale ?? 1.0) * 10) / 10;
 
   function syncAuxPlay(mainEl: HTMLVideoElement) {
     setIsPlaying(true);
@@ -522,33 +567,39 @@ export function ClipCard({
           />
         )}
 
-        {/* LIVE TOP HOOK BANNER OVERLAY (instant zero-render preview on Main Clip) */}
-        {isLivePreview && isCurrentMain && !isUncropped && clip.hook_enabled && clip.hook_text?.trim() && (
-          <div
-            style={{ top: `${Math.round((clip.hook_y ?? 0.14) * 100)}%` }}
-            className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
-          >
-            <div className={`max-w-[92%] ${hookVisual.className}`} style={hookVisual.inlineStyle}>
-              {clip.hook_text.trim()}
-            </div>
-          </div>
-        )}
+        {/* LIVE TIMED HOOK BANNERS OVERLAY (instant zero-render preview across ALL stitched clips) */}
+        {isLivePreview &&
+          !isUncropped &&
+          activeCardHooks.map((hItem) => {
+            const hv = getHookBannerStyle(hItem.style, hItem.scale, 12.5);
+            return (
+              <div
+                key={hItem.id}
+                style={{ top: `${Math.round(hItem.y * 100)}%` }}
+                className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
+              >
+                <div className={`max-w-[92%] ${hv.className}`} style={hv.inlineStyle}>
+                  {hItem.text.trim()}
+                </div>
+              </div>
+            );
+          })}
 
-        {/* LIVE WORD-BY-WORD SYNCED CAPTIONS OVERLAY (instant zero-render preview on Main Clip) */}
-        {isLivePreview && isCurrentMain && !isUncropped && clip.caption_enabled && activeCaption && (
+        {/* LIVE WORD-BY-WORD SYNCED CAPTIONS OVERLAY (instant zero-render preview across ALL clips) */}
+        {isLivePreview && !isUncropped && clip.caption_enabled && activeCaption && (
           <div
-            style={{ top: `${Math.round((clip.caption_position_y ?? 0.78) * 100)}%` }}
+            style={{ top: `${Math.round((activeCaption.item.y ?? clip.caption_position_y ?? 0.78) * 100)}%` }}
             className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
           >
             <div
               className="flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-1"
               style={{
-                fontSize: `${liveCapFontPx}px`,
+                fontSize: `${Math.round(14.5 * (activeCaption.item.scale ?? clip.caption_scale ?? 1.0) * 10) / 10}px`,
                 textShadow:
                   "0 2px 6px rgba(0,0,0,0.92), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
               }}
             >
-              {activeCaption.chunk.words.map((w, wi) => {
+              {activeCaption.words.map((w, wi) => {
                 const text = activeCaptionStyle.uppercase ? w.word.toUpperCase() : w.word;
                 const isWordActive =
                   activeCaptionStyle.active_word_highlight && wi === activeCaption.activeWordIndex;

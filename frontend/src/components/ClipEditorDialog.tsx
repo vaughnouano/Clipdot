@@ -6,6 +6,7 @@ import {
   Captions,
   Check,
   Clock,
+  Copy,
   Crop,
   Download,
   Film,
@@ -29,6 +30,8 @@ import {
   VolumeX,
   X,
   Zap,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { FACE_CORNER_COORDS, type FaceCornerPreset } from "@/components/Sidebar";
 import { Badge } from "@/components/ui/badge";
@@ -45,16 +48,22 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import {
-  findActiveCaptionState,
+  buildAutoCaptionItemsFromWords,
+  computeTimelineSpans,
+  findActiveCaptionItem,
+  findActiveHookItems,
   getHookBannerStyle,
-  groupWordsIntoChunks,
   HOOK_STYLE_OPTIONS,
+  remapCaptionItemWords,
   resolveCaptionPreset,
+  type ComputedTimelineSpan,
 } from "@/lib/overlays";
 import type {
   CaptionPresetInfo,
+  CaptionTrackItem,
   ClipJobGroup,
   HookStyle,
+  HookTrackItem,
   LayoutMode,
   RenderedClip,
   TimelineSegment,
@@ -113,6 +122,9 @@ export interface ClipEditPayload {
     transition_type: TransitionType;
     transition_duration: number;
   }[];
+  hook_items?: HookTrackItem[];
+  caption_items?: CaptionTrackItem[];
+  clear_caption_items?: boolean;
 }
 
 export interface ThumbnailGeneratePayload {
@@ -150,15 +162,6 @@ interface ClipEditorDialogProps {
   onGenerateThumbnail: (clip: RenderedClip, payload: ThumbnailGeneratePayload) => Promise<RenderedClip>;
 }
 
-interface ComputedSegmentSpan {
-  segment: TimelineSegment;
-  index: number;
-  timelineStart: number;
-  timelineEnd: number;
-  effectiveDuration: number;
-  role: "before" | "main" | "after";
-}
-
 function formatMmss(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   const mins = Math.floor(total / 60);
@@ -172,6 +175,34 @@ function formatTimecode(seconds: number): string {
   const secs = Math.floor(clamped % 60);
   const tenths = Math.floor((clamped % 1) * 10);
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+function serializeHookItemsForCompare(items: HookTrackItem[]) {
+  return items.map((h) => ({
+    id: h.id,
+    text: h.text.trim(),
+    start_seconds: Number(h.start_seconds.toFixed(2)),
+    end_seconds: Number(h.end_seconds.toFixed(2)),
+    style: h.style,
+    y: Number(h.y.toFixed(3)),
+    scale: Number(h.scale.toFixed(3)),
+  }));
+}
+
+function serializeCaptionItemsForCompare(items: CaptionTrackItem[]) {
+  return items.map((c) => ({
+    id: c.id,
+    text: c.text.trim(),
+    start_seconds: Number(c.start_seconds.toFixed(2)),
+    end_seconds: Number(c.end_seconds.toFixed(2)),
+    words: c.words?.map((w) => ({
+      word: w.word,
+      start: Number(w.start.toFixed(3)),
+      end: Number(w.end.toFixed(3)),
+    })),
+    y: c.y != null ? Number(c.y.toFixed(3)) : null,
+    scale: c.scale != null ? Number(c.scale.toFixed(3)) : null,
+  }));
 }
 
 function serializeSegmentsForCompare(segs: TimelineSegment[]) {
@@ -264,6 +295,28 @@ export function ClipEditorDialog({
   const [selectedTransitionSegId, setSelectedTransitionSegId] = useState<string | null>(null);
   const [uploadingSlot, setUploadingSlot] = useState<"before" | "after" | null>(null);
 
+  // Multi-item Timed Hook Banners & Draggable/Editable Caption Blocks
+  const [hookItems, setHookItems] = useState<HookTrackItem[]>([]);
+  const [initialHookItemsJson, setInitialHookItemsJson] = useState("[]");
+  const [selectedHookId, setSelectedHookId] = useState<string | null>(null);
+
+  const [captionItems, setCaptionItems] = useState<CaptionTrackItem[]>([]);
+  const [captionsCustomized, setCaptionsCustomized] = useState(false);
+  const [initialCaptionItemsJson, setInitialCaptionItemsJson] = useState("null");
+  const [selectedCaptionId, setSelectedCaptionId] = useState<string | null>(null);
+
+  // Timeline Zoom, Scrub & Drag-and-Drop Visual Feedback State
+  const [timelineZoom, setTimelineZoom] = useState(1);
+  const [isScrubbingPlayhead, setIsScrubbingPlayhead] = useState(false);
+  const [dragReorderState, setDragReorderState] = useState<{
+    segId: string;
+    dropIndex: number;
+  } | null>(null);
+  const [activeTrimTip, setActiveTrimTip] = useState<{
+    label: string;
+    pct: number;
+  } | null>(null);
+
   // Live Playable Sequencer Monitor State
   const [words, setWords] = useState<WordCue[]>([]);
   const [playhead, setPlayhead] = useState(0);
@@ -276,9 +329,11 @@ export function ClipEditorDialog({
 
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const auxVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const pendingInsertPosRef = useRef<"before" | "after">("before");
-  const timelineRulerRef = useRef<HTMLDivElement | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const timelineCanvasRef = useRef<HTMLDivElement | null>(null);
   const desiredLocalSeekRef = useRef<number | null>(null);
 
   // Initialize studio state whenever clip opens
@@ -353,6 +408,51 @@ export function ClipEditorDialog({
     setInitialSegJson(JSON.stringify(serializeSegmentsForCompare(initSegs)));
     setSelectedSegId(initSegs[0]?.id || "main");
     setSelectedTransitionSegId(null);
+
+    // Hydrate timed Hook Banners (preserving saved multi-item list OR seeding 1 banner over Main)
+    const initComputed = computeTimelineSpans(initSegs);
+    let initHooks: HookTrackItem[];
+    if (Array.isArray(clip.hook_items)) {
+      initHooks = clip.hook_items.map((h) => ({ ...h }));
+    } else if ((clip.hook_enabled ?? true) && (clip.hook_text ?? clip.clip_title ?? "").trim()) {
+      const mStart = initComputed.mainSpans[0]?.timelineStart ?? 0;
+      const mEnd =
+        initComputed.mainSpans[initComputed.mainSpans.length - 1]?.timelineEnd ??
+        initComputed.totalDuration;
+      initHooks = [
+        {
+          id: "hook_main",
+          text: (clip.hook_text ?? clip.clip_title ?? "").trim(),
+          start_seconds: Number(mStart.toFixed(2)),
+          end_seconds: Number(Math.max(mStart + 0.5, mEnd).toFixed(2)),
+          style: clip.hook_style || "pill",
+          y: Number((clip.hook_y ?? 0.14).toFixed(2)),
+          scale: Number((clip.hook_scale ?? 1.0).toFixed(2)),
+        },
+      ];
+    } else {
+      initHooks = [];
+    }
+    setHookItems(initHooks);
+    setInitialHookItemsJson(JSON.stringify(serializeHookItemsForCompare(initHooks)));
+    setSelectedHookId(null);
+
+    // Hydrate custom Caption Blocks if already saved, else auto-sync from Whisper words
+    if (Array.isArray(clip.caption_items)) {
+      const initCaps = clip.caption_items.map((c) => ({ ...c }));
+      setCaptionItems(initCaps);
+      setCaptionsCustomized(true);
+      setInitialCaptionItemsJson(JSON.stringify(serializeCaptionItemsForCompare(initCaps)));
+    } else {
+      setCaptionItems([]);
+      setCaptionsCustomized(false);
+      setInitialCaptionItemsJson("null");
+    }
+    setSelectedCaptionId(null);
+    setTimelineZoom(1);
+    setIsScrubbingPlayhead(false);
+    setDragReorderState(null);
+    setActiveTrimTip(null);
     setPlayhead(0);
     setIsPlaying(false);
     setCancellingEdit(false);
@@ -412,39 +512,24 @@ export function ClipEditorDialog({
     return () => window.clearTimeout(handle);
   }, [clip, open, activeTab, thumbTime]);
 
-  // Compute proportional timeline spans for all segments (supporting split Main slices!)
-  const { spans, totalDuration, mainSpans } = useMemo(() => {
-    const firstMainIdx = segments.findIndex((s) => s.kind === "main");
-    let cursor = 0;
-    const list: ComputedSegmentSpan[] = segments.map((seg, idx) => {
-      const ts = Math.max(0, seg.trim_start ?? 0);
-      const te = Math.max(ts + 0.2, seg.trim_end ?? seg.duration);
-      const eff = Math.max(0.2, Number((te - ts).toFixed(2)));
-      const start = cursor;
-      cursor += eff;
-      const role: "before" | "main" | "after" =
-        seg.kind === "main" ? "main" : firstMainIdx >= 0 && idx < firstMainIdx ? "before" : "after";
-      return {
-        segment: seg,
-        index: idx,
-        timelineStart: start,
-        timelineEnd: cursor,
-        effectiveDuration: eff,
-        role,
-      };
-    });
-    return {
-      spans: list,
-      totalDuration: Math.max(0.5, cursor),
-      mainSpans: list.filter((s) => s.role === "main"),
-    };
-  }, [segments]);
+  // Compute exact overlap-matched timeline spans (1:1 with FFmpeg xfade output!)
+  const { spans, totalDuration, mainSpans } = useMemo(
+    () => computeTimelineSpans(segments),
+    [segments]
+  );
+
+  // Auto-synced Whisper caption blocks (recalculated live as MAIN slices move/split until user customizes)
+  const autoCaptionItems = useMemo(
+    () => buildAutoCaptionItemsFromWords(words, spans),
+    [words, spans]
+  );
+  const displayedCaptionItems = captionsCustomized ? captionItems : autoCaptionItems;
 
   // Determine which segment is currently under the playhead
   const activeSpan = useMemo(() => {
     if (spans.length === 0) return null;
     for (const sp of spans) {
-      if (playhead < sp.timelineEnd - 0.01) return sp;
+      if (playhead < sp.timelineEnd - 0.005) return sp;
     }
     return spans[spans.length - 1];
   }, [spans, playhead]);
@@ -452,22 +537,27 @@ export function ClipEditorDialog({
   const activeMediaUrl = activeSpan?.segment.media_url || clip?.raw_video_url || clip?.media_url || "";
   const activeSegId = activeSpan?.segment.id || "main";
   const isOnMainSegment = activeSpan?.segment.kind === "main";
-  const mainLocalTime =
-    isOnMainSegment && activeSpan
-      ? Math.max(0, (activeSpan.segment.trim_start ?? 0) + (playhead - activeSpan.timelineStart))
-      : null;
+
+  // Live Hook Banners & Captions visible at the exact current playhead across ALL clips
+  const activeHookItems = useMemo(
+    () => findActiveHookItems(hookItems, playhead),
+    [hookItems, playhead]
+  );
+  const activeCaptionState = useMemo(() => {
+    if (!captionEnabled) return null;
+    return findActiveCaptionItem(displayedCaptionItems, playhead);
+  }, [captionEnabled, displayedCaptionItems, playhead]);
 
   // Compute live CSS transition effect when playhead crosses an active transition seam!
   const liveTransitionFx = useMemo(() => {
     if (!activeSpan || activeTab === "thumbnail") {
       return { videoStyle: undefined as React.CSSProperties | undefined, flashOverlay: null as string | null, flashOpacity: 0 };
     }
-    // Check outgoing transition leaving activeSpan into activeSpan.index + 1
     const outType = activeSpan.segment.transition_type || "none";
     const outHalf = Math.min(0.6, (activeSpan.segment.transition_duration ?? 0.4) * 0.5);
     const timeToEnd = activeSpan.timelineEnd - playhead;
     if (activeSpan.index < spans.length - 1 && outType !== "none" && timeToEnd >= 0 && timeToEnd < outHalf) {
-      const p = 1 - timeToEnd / Math.max(0.05, outHalf); // 0 -> 1 leaving
+      const p = 1 - timeToEnd / Math.max(0.05, outHalf);
       if (outType === "fade") return { videoStyle: { opacity: Math.max(0.15, 1 - p * 0.85) }, flashOverlay: null, flashOpacity: 0 };
       if (outType === "fadeblack") return { videoStyle: undefined, flashOverlay: "#000000", flashOpacity: Math.min(0.96, p) };
       if (outType === "fadewhite") return { videoStyle: undefined, flashOverlay: "#FFFFFF", flashOpacity: Math.min(0.96, p) };
@@ -479,14 +569,13 @@ export function ClipEditorDialog({
       }
     }
 
-    // Check incoming transition arriving from spans[activeSpan.index - 1]
     if (activeSpan.index > 0) {
       const prevSeg = spans[activeSpan.index - 1].segment;
       const inType = prevSeg.transition_type || "none";
       const inHalf = Math.min(0.6, (prevSeg.transition_duration ?? 0.4) * 0.5);
       const timeFromStart = playhead - activeSpan.timelineStart;
       if (inType !== "none" && timeFromStart >= 0 && timeFromStart < inHalf) {
-        const p = 1 - timeFromStart / Math.max(0.05, inHalf); // 1 -> 0 entering
+        const p = 1 - timeFromStart / Math.max(0.05, inHalf);
         if (inType === "fade") return { videoStyle: { opacity: Math.max(0.15, 1 - p * 0.85) }, flashOverlay: null, flashOpacity: 0 };
         if (inType === "fadeblack") return { videoStyle: undefined, flashOverlay: "#000000", flashOpacity: Math.min(0.96, p) };
         if (inType === "fadewhite") return { videoStyle: undefined, flashOverlay: "#FFFFFF", flashOpacity: Math.min(0.96, p) };
@@ -502,26 +591,29 @@ export function ClipEditorDialog({
     return { videoStyle: undefined, flashOverlay: null, flashOpacity: 0 };
   }, [activeSpan, spans, playhead, activeTab]);
 
-  const captionChunks = useMemo(() => groupWordsIntoChunks(words), [words]);
-  const activeCaption = useMemo(() => {
-    if (!captionEnabled || !isOnMainSegment || mainLocalTime === null) return null;
-    return findActiveCaptionState(captionChunks, mainLocalTime);
-  }, [captionEnabled, isOnMainSegment, mainLocalTime, captionChunks]);
+  // Keep playhead within totalDuration when segments are trimmed or deleted
+  useEffect(() => {
+    if (playhead > totalDuration) {
+      setPlayhead(Math.max(0, totalDuration - 0.02));
+    }
+  }, [totalDuration, playhead]);
 
   // Sync video element when switching active segment across timeline boundaries
   useEffect(() => {
     const vid = mainVideoRef.current;
     if (!vid || !activeSpan || activeTab === "thumbnail") return;
+    const trimS = activeSpan.segment.trim_start ?? 0;
+    const trimE = activeSpan.segment.trim_end ?? activeSpan.segment.duration;
     const localT = Math.max(
-      activeSpan.segment.trim_start ?? 0,
-      (activeSpan.segment.trim_start ?? 0) + (playhead - activeSpan.timelineStart)
+      trimS,
+      Math.min(trimE - 0.02, trimS + Math.max(0, playhead - activeSpan.actualStart))
     );
     desiredLocalSeekRef.current = localT;
 
     const applySeekAndPlay = () => {
       if (!mainVideoRef.current) return;
       const targetT = desiredLocalSeekRef.current ?? localT;
-      if (Math.abs(mainVideoRef.current.currentTime - targetT) > 0.12) {
+      if (Math.abs(mainVideoRef.current.currentTime - targetT) > 0.08) {
         try {
           mainVideoRef.current.currentTime = targetT;
         } catch {
@@ -547,7 +639,7 @@ export function ClipEditorDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSegId, activeMediaUrl, activeTab]);
 
-  // Drive smooth playhead clock + auto-advance across Before -> Main -> After clips
+  // Drive smooth playhead clock + auto-advance across stitched/split segments
   useEffect(() => {
     if (!isPlaying || !activeSpan || activeTab === "thumbnail") {
       mainVideoRef.current?.pause();
@@ -569,16 +661,20 @@ export function ClipEditorDialog({
       if (!v) return;
       const trimS = activeSpan.segment.trim_start ?? 0;
       const trimE = activeSpan.segment.trim_end ?? activeSpan.segment.duration;
+      const slotEndLocal = Math.min(trimE, trimS + (activeSpan.timelineEnd - activeSpan.actualStart));
       const cur = v.currentTime;
 
-      if (auxVideoRef.current && Math.abs(auxVideoRef.current.currentTime - cur) > 0.18) {
+      if (auxVideoRef.current && Math.abs(auxVideoRef.current.currentTime - cur) > 0.14) {
         auxVideoRef.current.currentTime = cur;
       }
 
-      if (cur >= trimE - 0.04 || v.ended) {
+      if (cur >= slotEndLocal - 0.035 || v.ended) {
         const nextSpan = spans[activeSpan.index + 1];
         if (nextSpan) {
-          desiredLocalSeekRef.current = nextSpan.segment.trim_start ?? 0;
+          const nextLocalStart =
+            (nextSpan.segment.trim_start ?? 0) +
+            Math.max(0, nextSpan.timelineStart - nextSpan.actualStart);
+          desiredLocalSeekRef.current = nextLocalStart;
           setPlayhead(nextSpan.timelineStart + 0.005);
           return;
         }
@@ -591,7 +687,7 @@ export function ClipEditorDialog({
 
       const nextPlayhead = Math.max(
         activeSpan.timelineStart,
-        Math.min(activeSpan.timelineEnd, activeSpan.timelineStart + (cur - trimS))
+        Math.min(activeSpan.timelineEnd, activeSpan.actualStart + (cur - trimS))
       );
       setPlayhead(nextPlayhead);
       rafId = requestAnimationFrame(tick);
@@ -601,7 +697,7 @@ export function ClipEditorDialog({
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, activeSpan, spans, totalDuration, activeTab]);
 
-  // Keyboard shortcuts: Space = Play/Pause, S = Split at Playhead
+  // Keyboard shortcuts: Space = Play/Pause, S = Split, Delete/Backspace = Delete selected, Left/Right = Nudge
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -613,12 +709,40 @@ export function ClipEditorDialog({
       } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         handleSplitAtPlayhead();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        if (selectedHookId) {
+          deleteHookBanner(selectedHookId);
+        } else if (selectedCaptionId) {
+          deleteCaptionBlock(selectedCaptionId);
+        } else if (segments.length > 1 && selectedSegId) {
+          removeSegment(selectedSegId);
+        }
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setIsPlaying(false);
+        seekToPlayhead(playhead - (e.shiftKey ? 1.0 : 0.1));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setIsPlaying(false);
+        seekToPlayhead(playhead + (e.shiftKey ? 1.0 : 0.1));
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, isPlaying, playhead, totalDuration, activeTab, activeSpan, segments]);
+  }, [
+    open,
+    isPlaying,
+    playhead,
+    totalDuration,
+    activeTab,
+    activeSpan,
+    segments,
+    selectedHookId,
+    selectedCaptionId,
+    selectedSegId,
+  ]);
 
   const clipDurForThumb = clip ? Math.max(1, clip.end_seconds - clip.start_seconds) : 30;
   const filmstripTimes = useMemo(() => {
@@ -650,6 +774,11 @@ export function ClipEditorDialog({
   const timingChanged =
     Math.abs(startSec - clip.start_seconds) > 0.1 || Math.abs(endSec - clip.end_seconds) > 0.1;
   const segmentsChanged = JSON.stringify(serializeSegmentsForCompare(segments)) !== initialSegJson;
+  const hookItemsChanged =
+    JSON.stringify(serializeHookItemsForCompare(hookItems)) !== initialHookItemsJson;
+  const captionItemsChanged = captionsCustomized
+    ? JSON.stringify(serializeCaptionItemsForCompare(captionItems)) !== initialCaptionItemsJson
+    : initialCaptionItemsJson !== "null";
   const visualChanged =
     layoutMode !== (clip.layout_mode || "fill") ||
     Math.abs(cropZoom - (clip.crop_zoom ?? 1.0)) > 0.005 ||
@@ -671,16 +800,16 @@ export function ClipEditorDialog({
     captionPreset !== (clip.caption_preset || captionPresets[0]?.name || "") ||
     Math.abs(captionY - (clip.caption_position_y ?? 0.78)) > 0.005 ||
     Math.abs(captionScale - (clip.caption_scale ?? 1.0)) > 0.005 ||
-    segmentsChanged;
+    segmentsChanged ||
+    hookItemsChanged ||
+    captionItemsChanged;
 
   const needsCompose = timingChanged || visualChanged;
   const instantSaveReady = !timingChanged && visualChanged;
   const isWideMode = layoutMode === "wide" || (layoutMode === "fill" && cropZoom < 0.995);
 
   const activeCaptionStyle = resolveCaptionPreset(captionPresets, captionPreset);
-  const hookVisual = getHookBannerStyle(hookStyle, hookScale, 12.5);
   const thumbVisual = getHookBannerStyle(thumbStyle, thumbScale, 13);
-  const captionPreviewPx = Math.round(14 * captionScale * 10) / 10;
 
   const objPosX = `${Math.round((0.5 + 0.5 * cropX) * 100)}%`;
   const objPosY = `${Math.round((0.5 + 0.5 * cropY) * 100)}%`;
@@ -689,12 +818,24 @@ export function ClipEditorDialog({
   const gamePosX = `${Math.round((0.5 + 0.5 * gameX) * 100)}%`;
   const gamePosY = `${Math.round((0.5 + 0.5 * gameY) * 100)}%`;
 
-  function seekToPlayhead(nextSec: number) {
-    const clamped = Math.max(0, Math.min(totalDuration - 0.02, nextSec));
+  function seekToPlayhead(nextSec: number, spansOverride?: ComputedTimelineSpan[]) {
+    const activeList = spansOverride ?? spans;
+    const maxDur =
+      spansOverride && spansOverride.length > 0
+        ? spansOverride[spansOverride.length - 1].timelineEnd
+        : totalDuration;
+    const clamped = Math.max(0, Math.min(Math.max(0.05, maxDur - 0.01), nextSec));
     setPlayhead(clamped);
-    const targetSpan = spans.find((sp) => clamped < sp.timelineEnd - 0.01) ?? spans[spans.length - 1];
+    const targetSpan =
+      activeList.find((sp) => clamped < sp.timelineEnd - 0.005) ??
+      activeList[activeList.length - 1];
     if (targetSpan) {
-      const localT = (targetSpan.segment.trim_start ?? 0) + (clamped - targetSpan.timelineStart);
+      const trimS = targetSpan.segment.trim_start ?? 0;
+      const trimE = targetSpan.segment.trim_end ?? targetSpan.segment.duration;
+      const localT = Math.max(
+        trimS,
+        Math.min(trimE - 0.02, trimS + Math.max(0, clamped - targetSpan.actualStart))
+      );
       desiredLocalSeekRef.current = localT;
       if (targetSpan.segment.id === activeSegId && mainVideoRef.current) {
         try {
@@ -751,7 +892,7 @@ export function ClipEditorDialog({
     const seg = activeSpan.segment;
     const trimS = seg.trim_start ?? 0;
     const trimE = seg.trim_end ?? seg.duration;
-    const offsetInSeg = playhead - activeSpan.timelineStart;
+    const offsetInSeg = playhead - activeSpan.actualStart;
     const splitPoint = Number((trimS + offsetInSeg).toFixed(2));
     if (splitPoint <= trimS + 0.2 || splitPoint >= trimE - 0.2) return;
 
@@ -955,11 +1096,504 @@ export function ClipEditorDialog({
     setIsPlaying(false);
   }
 
-  function handleTimelineRulerPointer(e: React.MouseEvent<HTMLDivElement>) {
-    const rect = timelineRulerRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    seekToPlayhead(ratio * totalDuration);
+  // -------------------------------------------------------------------------
+  // Magnetic Snap + Pointer Drag Engines (Playhead, Video Trim, Reorder, Hooks, Captions, Preview Y)
+  // -------------------------------------------------------------------------
+  function snapTime(rawSec: number, pxPerSec: number, ignoreAlt: boolean, extraTargets: number[] = []): number {
+    if (ignoreAlt || pxPerSec <= 0) return rawSec;
+    const thresholdSec = 6 / pxPerSec;
+    const targets: number[] = [0, totalDuration, playhead, ...extraTargets];
+    for (const sp of spans) {
+      targets.push(sp.timelineStart, sp.timelineEnd);
+    }
+    let best = rawSec;
+    let bestDist = thresholdSec;
+    for (const t of targets) {
+      const d = Math.abs(rawSec - t);
+      if (d < bestDist) {
+        bestDist = d;
+        best = t;
+      }
+    }
+    return best;
+  }
+
+  function startPlayheadScrub(e: React.PointerEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const canvas = timelineCanvasRef.current;
+    if (!canvas) return;
+    setIsPlaying(false);
+    setIsScrubbingPlayhead(true);
+
+    const updateFromClientX = (clientX: number, altKey: boolean) => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pxPerSec = rect.width / totalDuration;
+      const raw = Math.max(0, Math.min(totalDuration, ((clientX - rect.left) / rect.width) * totalDuration));
+      const snapped = snapTime(raw, pxPerSec, altKey);
+      seekToPlayhead(snapped);
+    };
+
+    updateFromClientX(e.clientX, e.altKey);
+
+    const onMove = (ev: PointerEvent) => {
+      updateFromClientX(ev.clientX, ev.altKey);
+    };
+    const onUp = () => {
+      setIsScrubbingPlayhead(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function startVideoTrim(
+    e: React.PointerEvent,
+    segId: string,
+    edge: "left" | "right"
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const canvas = timelineCanvasRef.current;
+    const origSeg = segments.find((s) => s.id === segId);
+    const origSpan = spans.find((sp) => sp.segment.id === segId);
+    if (!canvas || !origSeg || !origSpan) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const pxPerSec = rect.width / Math.max(0.5, totalDuration);
+    const startX = e.clientX;
+    const origTrimS = origSeg.trim_start ?? 0;
+    const origTrimE = origSeg.trim_end ?? origSeg.duration;
+    const maxDur = origSeg.duration;
+
+    setIsPlaying(false);
+    setSelectedSegId(segId);
+    setSelectedTransitionSegId(null);
+    setSelectedHookId(null);
+    setSelectedCaptionId(null);
+
+    let lastTrimS = origTrimS;
+    let lastTrimE = origTrimE;
+
+    const onMove = (ev: PointerEvent) => {
+      const deltaSec = (ev.clientX - startX) / Math.max(1, pxPerSec);
+      let nextS = origTrimS;
+      let nextE = origTrimE;
+      if (edge === "left") {
+        nextS = Math.max(0, Math.min(origTrimE - 0.3, Number((origTrimS + deltaSec).toFixed(2))));
+      } else {
+        nextE = Math.max(origTrimS + 0.3, Math.min(maxDur, Number((origTrimE + deltaSec).toFixed(2))));
+      }
+      lastTrimS = nextS;
+      lastTrimE = nextE;
+
+      const updatedSegs = segments.map((s) =>
+        s.id === segId ? { ...s, trim_start: nextS, trim_end: nextE } : s
+      );
+      setSegments(updatedSegs);
+
+      // Live frame-accurate monitor scrub right to the trimmed edge!
+      const nextComputed = computeTimelineSpans(updatedSegs);
+      const updatedSpan = nextComputed.spans.find((sp) => sp.segment.id === segId);
+      if (updatedSpan) {
+        const edgeTimelineT =
+          edge === "left" ? updatedSpan.timelineStart + 0.01 : Math.max(updatedSpan.timelineStart, updatedSpan.timelineEnd - 0.04);
+        seekToPlayhead(edgeTimelineT, nextComputed.spans);
+        const pct = Math.max(2, Math.min(98, (edgeTimelineT / nextComputed.totalDuration) * 100));
+        const durLen = Math.max(0.3, nextE - nextS);
+        setActiveTrimTip({
+          label: `${edge === "left" ? "In" : "Out"} ${formatTimecode(edge === "left" ? nextS : nextE)} · ${durLen.toFixed(1)}s`,
+          pct,
+        });
+      }
+    };
+
+    const onUp = () => {
+      setActiveTrimTip(null);
+      if (edge === "left" && Math.abs(lastTrimS - origTrimS) > 0.25 && clip) {
+        setSegments((prev) =>
+          prev.map((s) => {
+            if (s.id !== segId) return s;
+            if (s.kind === "main") {
+              return {
+                ...s,
+                thumb_url: `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=${Math.min(s.duration - 0.1, lastTrimS + 0.2).toFixed(1)}&thumb_w=180`,
+              };
+            }
+            if (s.kind === "source_range" && s.source_video_slug) {
+              return {
+                ...s,
+                thumb_url: `/api/jobs/${encodeURIComponent(s.source_video_slug)}/source-frame?t=${lastTrimS.toFixed(1)}&thumb_w=180`,
+              };
+            }
+            return s;
+          })
+        );
+      }
+      void lastTrimE;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function startVideoBlockPointer(e: React.PointerEvent, sp: ComputedTimelineSpan) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const canvas = timelineCanvasRef.current;
+    if (!canvas) return;
+
+    const startX = e.clientX;
+    let dragging = false;
+    let currentDropIdx = sp.index;
+
+    const computeDropIndex = (clientX: number): number => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0) return sp.index;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const t = ratio * totalDuration;
+      for (let i = 0; i < spans.length; i++) {
+        const mid = 0.5 * (spans[i].timelineStart + spans[i].timelineEnd);
+        if (t < mid) return i;
+      }
+      return spans.length;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!dragging && Math.abs(ev.clientX - startX) > 6 && segments.length > 1) {
+        dragging = true;
+        setIsPlaying(false);
+      }
+      if (dragging) {
+        currentDropIdx = computeDropIndex(ev.clientX);
+        setDragReorderState({ segId: sp.segment.id, dropIndex: currentDropIdx });
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+
+      if (dragging) {
+        setDragReorderState(null);
+        const fromIdx = segments.findIndex((s) => s.id === sp.segment.id);
+        if (fromIdx >= 0 && currentDropIdx !== fromIdx && currentDropIdx !== fromIdx + 1) {
+          setSegments((prev) => {
+            const next = [...prev];
+            const [moved] = next.splice(fromIdx, 1);
+            const insertAt = currentDropIdx > fromIdx ? currentDropIdx - 1 : currentDropIdx;
+            next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
+            return next;
+          });
+        }
+        setSelectedSegId(sp.segment.id);
+        setSelectedTransitionSegId(null);
+        setSelectedHookId(null);
+        setSelectedCaptionId(null);
+      } else {
+        // Crisp single click: select clip & scrub playhead to exact clicked second!
+        setSelectedSegId(sp.segment.id);
+        setSelectedTransitionSegId(null);
+        setSelectedHookId(null);
+        setSelectedCaptionId(null);
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0) {
+          const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+          seekToPlayhead(ratio * totalDuration);
+        }
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  // Hook Banner CRUD & Drag/Trim Handlers
+  function addHookBannerAt(atSec: number, initialText?: string) {
+    const startT = Math.max(0, Math.min(Math.max(0, totalDuration - 0.5), Number(atSec.toFixed(2))));
+    const endT = Math.min(totalDuration, Number((startT + Math.min(4.0, Math.max(1.2, totalDuration - startT))).toFixed(2)));
+    const newItem: HookTrackItem = {
+      id: `hook_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      text: initialText || hookText.trim() || title.trim() || "New Hook Banner",
+      start_seconds: startT,
+      end_seconds: Math.max(startT + 0.4, endT),
+      style: hookStyle || "pill",
+      y: hookY,
+      scale: hookScale,
+    };
+    setHookItems((prev) => [...prev, newItem]);
+    setHookEnabled(true);
+    setSelectedHookId(newItem.id);
+    setSelectedCaptionId(null);
+    setSelectedTransitionSegId(null);
+    setActiveTab("overlays");
+    setIsPlaying(false);
+    seekToPlayhead(startT + 0.05);
+  }
+
+  function updateHookBanner(id: string, patch: Partial<HookTrackItem>) {
+    setHookItems((prev) =>
+      prev.map((h) => {
+        if (h.id !== id) return h;
+        const next = { ...h, ...patch };
+        if (next.end_seconds < next.start_seconds + 0.25) {
+          next.end_seconds = Number((next.start_seconds + 0.25).toFixed(2));
+        }
+        return next;
+      })
+    );
+    if (patch.text !== undefined) setHookText(patch.text);
+    if (patch.style !== undefined) setHookStyle(patch.style);
+    if (patch.y !== undefined) setHookY(patch.y);
+    if (patch.scale !== undefined) setHookScale(patch.scale);
+  }
+
+  function deleteHookBanner(id: string) {
+    setHookItems((prev) => {
+      const next = prev.filter((h) => h.id !== id);
+      if (next.length === 0) setHookEnabled(false);
+      return next;
+    });
+    if (selectedHookId === id) setSelectedHookId(null);
+  }
+
+  function startHookItemDrag(
+    e: React.PointerEvent,
+    item: HookTrackItem,
+    mode: "move" | "left" | "right"
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const canvas = timelineCanvasRef.current;
+    if (!canvas) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const pxPerSec = rect.width / Math.max(0.5, totalDuration);
+    const startX = e.clientX;
+    const origS = item.start_seconds;
+    const origE = item.end_seconds;
+    const dur = Math.max(0.25, origE - origS);
+
+    setIsPlaying(false);
+    setSelectedHookId(item.id);
+    setSelectedCaptionId(null);
+    setSelectedTransitionSegId(null);
+
+    const onMove = (ev: PointerEvent) => {
+      const deltaSec = (ev.clientX - startX) / Math.max(1, pxPerSec);
+      let nextS = origS;
+      let nextE = origE;
+      if (mode === "move") {
+        const rawS = Math.max(0, Math.min(totalDuration - dur, origS + deltaSec));
+        const snappedS = snapTime(rawS, pxPerSec, ev.altKey);
+        const snappedE = snapTime(rawS + dur, pxPerSec, ev.altKey);
+        if (Math.abs(snappedS - rawS) <= Math.abs(snappedE - (rawS + dur))) {
+          nextS = Math.max(0, Math.min(totalDuration - dur, snappedS));
+        } else {
+          nextS = Math.max(0, Math.min(totalDuration - dur, snappedE - dur));
+        }
+        nextE = Math.min(totalDuration, nextS + dur);
+      } else if (mode === "left") {
+        const rawS = Math.max(0, Math.min(origE - 0.25, origS + deltaSec));
+        nextS = Math.max(0, Math.min(origE - 0.25, snapTime(rawS, pxPerSec, ev.altKey)));
+      } else {
+        const rawE = Math.max(origS + 0.25, Math.min(totalDuration, origE + deltaSec));
+        nextE = Math.max(origS + 0.25, Math.min(totalDuration, snapTime(rawE, pxPerSec, ev.altKey)));
+      }
+      nextS = Number(nextS.toFixed(2));
+      nextE = Number(nextE.toFixed(2));
+
+      setHookItems((prev) =>
+        prev.map((h) => (h.id === item.id ? { ...h, start_seconds: nextS, end_seconds: nextE } : h))
+      );
+      const tipTime = mode === "right" ? nextE : nextS;
+      setActiveTrimTip({
+        label: `Hook ${formatTimecode(nextS)}–${formatTimecode(nextE)} (${(nextE - nextS).toFixed(1)}s)`,
+        pct: Math.max(2, Math.min(98, (tipTime / totalDuration) * 100)),
+      });
+    };
+
+    const onUp = () => {
+      setActiveTrimTip(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  // Caption Block CRUD & Drag/Trim Handlers
+  function ensureCustomCaptions(): CaptionTrackItem[] {
+    if (captionsCustomized) return captionItems;
+    const materialized = autoCaptionItems.map((c) => ({ ...c, words: c.words ? [...c.words] : undefined }));
+    setCaptionItems(materialized);
+    setCaptionsCustomized(true);
+    return materialized;
+  }
+
+  function addCaptionBlockAt(atSec: number) {
+    const base = ensureCustomCaptions();
+    const startT = Math.max(0, Math.min(Math.max(0, totalDuration - 0.4), Number(atSec.toFixed(2))));
+    const endT = Math.min(totalDuration, Number((startT + Math.min(2.5, Math.max(0.8, totalDuration - startT))).toFixed(2)));
+    const newItem: CaptionTrackItem = {
+      id: `cap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      text: "New Caption",
+      start_seconds: startT,
+      end_seconds: Math.max(startT + 0.3, endT),
+    };
+    setCaptionItems([...base, newItem].sort((a, b) => a.start_seconds - b.start_seconds));
+    setCaptionEnabled(true);
+    setSelectedCaptionId(newItem.id);
+    setSelectedHookId(null);
+    setSelectedTransitionSegId(null);
+    setActiveTab("overlays");
+    setIsPlaying(false);
+    seekToPlayhead(startT + 0.05);
+  }
+
+  function updateCaptionBlock(id: string, patch: Partial<CaptionTrackItem>) {
+    const base = ensureCustomCaptions();
+    setCaptionItems(
+      base.map((c) => {
+        if (c.id !== id) return c;
+        let updated = { ...c, ...patch };
+        if (patch.text !== undefined && patch.text.trim() !== c.text.trim()) {
+          // Text changed -> clear stale Whisper word timings so words evenly highlight
+          updated = { ...updated, words: undefined };
+        }
+        if (patch.start_seconds !== undefined || patch.end_seconds !== undefined) {
+          updated = remapCaptionItemWords(
+            updated,
+            updated.start_seconds,
+            Math.max(updated.start_seconds + 0.2, updated.end_seconds)
+          );
+        }
+        return updated;
+      })
+    );
+  }
+
+  function deleteCaptionBlock(id: string) {
+    const base = ensureCustomCaptions();
+    setCaptionItems(base.filter((c) => c.id !== id));
+    if (selectedCaptionId === id) setSelectedCaptionId(null);
+  }
+
+  function resetCaptionsToAutoSync() {
+    setCaptionsCustomized(false);
+    setCaptionItems([]);
+    setSelectedCaptionId(null);
+  }
+
+  function startCaptionItemDrag(
+    e: React.PointerEvent,
+    item: CaptionTrackItem,
+    mode: "move" | "left" | "right"
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const canvas = timelineCanvasRef.current;
+    if (!canvas) return;
+
+    const baseList = ensureCustomCaptions();
+    const rect = canvas.getBoundingClientRect();
+    const pxPerSec = rect.width / Math.max(0.5, totalDuration);
+    const startX = e.clientX;
+    const origS = item.start_seconds;
+    const origE = item.end_seconds;
+    const dur = Math.max(0.2, origE - origS);
+
+    setIsPlaying(false);
+    setSelectedCaptionId(item.id);
+    setSelectedHookId(null);
+    setSelectedTransitionSegId(null);
+
+    const onMove = (ev: PointerEvent) => {
+      const deltaSec = (ev.clientX - startX) / Math.max(1, pxPerSec);
+      let nextS = origS;
+      let nextE = origE;
+      if (mode === "move") {
+        const rawS = Math.max(0, Math.min(totalDuration - dur, origS + deltaSec));
+        const snappedS = snapTime(rawS, pxPerSec, ev.altKey);
+        const snappedE = snapTime(rawS + dur, pxPerSec, ev.altKey);
+        if (Math.abs(snappedS - rawS) <= Math.abs(snappedE - (rawS + dur))) {
+          nextS = Math.max(0, Math.min(totalDuration - dur, snappedS));
+        } else {
+          nextS = Math.max(0, Math.min(totalDuration - dur, snappedE - dur));
+        }
+        nextE = Math.min(totalDuration, nextS + dur);
+      } else if (mode === "left") {
+        const rawS = Math.max(0, Math.min(origE - 0.2, origS + deltaSec));
+        nextS = Math.max(0, Math.min(origE - 0.2, snapTime(rawS, pxPerSec, ev.altKey)));
+      } else {
+        const rawE = Math.max(origS + 0.2, Math.min(totalDuration, origE + deltaSec));
+        nextE = Math.max(origS + 0.2, Math.min(totalDuration, snapTime(rawE, pxPerSec, ev.altKey)));
+      }
+      nextS = Number(nextS.toFixed(2));
+      nextE = Number(nextE.toFixed(2));
+
+      setCaptionItems(
+        baseList.map((c) => (c.id === item.id ? remapCaptionItemWords(item, nextS, nextE) : c))
+      );
+      const tipTime = mode === "right" ? nextE : nextS;
+      setActiveTrimTip({
+        label: `Cap ${formatTimecode(nextS)}–${formatTimecode(nextE)} (${(nextE - nextS).toFixed(1)}s)`,
+        pct: Math.max(2, Math.min(98, (tipTime / totalDuration) * 100)),
+      });
+    };
+
+    const onUp = () => {
+      setActiveTrimTip(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  // Direct Vertical Drag on the 9:16 Video Preview for Hook Banners & Captions!
+  function startPreviewOverlayDrag(
+    e: React.PointerEvent,
+    kind: "hook" | "caption",
+    hookItemId?: string
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const box = previewContainerRef.current;
+    if (!box) return;
+
+    if (kind === "hook" && hookItemId) {
+      setSelectedHookId(hookItemId);
+      setSelectedCaptionId(null);
+      setSelectedTransitionSegId(null);
+    }
+
+    const updateY = (clientY: number) => {
+      const rect = box.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const ratio = (clientY - rect.top) / rect.height;
+      if (kind === "hook" && hookItemId) {
+        const nextY = Number(Math.max(0.06, Math.min(0.88, ratio)).toFixed(2));
+        updateHookBanner(hookItemId, { y: nextY });
+      } else if (kind === "caption") {
+        const nextY = Number(Math.max(0.12, Math.min(0.92, ratio)).toFixed(2));
+        setCaptionY(nextY);
+        if (selectedCaptionId) {
+          updateCaptionBlock(selectedCaptionId, { y: nextY });
+        }
+      }
+    };
+
+    const onMove = (ev: PointerEvent) => updateY(ev.clientY);
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
   }
 
   async function handleCancelEdit() {
@@ -992,6 +1626,22 @@ export function ClipEditorDialog({
     setCaptionEnabled(true);
     setCaptionY(0.78);
     setCaptionScale(1.0);
+    const mStart = mainSpans[0]?.timelineStart ?? 0;
+    const mEnd = mainSpans[mainSpans.length - 1]?.timelineEnd ?? totalDuration;
+    if (hookText.trim()) {
+      setHookItems([
+        {
+          id: "hook_main",
+          text: hookText.trim(),
+          start_seconds: Number(mStart.toFixed(2)),
+          end_seconds: Number(Math.max(mStart + 0.5, mEnd).toFixed(2)),
+          style: "pill",
+          y: 0.14,
+          scale: 1.0,
+        },
+      ]);
+    }
+    resetCaptionsToAutoSync();
   }
 
   function applyCornerPreset(corner: FaceCornerPreset) {
@@ -1080,16 +1730,20 @@ export function ClipEditorDialog({
         game_x: gameX,
         game_y: gameY,
         game_zoom: gameZoom,
-        hook_enabled: hookEnabled,
-        hook_text: hookText.trim(),
-        hook_style: hookStyle,
-        hook_y: hookY,
-        hook_scale: hookScale,
+        hook_enabled: hookItems.length > 0,
+        hook_text: (hookItems[0]?.text ?? hookText).trim(),
+        hook_style: hookItems[0]?.style ?? hookStyle,
+        hook_y: hookItems[0]?.y ?? hookY,
+        hook_scale: hookItems[0]?.scale ?? hookScale,
         caption_enabled: captionEnabled,
         caption_preset: captionPreset,
         caption_position_y: captionY,
         caption_scale: captionScale,
         timeline_segments: serializeSegmentsForCompare(segments),
+        hook_items: serializeHookItemsForCompare(hookItems),
+        ...(captionsCustomized
+          ? { caption_items: serializeCaptionItemsForCompare(captionItems) }
+          : { clear_caption_items: true }),
       });
       onOpenChange(false);
     } catch (err) {
@@ -1105,6 +1759,12 @@ export function ClipEditorDialog({
   const activeTransitionCount = segments
     .slice(0, -1)
     .filter((s) => s.transition_type && s.transition_type !== "none").length;
+  const selectedHookItem = selectedHookId
+    ? hookItems.find((h) => h.id === selectedHookId) ?? null
+    : null;
+  const selectedCaptionItem = selectedCaptionId
+    ? displayedCaptionItems.find((c) => c.id === selectedCaptionId) ?? null
+    : null;
   const selectedTransitionIdx = selectedTransitionSegId
     ? spans.findIndex((sp) => sp.segment.id === selectedTransitionSegId)
     : -1;
@@ -1116,22 +1776,39 @@ export function ClipEditorDialog({
     selectedTransitionIdx >= 0 && selectedTransitionIdx + 1 < spans.length
       ? spans[selectedTransitionIdx + 1]
       : null;
-  const rulerMarks = [0, 0.2, 0.4, 0.6, 0.8, 1.0].map((frac) => ({
-    frac,
-    label: formatMmss(frac * totalDuration),
-  }));
 
-  const sampleCaptionWords = activeCaption
-    ? activeCaption.chunk.words.map((w, wi) => ({
+  // Adaptive precise ruler marks based on totalDuration & timelineZoom
+  const rulerMarks = (() => {
+    const visibleSec = totalDuration / Math.max(1, timelineZoom);
+    const stepCandidates = [0.5, 1, 2, 5, 10, 15, 30, 60];
+    const step =
+      stepCandidates.find((s) => visibleSec / s <= 8) ?? 60;
+    const marks: { sec: number; frac: number; label: string }[] = [];
+    for (let t = 0; t <= totalDuration - step * 0.25; t += step) {
+      marks.push({
+        sec: Number(t.toFixed(2)),
+        frac: t / totalDuration,
+        label: step < 1 ? formatTimecode(t) : formatMmss(t),
+      });
+    }
+    marks.push({
+      sec: totalDuration,
+      frac: 1,
+      label: formatMmss(totalDuration),
+    });
+    return marks;
+  })();
+
+  const sampleCaptionWords = activeCaptionState
+    ? activeCaptionState.words.map((w, wi) => ({
         text: activeCaptionStyle.uppercase ? w.word.toUpperCase() : w.word,
-        isActive: activeCaptionStyle.active_word_highlight && wi === activeCaption.activeWordIndex,
+        isActive:
+          activeCaptionStyle.active_word_highlight && wi === activeCaptionState.activeWordIndex,
       }))
-    : !isPlaying && isOnMainSegment && captionEnabled
-      ? ["THIS", "HOOK", "WORKS"].map((w, wi) => ({
-          text: activeCaptionStyle.uppercase ? w : w.charAt(0) + w.slice(1).toLowerCase(),
-          isActive: activeCaptionStyle.active_word_highlight && wi === 1,
-        }))
-      : null;
+    : null;
+  const activeCaptionEffectiveY = activeCaptionState?.item.y ?? captionY;
+  const activeCaptionEffectiveScale = activeCaptionState?.item.scale ?? captionScale;
+  const activeCaptionPreviewPx = Math.round(14 * activeCaptionEffectiveScale * 10) / 10;
 
   return (
     <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
@@ -1726,6 +2403,7 @@ export function ClipEditorDialog({
           <section className="flex flex-col items-center justify-center p-3 sm:p-4 bg-muted/25 dark:bg-[#131210] min-h-0 overflow-hidden relative">
             {/* Monitor Viewport */}
             <div
+              ref={previewContainerRef}
               className={`relative rounded-[20px] overflow-hidden bg-[#181715] border border-border shadow-[0_14px_38px_rgba(0,0,0,0.28)] flex items-center justify-center ${
                 layoutMode === "uncropped" && isOnMainSegment && activeTab !== "thumbnail"
                   ? "w-full max-w-[480px] aspect-video"
@@ -2000,35 +2678,59 @@ export function ClipEditorDialog({
                 )
               )}
 
-              {/* LIVE TOP HOOK BANNER OVERLAY (on Main Clip when not in Cover tab) */}
+              {/* LIVE TIMED HOOK BANNERS OVERLAY (visible on ANY clip & directly draggable up/down!) */}
               {activeTab !== "thumbnail" &&
-                isOnMainSegment &&
                 layoutMode !== "uncropped" &&
-                hookEnabled &&
-                hookText.trim() && (
-                  <div
-                    style={{ top: `${Math.round(hookY * 100)}%` }}
-                    className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
-                  >
-                    <div className={`max-w-[94%] ${hookVisual.className}`} style={hookVisual.inlineStyle}>
-                      {hookText.trim()}
+                activeHookItems.map((hItem) => {
+                  const hVis = getHookBannerStyle(hItem.style, hItem.scale, 12.5);
+                  const isHookSel = selectedHookId === hItem.id;
+                  return (
+                    <div
+                      key={hItem.id}
+                      style={{ top: `${Math.round(hItem.y * 100)}%` }}
+                      onPointerDown={(e) => startPreviewOverlayDrag(e, "hook", hItem.id)}
+                      title="Drag up or down to reposition banner · click to edit"
+                      className="absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center cursor-ns-resize select-none group"
+                    >
+                      <div
+                        className={`max-w-[94%] transition-shadow ${hVis.className} ${
+                          isHookSel
+                            ? "ring-2 ring-amber-400 shadow-[0_0_0_4px_rgba(245,158,11,0.25)]"
+                            : "group-hover:ring-2 group-hover:ring-amber-400/75"
+                        }`}
+                        style={hVis.inlineStyle}
+                      >
+                        {hItem.text.trim()}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })}
 
-              {/* LIVE WORD-BY-WORD CAPTIONS OVERLAY (on Main Clip when not in Cover tab) */}
+              {/* LIVE WORD-BY-WORD CAPTIONS OVERLAY (visible on ANY clip & directly draggable up/down!) */}
               {activeTab !== "thumbnail" &&
-                isOnMainSegment &&
                 layoutMode !== "uncropped" &&
                 sampleCaptionWords && (
                   <div
-                    style={{ top: `${Math.round(captionY * 100)}%` }}
-                    className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
+                    style={{ top: `${Math.round(activeCaptionEffectiveY * 100)}%` }}
+                    onPointerDown={(e) => {
+                      if (activeCaptionState) {
+                        setSelectedCaptionId(activeCaptionState.item.id);
+                        setSelectedHookId(null);
+                        setSelectedTransitionSegId(null);
+                      }
+                      startPreviewOverlayDrag(e, "caption");
+                    }}
+                    title="Drag up or down to reposition captions · click to edit"
+                    className="absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center cursor-ns-resize select-none group"
                   >
                     <div
-                      className="flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-1"
+                      className={`flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-2 py-0.5 rounded-lg transition-all ${
+                        activeCaptionState && selectedCaptionId === activeCaptionState.item.id
+                          ? "ring-2 ring-sky-400 bg-black/20"
+                          : "group-hover:ring-1 group-hover:ring-white/50"
+                      }`}
                       style={{
-                        fontSize: `${captionPreviewPx}px`,
+                        fontSize: `${activeCaptionPreviewPx}px`,
                         textShadow:
                           "0 2px 5px rgba(0,0,0,0.92), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
                       }}
@@ -2120,9 +2822,320 @@ export function ClipEditorDialog({
             </div>
           </section>
 
-          {/* RIGHT PANE: Context-Aware CapCut Inspector (Transition | Inserted Clip | Main Clip) */}
+          {/* RIGHT PANE: Context-Aware CapCut Inspector (Hook | Caption | Transition | Inserted | Main) */}
           <aside className="border-l border-border bg-card/65 flex flex-col min-h-0 overflow-hidden">
-            {selectedTransitionSpan && nextAfterTransitionSpan ? (
+            {selectedHookItem ? (
+              /* SELECTED HOOK BANNER INSPECTOR */
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Type className="h-4 w-4 text-amber-500 shrink-0" />
+                    <span className="text-xs font-semibold text-foreground truncate">
+                      Hook Banner Inspector
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px] rounded-lg"
+                    onClick={() => setSelectedHookId(null)}
+                  >
+                    Done
+                  </Button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-[11px]">Banner Text</Label>
+                  <Input
+                    value={selectedHookItem.text}
+                    onChange={(e) => updateHookBanner(selectedHookItem.id, { text: e.target.value })}
+                    maxLength={140}
+                    placeholder="Type a catchy hook headline..."
+                    className="h-9 text-xs"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-[11px]">Banner Style</Label>
+                  <div className="grid grid-cols-4 gap-1">
+                    {HOOK_STYLE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateHookBanner(selectedHookItem.id, { style: opt.id })}
+                        className={`rounded-lg py-1.5 px-1 text-[10px] font-medium transition-all cursor-pointer border ${
+                          selectedHookItem.style === opt.id
+                            ? "bg-primary text-primary-foreground border-primary"
+                            : "bg-card/75 text-muted-foreground border-border hover:text-foreground"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <Label className="text-[11.5px]">Timing on Timeline</Label>
+                    <span className="font-mono tabular-nums text-[10.5px] text-muted-foreground">
+                      {(selectedHookItem.end_seconds - selectedHookItem.start_seconds).toFixed(1)}s
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">Start (s)</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={Math.max(0, selectedHookItem.end_seconds - 0.25)}
+                        step={0.1}
+                        value={Number(selectedHookItem.start_seconds.toFixed(1))}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          updateHookBanner(selectedHookItem.id, {
+                            start_seconds: Math.min(v, selectedHookItem.end_seconds - 0.25),
+                          });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">End (s)</Label>
+                      <Input
+                        type="number"
+                        min={selectedHookItem.start_seconds + 0.25}
+                        max={totalDuration}
+                        step={0.1}
+                        value={Number(selectedHookItem.end_seconds.toFixed(1))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) || selectedHookItem.end_seconds;
+                          updateHookBanner(selectedHookItem.id, {
+                            end_seconds: Math.max(
+                              selectedHookItem.start_seconds + 0.25,
+                              Math.min(totalDuration, v)
+                            ),
+                          });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-muted-foreground">
+                    Tip: Drag this banner bar or its edges directly on the Hook track, or drag it up/down on the preview!
+                  </p>
+                </div>
+
+                <div className="surface-tray rounded-2xl p-3.5 space-y-3">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <Label>Vertical Position (Y)</Label>
+                      <span className="tabular-nums text-muted-foreground">
+                        {Math.round(selectedHookItem.y * 100)}%
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.06}
+                      max={0.88}
+                      step={0.01}
+                      value={[selectedHookItem.y]}
+                      onValueChange={(v) => updateHookBanner(selectedHookItem.id, { y: v[0] })}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <Label>Size</Label>
+                      <span className="tabular-nums text-muted-foreground">
+                        {selectedHookItem.scale.toFixed(2)}x
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.65}
+                      max={1.55}
+                      step={0.05}
+                      value={[selectedHookItem.scale]}
+                      onValueChange={(v) => updateHookBanner(selectedHookItem.id, { scale: v[0] })}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => addHookBannerAt(playhead, selectedHookItem.text)}
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    Add at Playhead
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => deleteHookBanner(selectedHookItem.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Remove Banner
+                  </Button>
+                </div>
+              </div>
+            ) : selectedCaptionItem ? (
+              /* SELECTED CAPTION BLOCK INSPECTOR */
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Captions className="h-4 w-4 text-sky-500 shrink-0" />
+                    <span className="text-xs font-semibold text-foreground truncate">
+                      Caption Block Inspector
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px] rounded-lg"
+                    onClick={() => setSelectedCaptionId(null)}
+                  >
+                    Done
+                  </Button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-[11px]">Caption Text</Label>
+                  <Input
+                    value={selectedCaptionItem.text}
+                    onChange={(e) => updateCaptionBlock(selectedCaptionItem.id, { text: e.target.value })}
+                    maxLength={200}
+                    placeholder="Edit or add spoken caption text..."
+                    className="h-9 text-xs"
+                  />
+                </div>
+
+                <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <Label className="text-[11.5px]">Timing on Timeline</Label>
+                    <span className="font-mono tabular-nums text-[10.5px] text-muted-foreground">
+                      {(selectedCaptionItem.end_seconds - selectedCaptionItem.start_seconds).toFixed(2)}s
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">Start (s)</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={Math.max(0, selectedCaptionItem.end_seconds - 0.2)}
+                        step={0.1}
+                        value={Number(selectedCaptionItem.start_seconds.toFixed(2))}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          updateCaptionBlock(selectedCaptionItem.id, {
+                            start_seconds: Math.min(v, selectedCaptionItem.end_seconds - 0.2),
+                          });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">End (s)</Label>
+                      <Input
+                        type="number"
+                        min={selectedCaptionItem.start_seconds + 0.2}
+                        max={totalDuration}
+                        step={0.1}
+                        value={Number(selectedCaptionItem.end_seconds.toFixed(2))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) || selectedCaptionItem.end_seconds;
+                          updateCaptionBlock(selectedCaptionItem.id, {
+                            end_seconds: Math.max(
+                              selectedCaptionItem.start_seconds + 0.2,
+                              Math.min(totalDuration, v)
+                            ),
+                          });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="surface-tray rounded-2xl p-3.5 space-y-3">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <Label>Vertical Position (Y)</Label>
+                      <span className="tabular-nums text-muted-foreground">
+                        {Math.round((selectedCaptionItem.y ?? captionY) * 100)}%
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.12}
+                      max={0.92}
+                      step={0.01}
+                      value={[selectedCaptionItem.y ?? captionY]}
+                      onValueChange={(v) => {
+                        setCaptionY(v[0]);
+                        updateCaptionBlock(selectedCaptionItem.id, { y: v[0] });
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <Label>Caption Size</Label>
+                      <span className="tabular-nums text-muted-foreground">
+                        {(selectedCaptionItem.scale ?? captionScale).toFixed(2)}x
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.65}
+                      max={1.55}
+                      step={0.05}
+                      value={[selectedCaptionItem.scale ?? captionScale]}
+                      onValueChange={(v) => updateCaptionBlock(selectedCaptionItem.id, { scale: v[0] })}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => addCaptionBlockAt(playhead)}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add at Playhead
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => deleteCaptionBlock(selectedCaptionItem.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Caption
+                  </Button>
+                </div>
+
+                {captionsCustomized && words.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="w-full h-7 text-[11px] text-muted-foreground hover:text-foreground"
+                    onClick={resetCaptionsToAutoSync}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset Captions to Whisper Auto-Sync
+                  </Button>
+                )}
+              </div>
+            ) : selectedTransitionSpan && nextAfterTransitionSpan ? (
               /* CAPCUT TRANSITION INSPECTOR (between adjacent clips on the timeline) */
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
                 <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
@@ -2477,18 +3490,48 @@ export function ClipEditorDialog({
                               <RotateCcw className="h-3 w-3" />
                             </button>
                             <Switch
-                              checked={hookEnabled}
-                              onCheckedChange={setHookEnabled}
+                              checked={hookItems.length > 0}
+                              onCheckedChange={(checked) => {
+                                setHookEnabled(checked);
+                                if (checked && hookItems.length === 0) {
+                                  addHookBannerAt(playhead, hookText.trim() || title.trim() || "Hook Banner");
+                                } else if (!checked) {
+                                  setHookItems([]);
+                                  setSelectedHookId(null);
+                                }
+                              }}
                               disabled={saving || layoutMode === "uncropped"}
                             />
                           </div>
                         </div>
 
-                        {hookEnabled && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] text-muted-foreground">
+                            {hookItems.length} banner{hookItems.length === 1 ? "" : "s"} on timeline
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-[10px] rounded-lg"
+                            onClick={() => addHookBannerAt(playhead)}
+                            disabled={saving || layoutMode === "uncropped"}
+                          >
+                            <Plus className="h-3 w-3" />
+                            Add at Playhead
+                          </Button>
+                        </div>
+
+                        {hookItems.length > 0 && (
                           <div className="space-y-2.5">
                             <Input
-                              value={hookText}
-                              onChange={(e) => setHookText(e.target.value)}
+                              value={hookItems[0]?.text ?? hookText}
+                              onChange={(e) => {
+                                setHookText(e.target.value);
+                                if (hookItems[0]) {
+                                  updateHookBanner(hookItems[0].id, { text: e.target.value });
+                                }
+                              }}
                               maxLength={120}
                               placeholder="e.g. Why doomscrolling is an addiction"
                               className="h-8 text-xs"
@@ -2500,9 +3543,14 @@ export function ClipEditorDialog({
                                 <button
                                   key={opt.id}
                                   type="button"
-                                  onClick={() => setHookStyle(opt.id)}
+                                  onClick={() => {
+                                    setHookStyle(opt.id);
+                                    if (hookItems[0]) {
+                                      updateHookBanner(hookItems[0].id, { style: opt.id });
+                                    }
+                                  }}
                                   className={`rounded-lg py-1 px-1 text-[10px] font-medium transition-all cursor-pointer border ${
-                                    hookStyle === opt.id
+                                    (hookItems[0]?.style ?? hookStyle) === opt.id
                                       ? "bg-primary text-primary-foreground border-primary"
                                       : "bg-card/75 text-muted-foreground border-border hover:text-foreground"
                                   }`}
@@ -2517,30 +3565,40 @@ export function ClipEditorDialog({
                                 <div className="flex justify-between text-[10.5px]">
                                   <Label>Pos Y</Label>
                                   <span className="tabular-nums text-muted-foreground">
-                                    {Math.round(hookY * 100)}%
+                                    {Math.round((hookItems[0]?.y ?? hookY) * 100)}%
                                   </span>
                                 </div>
                                 <Slider
-                                  min={0.07}
-                                  max={0.42}
+                                  min={0.06}
+                                  max={0.88}
                                   step={0.01}
-                                  value={[hookY]}
-                                  onValueChange={(v) => setHookY(v[0])}
+                                  value={[hookItems[0]?.y ?? hookY]}
+                                  onValueChange={(v) => {
+                                    setHookY(v[0]);
+                                    if (hookItems[0]) {
+                                      updateHookBanner(hookItems[0].id, { y: v[0] });
+                                    }
+                                  }}
                                 />
                               </div>
                               <div className="space-y-1">
                                 <div className="flex justify-between text-[10.5px]">
                                   <Label>Size</Label>
                                   <span className="tabular-nums text-muted-foreground">
-                                    {hookScale.toFixed(2)}x
+                                    {(hookItems[0]?.scale ?? hookScale).toFixed(2)}x
                                   </span>
                                 </div>
                                 <Slider
                                   min={0.7}
                                   max={1.45}
                                   step={0.05}
-                                  value={[hookScale]}
-                                  onValueChange={(v) => setHookScale(v[0])}
+                                  value={[hookItems[0]?.scale ?? hookScale]}
+                                  onValueChange={(v) => {
+                                    setHookScale(v[0]);
+                                    if (hookItems[0]) {
+                                      updateHookBanner(hookItems[0].id, { scale: v[0] });
+                                    }
+                                  }}
                                 />
                               </div>
                             </div>
@@ -2551,13 +3609,40 @@ export function ClipEditorDialog({
                       <div className="surface-tray rounded-2xl p-3.5 space-y-3">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-foreground">
-                            Word Captions Style
+                            Word Captions ({displayedCaptionItems.length})
                           </span>
                           <Switch
                             checked={captionEnabled}
                             onCheckedChange={setCaptionEnabled}
                             disabled={saving || layoutMode === "uncropped"}
                           />
+                        </div>
+
+                        <div className="flex items-center justify-between gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-[10px] rounded-lg"
+                            onClick={() => addCaptionBlockAt(playhead)}
+                            disabled={saving || layoutMode === "uncropped"}
+                          >
+                            <Plus className="h-3 w-3" />
+                            Add Caption at Playhead
+                          </Button>
+                          {captionsCustomized && words.length > 0 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-1.5 text-[10px] rounded-lg text-muted-foreground"
+                              onClick={resetCaptionsToAutoSync}
+                              title="Reset captions back to Whisper auto-sync"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              Auto-Sync
+                            </Button>
+                          )}
                         </div>
 
                         {captionEnabled && (
@@ -3024,10 +4109,10 @@ export function ClipEditorDialog({
         </div>
 
         {/* ============================================================
-            3. BOTTOM CAPCUT MULTI-TRACK TIMELINE DOCK
+            3. BOTTOM CAPCUT PRECISION MULTI-TRACK DRAG-AND-DROP TIMELINE
            ============================================================ */}
-        <footer className="h-[196px] border-t border-border bg-card/90 flex flex-col shrink-0 select-none">
-          {/* Timeline Action Toolbar */}
+        <footer className="h-[222px] border-t border-border bg-card/90 flex flex-col shrink-0 select-none">
+          {/* Timeline Action & Zoom Toolbar */}
           <div className="h-9 px-3 border-b border-border flex items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-1.5 flex-wrap">
               <Button
@@ -3043,18 +4128,22 @@ export function ClipEditorDialog({
                 Split (S)
               </Button>
 
-              {segments.length > 1 && selectedSegment && (
+              {(selectedHookItem || selectedCaptionItem || (segments.length > 1 && selectedSegment)) && (
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
                   className="h-6 px-2 text-[10.5px] rounded-lg gap-1 hover:text-destructive hover:border-destructive/40"
-                  onClick={() => removeSegment(selectedSegment.id)}
+                  onClick={() => {
+                    if (selectedHookItem) deleteHookBanner(selectedHookItem.id);
+                    else if (selectedCaptionItem) deleteCaptionBlock(selectedCaptionItem.id);
+                    else if (selectedSegment && segments.length > 1) removeSegment(selectedSegment.id);
+                  }}
                   disabled={saving}
-                  title="Delete the selected cut from the timeline (zero re-render)"
+                  title="Delete selected item (Shortcut: Delete)"
                 >
                   <Trash2 className="h-3 w-3" />
-                  Delete Cut
+                  Delete
                 </Button>
               )}
 
@@ -3067,6 +4156,7 @@ export function ClipEditorDialog({
                 className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
                 onClick={() => triggerUpload("before")}
                 disabled={uploadingSlot !== null || saving}
+                title="Insert local video BEFORE selected clip"
               >
                 {uploadingSlot === "before" ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -3082,6 +4172,7 @@ export function ClipEditorDialog({
                 className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
                 onClick={() => triggerUpload("after")}
                 disabled={uploadingSlot !== null || saving}
+                title="Insert local video AFTER selected clip"
               >
                 {uploadingSlot === "after" ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -3089,6 +4180,33 @@ export function ClipEditorDialog({
                   <Plus className="h-3 w-3" />
                 )}
                 After
+              </Button>
+
+              <Separator orientation="vertical" className="h-4 mx-0.5" />
+
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
+                onClick={() => addHookBannerAt(playhead)}
+                disabled={saving || layoutMode === "uncropped"}
+                title="Add a draggable Hook Banner at the orange playhead"
+              >
+                <Plus className="h-3 w-3 text-amber-500" />
+                Banner
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
+                onClick={() => addCaptionBlockAt(playhead)}
+                disabled={saving || layoutMode === "uncropped"}
+                title="Add a draggable Caption block at the orange playhead"
+              >
+                <Plus className="h-3 w-3 text-sky-500" />
+                Caption
               </Button>
 
               {insertedCount > 0 && (
@@ -3104,145 +4222,353 @@ export function ClipEditorDialog({
               )}
             </div>
 
-            <div className="flex items-center gap-3 text-[10.5px] text-muted-foreground">
-              <span className="hidden md:inline">
+            <div className="flex items-center gap-2 text-[10.5px] text-muted-foreground">
+              <span className="hidden xl:inline">
                 {instantSaveReady
-                  ? "Unsaved edits — click Save Instantly (0s re-render)"
-                  : "Scrub playhead & press S to split · click seams for transitions"}
+                  ? "Unsaved edits — Save Instantly (0s re-render)"
+                  : "Drag playhead · drag clip edges to trim · drag blocks to move"}
               </span>
-              <span className="font-mono tabular-nums text-foreground font-medium">
+
+              {/* Precision Timeline Zoom Controls */}
+              <div className="flex items-center gap-0.5 rounded-lg border border-border bg-card/80 px-1 py-0.5">
+                <button
+                  type="button"
+                  onClick={() => setTimelineZoom((z) => Math.max(1, Number((z / 1.4).toFixed(2))))}
+                  disabled={timelineZoom <= 1}
+                  title="Zoom out timeline"
+                  className="h-5 w-5 rounded hover:bg-secondary flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomOut className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimelineZoom(1)}
+                  title="Reset zoom to Fit"
+                  className="px-1 text-[10px] font-mono tabular-nums text-foreground hover:text-primary cursor-pointer"
+                >
+                  {timelineZoom.toFixed(1)}x
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimelineZoom((z) => Math.min(6, Number((z * 1.4).toFixed(2))))}
+                  disabled={timelineZoom >= 6}
+                  title="Zoom in for frame-level precision (or Ctrl + Scroll)"
+                  className="h-5 w-5 rounded hover:bg-secondary flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomIn className="h-3 w-3" />
+                </button>
+              </div>
+
+              <span className="font-mono tabular-nums text-foreground font-semibold min-w-[56px] text-right">
                 {formatTimecode(playhead)}
               </span>
             </div>
           </div>
 
-          {/* Multi-Track Canvas (Track Labels + Scrubbable Ruler & Tracks) */}
+          {/* Multi-Track Canvas (Fixed Left Legend + Exact 1:1 Scrollable Time Canvas) */}
           <div className="flex-1 min-h-0 flex overflow-hidden">
-            {/* Left Track Legend Column */}
-            <div className="w-[74px] border-r border-border flex flex-col text-[10px] text-muted-foreground shrink-0 bg-muted/20">
+            {/* Left Track Legend Column (0px horizontal interference with time coordinates!) */}
+            <div className="w-[86px] border-r border-border flex flex-col text-[10px] text-muted-foreground shrink-0 bg-muted/20">
               <div className="h-6 border-b border-border flex items-center justify-center font-mono text-[9.5px]">
                 TIME
               </div>
-              <div className="h-7 border-b border-border/60 flex items-center justify-center gap-1">
-                <Type className="h-3 w-3 opacity-75" />
-                <span>Hook</span>
+              <div className="h-8 border-b border-border/60 px-1.5 flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <Type className="h-3 w-3 text-amber-500/90" />
+                  Hook
+                </span>
+                <button
+                  type="button"
+                  onClick={() => addHookBannerAt(playhead)}
+                  disabled={saving || layoutMode === "uncropped"}
+                  title="Add Hook Banner at playhead"
+                  className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
               </div>
-              <div className="h-7 border-b border-border/60 flex items-center justify-center gap-1">
-                <Captions className="h-3 w-3 opacity-75" />
-                <span>Caps</span>
+              <div className="h-8 border-b border-border/60 px-1.5 flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <Captions className="h-3 w-3 text-sky-500/90" />
+                  Caps
+                </span>
+                <button
+                  type="button"
+                  onClick={() => addCaptionBlockAt(playhead)}
+                  disabled={saving || layoutMode === "uncropped"}
+                  title="Add Caption block at playhead"
+                  className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
               </div>
-              <div className="flex-1 flex items-center justify-center gap-1 font-medium text-foreground/80">
-                <Film className="h-3 w-3" />
-                <span>Video</span>
+              <div className="flex-1 px-1.5 flex items-center justify-between gap-1 font-medium text-foreground/85">
+                <span className="inline-flex items-center gap-1">
+                  <Film className="h-3 w-3" />
+                  Video
+                </span>
+                <span className="text-[9px] font-mono text-muted-foreground">
+                  {segments.length}
+                </span>
               </div>
             </div>
 
-            {/* Right Interactive Track Area */}
-            <div className="flex-1 min-w-0 flex flex-col relative px-3">
-              {/* Clickable Time Ruler */}
+            {/* Right Exact 1:1 Pixel-to-Time Scrollable Canvas */}
+            <div
+              ref={timelineScrollRef}
+              onWheel={(e) => {
+                if (e.ctrlKey) {
+                  e.preventDefault();
+                  setTimelineZoom((z) => {
+                    const next = e.deltaY < 0 ? z * 1.2 : z / 1.2;
+                    return Math.max(1, Math.min(6, Number(next.toFixed(2))));
+                  });
+                }
+              }}
+              className="flex-1 min-w-0 overflow-x-auto overflow-y-hidden relative px-3"
+            >
               <div
-                ref={timelineRulerRef}
-                onClick={handleTimelineRulerPointer}
-                className="h-6 border-b border-border relative cursor-pointer flex items-center"
+                ref={timelineCanvasRef}
+                style={{ width: `${timelineZoom * 100}%`, minWidth: "100%" }}
+                className="h-full flex flex-col relative"
               >
-                {rulerMarks.map((m) => (
-                  <span
-                    key={m.frac}
-                    style={{
-                      left: `${m.frac * 100}%`,
-                      transform:
-                        m.frac === 0
-                          ? "translateX(0%)"
-                          : m.frac === 1
-                            ? "translateX(-100%)"
-                            : "translateX(-50%)",
-                    }}
-                    className="absolute text-[9.5px] font-mono tabular-nums text-muted-foreground/80"
-                  >
-                    {m.label}
-                  </span>
-                ))}
-              </div>
+                {/* Background Subtle Vertical Grid Lines aligned to Ruler Marks */}
+                <div className="pointer-events-none absolute inset-0 z-0">
+                  {rulerMarks.map((m) => (
+                    <div
+                      key={`grid_${m.sec}`}
+                      style={{ left: `${m.frac * 100}%` }}
+                      className="absolute top-6 bottom-0 w-px bg-border/35"
+                    />
+                  ))}
+                </div>
 
-              {/* Tracks Container with Live Vertical Playhead */}
-              <div className="flex-1 relative flex flex-col">
-                {/* Playhead Needle across all tracks */}
+                {/* Click-and-Drag Time Ruler */}
+                <div
+                  onPointerDown={startPlayheadScrub}
+                  className="h-6 border-b border-border relative cursor-ew-resize flex items-center z-20"
+                  title="Click or drag anywhere along the ruler to scrub frame-by-frame"
+                >
+                  {rulerMarks.map((m) => (
+                    <div
+                      key={`mark_${m.sec}`}
+                      style={{
+                        left: `${m.frac * 100}%`,
+                        transform:
+                          m.frac === 0
+                            ? "translateX(0%)"
+                            : m.frac === 1
+                              ? "translateX(-100%)"
+                              : "translateX(-50%)",
+                      }}
+                      className="absolute flex flex-col items-center pointer-events-none"
+                    >
+                      <span className="text-[9.5px] font-mono tabular-nums text-muted-foreground/85 leading-none">
+                        {m.label}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* DRAGGABLE ORANGE PLAYHEAD NEEDLE + TOP KNOB (1:1 Exact Time Position!) */}
                 <div
                   style={{ left: `${playheadPct}%` }}
-                  className="pointer-events-none absolute top-0 bottom-0 w-[2px] bg-amber-500 z-30 shadow-[0_0_8px_rgba(245,158,11,0.55)]"
+                  onPointerDown={startPlayheadScrub}
+                  title="Drag playhead left/right to scrub exact timing (Hold Alt to disable snap)"
+                  className="absolute top-0 bottom-0 w-3 -translate-x-1/2 z-40 cursor-ew-resize group flex flex-col items-center"
                 >
-                  <div className="w-2.5 h-2.5 rounded-full bg-amber-500 -translate-x-[4px] -translate-y-1.5" />
+                  {/* Floating live timecode tooltip while dragging */}
+                  {isScrubbingPlayhead && (
+                    <div className="pointer-events-none absolute top-0.5 -translate-y-full rounded-md bg-amber-500 text-[#181715] px-1.5 py-0.5 text-[9.5px] font-mono font-bold tabular-nums shadow-md whitespace-nowrap">
+                      {formatTimecode(playhead)}
+                    </div>
+                  )}
+                  <div className="w-3 h-3 rounded-full bg-amber-500 border-2 border-card shadow-[0_0_8px_rgba(245,158,11,0.75)] mt-[14px] group-hover:scale-125 transition-transform" />
+                  <div className="w-[2px] flex-1 bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.6)]" />
                 </div>
 
-                {/* Track 1: Hook Banner Track (spans every kept Main slice!) */}
-                <div className="h-7 border-b border-border/50 relative flex items-center">
-                  {hookEnabled &&
-                    hookText.trim() &&
-                    mainSpans.map((ms) => {
-                      const leftP = (ms.timelineStart / totalDuration) * 100;
-                      const widthP = (ms.effectiveDuration / totalDuration) * 100;
-                      return (
-                        <button
-                          key={`hook_${ms.segment.id}`}
-                          type="button"
-                          onClick={() => {
-                            setSelectedSegId(ms.segment.id);
-                            setSelectedTransitionSegId(null);
-                            setActiveTab("overlays");
-                          }}
-                          style={{ left: `${leftP}%`, width: `${widthP}%` }}
-                          className="absolute h-5 rounded-md bg-amber-500/20 border border-amber-500/45 px-2 text-[10px] font-medium text-foreground truncate text-left hover:bg-amber-500/30 transition-colors cursor-pointer"
-                          title={`Hook Banner: ${hookText}`}
-                        >
-                          {hookText}
-                        </button>
-                      );
-                    })}
-                </div>
-
-                {/* Track 2: Word Captions Track (spans every kept Main slice!) */}
-                <div className="h-7 border-b border-border/50 relative flex items-center">
-                  {captionEnabled &&
-                    mainSpans.map((ms) => {
-                      const leftP = (ms.timelineStart / totalDuration) * 100;
-                      const widthP = (ms.effectiveDuration / totalDuration) * 100;
-                      return (
-                        <button
-                          key={`cap_${ms.segment.id}`}
-                          type="button"
-                          onClick={() => {
-                            setSelectedSegId(ms.segment.id);
-                            setSelectedTransitionSegId(null);
-                            setActiveTab("overlays");
-                          }}
-                          style={{ left: `${leftP}%`, width: `${widthP}%` }}
-                          className="absolute h-5 rounded-md bg-secondary/90 border border-border px-2 text-[10px] text-muted-foreground truncate text-left hover:text-foreground transition-colors cursor-pointer"
-                          title={`Captions: ${captionPreset}`}
-                        >
-                          CC · {captionPreset}
-                        </button>
-                      );
-                    })}
-                </div>
-
-                {/* Track 3: Main Video Sequence Track with Clickable Transition Seam Buttons */}
-                <div className="flex-1 py-1.5 flex items-center gap-1 min-w-0">
-                  {/* Quick + Before slot */}
-                  <button
-                    type="button"
-                    onClick={() => triggerUpload("before")}
-                    disabled={uploadingSlot !== null || saving}
-                    title="Insert a local video clip BEFORE the selected clip"
-                    className="h-full w-7 rounded-xl border border-dashed border-border hover:border-foreground/45 hover:bg-secondary/70 flex items-center justify-center text-muted-foreground hover:text-foreground transition-all cursor-pointer shrink-0"
+                {/* Floating Live Trim Feedback Pill */}
+                {activeTrimTip && (
+                  <div
+                    style={{ left: `${activeTrimTip.pct}%` }}
+                    className="pointer-events-none absolute top-6 -translate-x-1/2 z-50 rounded-md bg-[#181715] text-amber-300 border border-amber-500/50 px-2 py-0.5 text-[9.5px] font-mono font-semibold tabular-nums shadow-lg whitespace-nowrap"
                   >
-                    <Plus className="h-3.5 w-3.5" />
-                  </button>
+                    {activeTrimTip.label}
+                  </div>
+                )}
 
-                  {/* Proportional Video Clip Blocks + Inter-Clip Transition Seam Buttons */}
-                  <div className="flex-1 h-full flex items-stretch min-w-0">
+                {/* TRACK 1: DRAGGABLE / RESIZABLE HOOK BANNERS TRACK */}
+                <div
+                  onDoubleClick={(e) => {
+                    if (layoutMode === "uncropped") return;
+                    const rect = timelineCanvasRef.current?.getBoundingClientRect();
+                    if (!rect || rect.width <= 0) return;
+                    const t = Math.max(0, Math.min(totalDuration, ((e.clientX - rect.left) / rect.width) * totalDuration));
+                    addHookBannerAt(t);
+                  }}
+                  title="Double-click empty space to add a Hook Banner · drag blocks or ends to move/trim"
+                  className="h-8 border-b border-border/50 relative flex items-center z-10"
+                >
+                  {hookItems.length === 0 && (
+                    <span className="pointer-events-none text-[9.5px] text-muted-foreground/50 pl-2">
+                      Double-click or press + to add a Hook Banner anywhere
+                    </span>
+                  )}
+                  {hookItems.map((hItem) => {
+                    const leftP = Math.max(0, Math.min(100, (hItem.start_seconds / totalDuration) * 100));
+                    const widthP = Math.max(
+                      1.2,
+                      Math.min(100 - leftP, ((hItem.end_seconds - hItem.start_seconds) / totalDuration) * 100)
+                    );
+                    const isSel = selectedHookId === hItem.id;
+                    return (
+                      <div
+                        key={hItem.id}
+                        style={{ left: `${leftP}%`, width: `${widthP}%` }}
+                        onPointerDown={(e) => startHookItemDrag(e, hItem, "move")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedHookId(hItem.id);
+                          setSelectedCaptionId(null);
+                          setSelectedTransitionSegId(null);
+                        }}
+                        title={`${hItem.text} (${formatTimecode(hItem.start_seconds)}–${formatTimecode(hItem.end_seconds)}) · Drag to move, drag edges to resize`}
+                        className={`group absolute h-6 rounded-md border flex items-center overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
+                          isSel
+                            ? "bg-amber-500/35 border-amber-400 ring-1 ring-amber-400/70 z-20"
+                            : "bg-amber-500/20 border-amber-500/45 hover:bg-amber-500/30 z-10"
+                        }`}
+                      >
+                        {/* Left Resize Handle */}
+                        <div
+                          onPointerDown={(e) => startHookItemDrag(e, hItem, "left")}
+                          className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-amber-400/70 z-20 flex items-center justify-center"
+                        >
+                          <div className="w-[2px] h-3 rounded-full bg-amber-300/80 opacity-0 group-hover:opacity-100" />
+                        </div>
+
+                        <span className="px-2.5 text-[10px] font-medium text-foreground truncate flex-1 pointer-events-none">
+                          {hItem.text || "Hook Banner"}
+                        </span>
+
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteHookBanner(hItem.id);
+                          }}
+                          title="Remove banner"
+                          className="opacity-0 group-hover:opacity-100 mr-2 h-4 w-4 rounded bg-black/50 hover:bg-red-600 text-white flex items-center justify-center shrink-0 cursor-pointer z-30"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+
+                        {/* Right Resize Handle */}
+                        <div
+                          onPointerDown={(e) => startHookItemDrag(e, hItem, "right")}
+                          className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-amber-400/70 z-20 flex items-center justify-center"
+                        >
+                          <div className="w-[2px] h-3 rounded-full bg-amber-300/80 opacity-0 group-hover:opacity-100" />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* TRACK 2: DRAGGABLE / RESIZABLE / EDITABLE CAPTIONS TRACK */}
+                <div
+                  onDoubleClick={(e) => {
+                    if (layoutMode === "uncropped") return;
+                    const rect = timelineCanvasRef.current?.getBoundingClientRect();
+                    if (!rect || rect.width <= 0) return;
+                    const t = Math.max(0, Math.min(totalDuration, ((e.clientX - rect.left) / rect.width) * totalDuration));
+                    addCaptionBlockAt(t);
+                  }}
+                  title="Double-click empty space to add a Caption · drag blocks or ends to move/trim · click to edit text"
+                  className="h-8 border-b border-border/50 relative flex items-center z-10"
+                >
+                  {(!captionEnabled || displayedCaptionItems.length === 0) && (
+                    <span className="pointer-events-none text-[9.5px] text-muted-foreground/50 pl-2">
+                      {captionEnabled
+                        ? "Double-click or press + to add captions anywhere"
+                        : "Captions hidden — enable in Text tab or click + to add"}
+                    </span>
+                  )}
+                  {captionEnabled &&
+                    displayedCaptionItems.map((cItem) => {
+                      const leftP = Math.max(0, Math.min(100, (cItem.start_seconds / totalDuration) * 100));
+                      const widthP = Math.max(
+                        0.8,
+                        Math.min(100 - leftP, ((cItem.end_seconds - cItem.start_seconds) / totalDuration) * 100)
+                      );
+                      const isSel = selectedCaptionId === cItem.id;
+                      return (
+                        <div
+                          key={cItem.id}
+                          style={{ left: `${leftP}%`, width: `${widthP}%` }}
+                          onPointerDown={(e) => startCaptionItemDrag(e, cItem, "move")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedCaptionId(cItem.id);
+                            setSelectedHookId(null);
+                            setSelectedTransitionSegId(null);
+                          }}
+                          title={`${cItem.text} (${formatTimecode(cItem.start_seconds)}–${formatTimecode(cItem.end_seconds)}) · Drag to shift timing, drag edges to stretch, click to edit/delete`}
+                          className={`group absolute h-6 rounded-md border flex items-center overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
+                            isSel
+                              ? "bg-sky-500/35 border-sky-400 ring-1 ring-sky-400/70 z-20"
+                              : "bg-sky-500/18 border-sky-500/40 hover:bg-sky-500/28 z-10"
+                          }`}
+                        >
+                          {/* Left Resize Handle */}
+                          <div
+                            onPointerDown={(e) => startCaptionItemDrag(e, cItem, "left")}
+                            className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-sky-400/80 z-20"
+                          />
+
+                          <span className="px-1.5 text-[9.5px] font-medium text-foreground truncate flex-1 pointer-events-none">
+                            {cItem.text}
+                          </span>
+
+                          <button
+                            type="button"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteCaptionBlock(cItem.id);
+                            }}
+                            title="Delete caption block"
+                            className="opacity-0 group-hover:opacity-100 mr-1.5 h-3.5 w-3.5 rounded bg-black/55 hover:bg-red-600 text-white flex items-center justify-center shrink-0 cursor-pointer z-30"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+
+                          {/* Right Resize Handle */}
+                          <div
+                            onPointerDown={(e) => startCaptionItemDrag(e, cItem, "right")}
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-sky-400/80 z-20"
+                          />
+                        </div>
+                      );
+                    })}
+                </div>
+
+                {/* TRACK 3: EXACT 1:1 VIDEO SEQUENCE TRACK WITH DRAGGABLE TRIM HANDLES, DRAG REORDER & FLOATING SEAMS */}
+                <div className="flex-1 py-1.5 relative z-10">
+                  <div className="relative h-full w-full">
                     {spans.map((sp, idx) => {
-                      const pct = Math.max(8, (sp.effectiveDuration / totalDuration) * 100);
-                      const isSel = sp.segment.id === selectedSegId && !selectedTransitionSegId;
+                      const leftP = (sp.timelineStart / totalDuration) * 100;
+                      const widthP = Math.max(
+                        0.6,
+                        ((sp.timelineEnd - sp.timelineStart) / totalDuration) * 100
+                      );
+                      const isSel =
+                        sp.segment.id === selectedSegId &&
+                        !selectedTransitionSegId &&
+                        !selectedHookId &&
+                        !selectedCaptionId;
+                      const isBeingDragged = dragReorderState?.segId === sp.segment.id;
                       const hasNext = idx < spans.length - 1;
                       const tType = sp.segment.transition_type || "none";
                       const hasActiveTrans = tType !== "none";
@@ -3250,36 +4576,52 @@ export function ClipEditorDialog({
 
                       return (
                         <React.Fragment key={sp.segment.id}>
+                          {/* Exact-coordinate Video Clip Block */}
                           <div
-                            style={{ width: `${pct}%` }}
-                            onClick={(e) => {
-                              setSelectedSegId(sp.segment.id);
-                              setSelectedTransitionSegId(null);
-                              // Scrub right to the exact clicked position inside this clip block!
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const rel = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
-                              seekToPlayhead(sp.timelineStart + rel * sp.effectiveDuration);
-                            }}
-                            className={`group relative h-full rounded-xl overflow-hidden border-2 transition-all cursor-pointer flex flex-col justify-between p-1.5 min-w-[60px] ${
+                            style={{ left: `${leftP}%`, width: `${widthP}%` }}
+                            onPointerDown={(e) => startVideoBlockPointer(e, sp)}
+                            className={`group absolute top-0 bottom-0 rounded-xl overflow-hidden border-2 transition-[border-color,opacity,box-shadow] cursor-grab active:cursor-grabbing flex flex-col justify-between px-2.5 py-1.5 ${
+                              isBeingDragged ? "opacity-55 scale-[0.98]" : ""
+                            } ${
                               isSel
-                                ? "border-primary ring-2 ring-primary/20"
+                                ? "border-primary ring-2 ring-primary/25 z-20"
                                 : sp.role === "main"
-                                  ? "border-foreground/25 hover:border-foreground/45"
-                                  : "border-amber-500/45 hover:border-amber-500/80"
+                                  ? "border-foreground/30 hover:border-foreground/55 z-10"
+                                  : "border-amber-500/50 hover:border-amber-500/85 z-10"
                             }`}
                           >
                             {sp.segment.thumb_url && (
                               <img
                                 src={sp.segment.thumb_url}
                                 alt=""
-                                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-30"
+                                draggable={false}
+                                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-35"
                               />
                             )}
-                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-black/45" />
+                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/35 to-black/50" />
 
-                            <div className="relative z-10 flex items-center justify-between gap-1">
+                            {/* LEFT DRAGGABLE TRIM HANDLE */}
+                            <div
+                              onPointerDown={(e) => startVideoTrim(e, sp.segment.id, "left")}
+                              title="Drag left edge to trim clip start (zero re-render)"
+                              className="absolute left-0 top-0 bottom-0 w-2.5 cursor-ew-resize z-30 flex items-center justify-center bg-black/25 hover:bg-amber-400/85 transition-colors group/lh"
+                            >
+                              <div className="w-[2px] h-5 rounded-full bg-white/75 group-hover/lh:bg-[#181715]" />
+                            </div>
+
+                            {/* RIGHT DRAGGABLE TRIM HANDLE */}
+                            <div
+                              onPointerDown={(e) => startVideoTrim(e, sp.segment.id, "right")}
+                              title="Drag right edge to trim clip end (zero re-render)"
+                              className="absolute right-0 top-0 bottom-0 w-2.5 cursor-ew-resize z-30 flex items-center justify-center bg-black/25 hover:bg-amber-400/85 transition-colors group/rh"
+                            >
+                              <div className="w-[2px] h-5 rounded-full bg-white/75 group-hover/rh:bg-[#181715]" />
+                            </div>
+
+                            {/* Header Row: Role Tag + Delete X */}
+                            <div className="relative z-10 flex items-center justify-between gap-1 pointer-events-none">
                               <span
-                                className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded ${
+                                className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded truncate ${
                                   sp.role === "main"
                                     ? "bg-white text-[#181715]"
                                     : "bg-amber-400 text-[#181715]"
@@ -3289,95 +4631,80 @@ export function ClipEditorDialog({
                               </span>
 
                               {segments.length > 1 && (
-                                <div className="flex items-center gap-0.5 opacity-80 group-hover:opacity-100">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      moveSegment(sp.segment.id, -1);
-                                    }}
-                                    title="Move earlier"
-                                    className="h-4 w-4 rounded bg-black/55 text-white hover:bg-black/85 flex items-center justify-center cursor-pointer"
-                                  >
-                                    <ArrowLeft className="h-2.5 w-2.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      moveSegment(sp.segment.id, 1);
-                                    }}
-                                    title="Move later"
-                                    className="h-4 w-4 rounded bg-black/55 text-white hover:bg-black/85 flex items-center justify-center cursor-pointer"
-                                  >
-                                    <ArrowRight className="h-2.5 w-2.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      removeSegment(sp.segment.id);
-                                    }}
-                                    title="Delete this cut"
-                                    className="h-4 w-4 rounded bg-red-600/80 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer"
-                                  >
-                                    <X className="h-2.5 w-2.5" />
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    removeSegment(sp.segment.id);
+                                  }}
+                                  title="Delete this cut"
+                                  className="pointer-events-auto opacity-0 group-hover:opacity-100 h-4 w-4 rounded bg-red-600/85 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer transition-opacity shrink-0"
+                                >
+                                  <X className="h-2.5 w-2.5" />
+                                </button>
                               )}
                             </div>
 
-                            <div className="relative z-10 flex items-center justify-between gap-1 text-white">
+                            {/* Footer Row: Label + Live Trimmed Duration */}
+                            <div className="relative z-10 flex items-center justify-between gap-1 text-white pointer-events-none">
                               <span className="text-[10.5px] font-semibold truncate">{sp.segment.label}</span>
-                              <span className="text-[9.5px] font-mono tabular-nums opacity-85 shrink-0">
+                              <span className="text-[9.5px] font-mono tabular-nums opacity-90 shrink-0">
                                 {sp.effectiveDuration.toFixed(1)}s
                               </span>
                             </div>
                           </div>
 
-                          {/* CAPCUT CLICKABLE TRANSITION SEAM BUTTON BETWEEN CLIPS */}
+                          {/* 0px-OFFSET FLOATING TRANSITION SEAM BUTTON RIGHT AT THE EXACT CUT BOUNDARY */}
                           {hasNext && (
-                            <div className="relative flex items-center justify-center w-4 shrink-0 z-20 -mx-0.5">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedTransitionSegId((prev) =>
-                                    prev === sp.segment.id ? null : sp.segment.id
-                                  );
-                                }}
-                                title={
-                                  hasActiveTrans
-                                    ? `Transition: ${tType} (${(sp.segment.transition_duration ?? 0.4).toFixed(1)}s) — click to edit`
-                                    : "Add transition between these clips"
-                                }
-                                className={`h-6 w-5 rounded-md border flex items-center justify-center transition-all cursor-pointer shadow-sm ${
-                                  isTransSel
-                                    ? "bg-amber-500 text-[#181715] border-amber-400 scale-110"
-                                    : hasActiveTrans
-                                      ? "bg-amber-500/90 text-[#181715] border-amber-400 hover:scale-110"
-                                      : "bg-card border-border text-muted-foreground hover:text-foreground hover:border-foreground/50 hover:scale-105"
-                                }`}
-                              >
-                                <Sparkles className="h-3 w-3" />
-                              </button>
-                            </div>
+                            <button
+                              type="button"
+                              style={{ left: `${(sp.timelineEnd / totalDuration) * 100}%` }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedHookId(null);
+                                setSelectedCaptionId(null);
+                                setSelectedTransitionSegId((prev) =>
+                                  prev === sp.segment.id ? null : sp.segment.id
+                                );
+                              }}
+                              title={
+                                hasActiveTrans
+                                  ? `Transition: ${tType} (${(sp.segment.transition_duration ?? 0.4).toFixed(1)}s) — click to edit`
+                                  : "Add transition between these clips"
+                              }
+                              className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 z-30 h-6 w-5 rounded-md border flex items-center justify-center transition-all cursor-pointer shadow-md ${
+                                isTransSel
+                                  ? "bg-amber-500 text-[#181715] border-amber-300 scale-115"
+                                  : hasActiveTrans
+                                    ? "bg-amber-500/95 text-[#181715] border-amber-300 hover:scale-110"
+                                    : "bg-card/95 border-border text-muted-foreground hover:text-foreground hover:border-foreground/60 hover:scale-110"
+                              }`}
+                            >
+                              <Sparkles className="h-3 w-3" />
+                            </button>
                           )}
                         </React.Fragment>
                       );
                     })}
-                  </div>
 
-                  {/* Quick + After slot */}
-                  <button
-                    type="button"
-                    onClick={() => triggerUpload("after")}
-                    disabled={uploadingSlot !== null || saving}
-                    title="Insert a local video clip AFTER the selected clip"
-                    className="h-full w-7 rounded-xl border border-dashed border-border hover:border-foreground/45 hover:bg-secondary/70 flex items-center justify-center text-muted-foreground hover:text-foreground transition-all cursor-pointer shrink-0"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                  </button>
+                    {/* Drag-and-Drop Reorder Glowing Insertion Indicator */}
+                    {dragReorderState && (() => {
+                      const dropPct =
+                        dragReorderState.dropIndex <= 0
+                          ? 0
+                          : dragReorderState.dropIndex >= spans.length
+                            ? 100
+                            : (spans[dragReorderState.dropIndex].timelineStart / totalDuration) * 100;
+                      return (
+                        <div
+                          style={{ left: `${dropPct}%` }}
+                          className="pointer-events-none absolute -top-1 -bottom-1 w-1 -translate-x-1/2 rounded-full bg-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.95)] z-50"
+                        />
+                      );
+                    })()}
+                  </div>
                 </div>
               </div>
             </div>

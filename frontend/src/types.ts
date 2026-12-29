@@ -65,6 +65,26 @@ export interface WordCue {
   end: number;
 }
 
+export interface HookTrackItem {
+  id: string;
+  text: string;
+  start_seconds: number;
+  end_seconds: number;
+  style: HookStyle;
+  y: number;
+  scale: number;
+}
+
+export interface CaptionTrackItem {
+  id: string;
+  text: string;
+  start_seconds: number;
+  end_seconds: number;
+  words?: WordCue[];
+  y?: number | null;
+  scale?: number | null;
+}
+
 export interface TimelineSegment {
   id: string;
   kind: "main" | "attachment" | "library_clip" | "source_range";
@@ -176,6 +196,8 @@ export interface RenderedClip {
   thumbnail_scale?: number;
   thumbnail_vibrancy?: boolean;
   timeline_segments?: TimelineSegment[];
+  hook_items?: HookTrackItem[] | null;
+  caption_items?: CaptionTrackItem[] | null;
   total_timeline_duration?: number;
   inserted_clip_count?: number;
   has_raw_workspace: boolean;
