@@ -112,6 +112,7 @@ export interface TimelineSegment {
   trim_end: number;
   fit_mode: "cover" | "contain";
   muted: boolean;
+  volume?: number;
   crop_zoom?: number;
   crop_x?: number;
   crop_y?: number;
@@ -213,6 +214,9 @@ export interface RenderedClip {
   thumbnail_y?: number;
   thumbnail_scale?: number;
   thumbnail_vibrancy?: boolean;
+  thumbnail_zoom?: number;
+  thumbnail_crop_x?: number;
+  thumbnail_crop_y?: number;
   timeline_segments?: TimelineSegment[];
   hook_items?: HookTrackItem[] | null;
   caption_items?: CaptionTrackItem[] | null;

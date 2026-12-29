@@ -344,6 +344,7 @@ def _enrich_timeline_segments(
             "trim_end": main_dur,
             "fit_mode": "cover",
             "muted": False,
+            "volume": 1.0,
             "transition_type": "none",
             "transition_duration": 0.4,
             "media_url": main_media_url,
@@ -381,6 +382,7 @@ def _enrich_timeline_segments(
                 "trim_end": round(t_end, 2),
                 "fit_mode": "cover",
                 "muted": bool(raw_seg.get("muted", False)),
+                "volume": round(max(0.0, min(2.0, float(raw_seg.get("volume", 1.0)))), 2),
                 "transition_type": t_type,
                 "transition_duration": t_dur,
                 "media_url": main_media_url,
@@ -442,6 +444,7 @@ def _enrich_timeline_segments(
                 "trim_end": round(t_end, 2),
                 "fit_mode": "contain" if str(raw_seg.get("fit_mode")) == "contain" else "cover",
                 "muted": bool(raw_seg.get("muted", False)),
+                "volume": round(max(0.0, min(2.0, float(raw_seg.get("volume", 1.0)))), 2),
                 "crop_zoom": round(max(0.15, min(2.2, float(raw_seg.get("crop_zoom", 0.32 if str(raw_seg.get("fit_mode")) == "contain" else 1.0)))), 3),
                 "crop_x": round(max(-1.0, min(1.0, float(raw_seg.get("crop_x", 0.0)))), 3),
                 "crop_y": round(max(-1.0, min(1.0, float(raw_seg.get("crop_y", 0.0)))), 3),
@@ -593,6 +596,21 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "thumbnail_y": float(clip.get("thumbnail_y", 0.2)),
         "thumbnail_scale": float(clip.get("thumbnail_scale", 1.15)),
         "thumbnail_vibrancy": bool(clip.get("thumbnail_vibrancy", True)),
+        "thumbnail_zoom": (
+            float(clip["thumbnail_zoom"])
+            if clip.get("thumbnail_zoom") is not None
+            else float(clip.get("crop_zoom", 1.0))
+        ),
+        "thumbnail_crop_x": (
+            float(clip["thumbnail_crop_x"])
+            if clip.get("thumbnail_crop_x") is not None
+            else float(clip.get("crop_x", 0.0))
+        ),
+        "thumbnail_crop_y": (
+            float(clip["thumbnail_crop_y"])
+            if clip.get("thumbnail_crop_y") is not None
+            else float(clip.get("crop_y", 0.0))
+        ),
         "timeline_segments": timeline_segments,
         "hook_items": clip.get("hook_items"),
         "caption_items": clip.get("caption_items"),
@@ -754,6 +772,7 @@ class TimelineSegmentPayload(BaseModel):
     trim_end: float | None = Field(default=None, ge=0.1)
     fit_mode: Literal["cover", "contain"] = "cover"
     muted: bool = False
+    volume: float = Field(default=1.0, ge=0.0, le=2.0)
     crop_zoom: float = Field(default=1.0, ge=0.15, le=2.2)
     crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
@@ -1782,6 +1801,9 @@ def api_generate_clip_thumbnail(
         target["thumbnail_y"] = round(payload.text_y, 3)
         target["thumbnail_scale"] = round(payload.text_scale, 3)
         target["thumbnail_vibrancy"] = bool(payload.enhance_vibrancy)
+        target["thumbnail_zoom"] = round(crop_zoom, 3)
+        target["thumbnail_crop_x"] = round(crop_x, 3)
+        target["thumbnail_crop_y"] = round(crop_y, 3)
 
         manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         enriched = _enrich_clip_dict(target, video_slug)
@@ -2154,6 +2176,7 @@ def _bake_clip_from_workspace(
                         trim_end=te,
                         fit_mode="cover",
                         muted=bool(seg.get("muted", False)),
+                        volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                         transition_type=t_type,
                         transition_duration=t_dur,
                     )
@@ -2174,6 +2197,7 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                             crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
                             crop_x=float(seg.get("crop_x", 0.0)),
                             crop_y=float(seg.get("crop_y", 0.0)),
@@ -2198,6 +2222,7 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                             crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
                             crop_x=float(seg.get("crop_x", 0.0)),
                             crop_y=float(seg.get("crop_y", 0.0)),
@@ -2227,6 +2252,7 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                             crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
                             crop_x=float(seg.get("crop_x", 0.0)),
                             crop_y=float(seg.get("crop_y", 0.0)),
@@ -2235,15 +2261,17 @@ def _bake_clip_from_workspace(
                         )
                     )
 
-    single_main_trimmed = (
+    single_main_modified = (
         len(resolved_specs) == 1
         and resolved_specs[0].kind == "main"
         and (
             resolved_specs[0].trim_start > 0.05
             or (resolved_specs[0].trim_end is not None and resolved_specs[0].trim_end < clip_dur - 0.05)
+            or resolved_specs[0].muted
+            or abs(resolved_specs[0].volume - 1.0) > 0.01
         )
     )
-    use_stitched = len(resolved_specs) > 1 or single_main_trimmed
+    use_stitched = len(resolved_specs) > 1 or single_main_modified
 
     # Compute exact output timeline coordinates for every kept Main slice (accounting for xfade overlaps!)
     effective_words = words
@@ -2615,8 +2643,20 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or audio_items_changed
     )
 
-    target["clip_title"] = payload.clip_title.strip()
+    old_title = str(target.get("clip_title") or "").strip()
+    new_title = payload.clip_title.strip()
+    target["clip_title"] = new_title
     target["reason"] = payload.reason.strip()
+    # If the clip title changed without needing a re-render, keep the on-disk filename synced so Save As uses the new title
+    if new_title != old_title and not timing_changed and not visual_changed:
+        existing_fp = Path(str(target.get("file_path") or ""))
+        desired_fp = folder / f"{clip_index:02d}_{slugify(new_title, max_len=40)}.mp4"
+        if existing_fp.is_file() and existing_fp.resolve() != desired_fp.resolve():
+            try:
+                existing_fp.replace(desired_fp)
+                target["file_path"] = str(desired_fp)
+            except OSError:
+                pass
     rerendered = False
     reused_workspace = False
     instant_saved = False

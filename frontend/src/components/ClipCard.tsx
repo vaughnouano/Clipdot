@@ -135,11 +135,15 @@ export function ClipCard({
     setIsPlaying(false);
   }, [clip.video_slug, clip.index, segments.length]);
 
-  // Seek seamlessly when advancing between split slices that share the same video URL
+  // Seek seamlessly when advancing between split slices that share the same video URL + sync volume/mute
   useEffect(() => {
     if (!isLivePreview) return;
     const v = mainVideoRef.current;
-    if (!v || v.readyState < 1) return;
+    if (!v) return;
+    const segVol = currentSeg?.volume ?? 1.0;
+    v.volume = Math.max(0, Math.min(1, segVol));
+    v.muted = Boolean(currentSeg?.muted) || segVol <= 0.005;
+    if (v.readyState < 1) return;
     const startOffset = currentSeg?.trim_start ?? 0;
     if (Math.abs(v.currentTime - startOffset) > 0.12) {
       try {
@@ -154,7 +158,7 @@ export function ClipCard({
       v.play().catch(() => {});
       auxVideoRef.current?.play().catch(() => {});
     }
-  }, [isLivePreview, safeSegIdx, currentSeg?.id, currentSeg?.trim_start, currentSrc]);
+  }, [isLivePreview, safeSegIdx, currentSeg?.id, currentSeg?.trim_start, currentSeg?.muted, currentSeg?.volume, currentSrc]);
 
   // Load saved Whisper words only when rendering live non-destructive preview
   useEffect(() => {

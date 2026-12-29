@@ -122,6 +122,7 @@ export interface ClipEditPayload {
     trim_end: number;
     fit_mode: "cover" | "contain";
     muted: boolean;
+    volume: number;
     crop_zoom: number;
     crop_x: number;
     crop_y: number;
@@ -241,6 +242,7 @@ function serializeSegmentsForCompare(segs: TimelineSegment[]) {
     trim_end: Number((s.trim_end ?? s.duration).toFixed(2)),
     fit_mode: s.fit_mode || "cover",
     muted: Boolean(s.muted),
+    volume: Number(Math.max(0, Math.min(2, s.volume ?? 1.0)).toFixed(2)),
     crop_zoom: Number((s.crop_zoom ?? (s.fit_mode === "contain" ? 0.32 : 1.0)).toFixed(3)),
     crop_x: Number((s.crop_x ?? 0).toFixed(3)),
     crop_y: Number((s.crop_y ?? 0).toFixed(3)),
@@ -311,8 +313,38 @@ export function ClipEditorDialog({
   const [thumbY, setThumbY] = useState(0.2);
   const [thumbScale, setThumbScale] = useState(1.15);
   const [thumbVibrancy, setThumbVibrancy] = useState(true);
+  const [thumbZoom, setThumbZoom] = useState(1.0);
+  const [thumbCropX, setThumbCropX] = useState(0.0);
+  const [thumbCropY, setThumbCropY] = useState(0.0);
   const [generatingThumb, setGeneratingThumb] = useState(false);
   const [thumbSavedFlash, setThumbSavedFlash] = useState(false);
+
+  // Resizable Studio Panels (Left Media Bin, Right Inspector, Bottom Timeline) persisted in localStorage
+  const [leftPaneWidth, setLeftPaneWidth] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(196, Math.min(520, Number(saved.left) || 272));
+    } catch {
+      return 272;
+    }
+  });
+  const [rightPaneWidth, setRightPaneWidth] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(240, Math.min(560, Number(saved.right) || 340));
+    } catch {
+      return 340;
+    }
+  });
+  const [bottomPaneHeight, setBottomPaneHeight] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(176, Math.min(520, Number(saved.bottom) || 256));
+    } catch {
+      return 256;
+    }
+  });
+  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | "bottom" | null>(null);
 
   // CapCut Multi-Segment Timeline State
   const [segments, setSegments] = useState<TimelineSegment[]>([]);
@@ -369,10 +401,32 @@ export function ClipEditorDialog({
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const timelineCanvasRef = useRef<HTMLDivElement | null>(null);
   const desiredLocalSeekRef = useRef<number | null>(null);
+  const hydratedClipKeyRef = useRef<string | null>(null);
 
-  // Initialize studio state whenever clip opens
+  // Persist resizable studio panel dimensions cleanly across sessions
   useEffect(() => {
-    if (!clip || !open) return;
+    try {
+      localStorage.setItem(
+        "clipdot_studio_layout_v1",
+        JSON.stringify({ left: leftPaneWidth, right: rightPaneWidth, bottom: bottomPaneHeight })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [leftPaneWidth, rightPaneWidth, bottomPaneHeight]);
+
+  // Initialize studio state ONLY when opening a clip (never wipe unsaved Title or edits on thumbnail/bootstrap refresh!)
+  useEffect(() => {
+    if (!clip || !open) {
+      hydratedClipKeyRef.current = null;
+      return;
+    }
+    const clipKey = `${clip.video_slug}:${clip.index}`;
+    if (hydratedClipKeyRef.current === clipKey) {
+      return;
+    }
+    hydratedClipKeyRef.current = clipKey;
+
     setActiveTab(initialTab);
     setLeftBinTab("source");
     setTitle(clip.clip_title);
@@ -414,6 +468,9 @@ export function ClipEditorDialog({
     setThumbY(Number((clip.thumbnail_y ?? 0.2).toFixed(2)));
     setThumbScale(Number((clip.thumbnail_scale ?? 1.15).toFixed(2)));
     setThumbVibrancy(clip.thumbnail_vibrancy ?? true);
+    setThumbZoom(Number((clip.thumbnail_zoom ?? clip.crop_zoom ?? 1.0).toFixed(2)));
+    setThumbCropX(Number((clip.thumbnail_crop_x ?? clip.crop_x ?? 0.0).toFixed(2)));
+    setThumbCropY(Number((clip.thumbnail_crop_y ?? clip.crop_y ?? 0.0).toFixed(2)));
     setThumbSavedFlash(false);
     setThumbFrameSrc(
       `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=${initThumbT}&v=${Date.now()}`
@@ -421,7 +478,7 @@ export function ClipEditorDialog({
 
     const initSegs: TimelineSegment[] =
       clip.timeline_segments && clip.timeline_segments.length > 0
-        ? clip.timeline_segments
+        ? clip.timeline_segments.map((s) => ({ ...s, volume: s.volume ?? 1.0 }))
         : [
             {
               id: "main",
@@ -432,6 +489,7 @@ export function ClipEditorDialog({
               trim_end: mainDur,
               fit_mode: "cover",
               muted: false,
+              volume: 1.0,
               transition_type: "none",
               transition_duration: 0.4,
               media_url: clip.raw_video_url || clip.media_url,
@@ -679,6 +737,15 @@ export function ClipEditorDialog({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSegId, activeMediaUrl, activeTab]);
+
+  // Apply per-clip live volume & mute to the active video preview element
+  useEffect(() => {
+    const vid = mainVideoRef.current;
+    if (!vid || !activeSpan) return;
+    const segVol = activeSpan.segment.volume ?? 1.0;
+    vid.volume = Math.max(0, Math.min(1, segVol));
+    vid.muted = monitorMuted || Boolean(activeSpan.segment.muted) || segVol <= 0.005;
+  }, [activeSpan?.segment.id, activeSpan?.segment.volume, activeSpan?.segment.muted, monitorMuted, activeMediaUrl]);
 
   // Drive smooth playhead clock + auto-advance across stitched/split segments
   useEffect(() => {
@@ -1899,6 +1966,39 @@ export function ClipEditorDialog({
     resetCaptionsToAutoSync();
   }
 
+  function startPanelResize(e: React.PointerEvent, panel: "left" | "right" | "bottom") {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = panel === "left" ? leftPaneWidth : rightPaneWidth;
+    const origH = bottomPaneHeight;
+    setResizingPanel(panel);
+
+    const onMove = (ev: PointerEvent) => {
+      if (panel === "left") {
+        setLeftPaneWidth(Math.max(196, Math.min(520, Math.round(origW + (ev.clientX - startX)))));
+      } else if (panel === "right") {
+        setRightPaneWidth(Math.max(240, Math.min(560, Math.round(origW - (ev.clientX - startX)))));
+      } else {
+        setBottomPaneHeight(Math.max(176, Math.min(520, Math.round(origH - (ev.clientY - startY)))));
+      }
+    };
+    const onUp = () => {
+      setResizingPanel(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function toggleSegmentMute(segId: string) {
+    setSegments((prev) =>
+      prev.map((s) => (s.id === segId ? { ...s, muted: !Boolean(s.muted) } : s))
+    );
+  }
+
   function applyCornerPreset(corner: FaceCornerPreset) {
     setFaceX(FACE_CORNER_COORDS[corner].x);
     setFaceY(FACE_CORNER_COORDS[corner].y);
@@ -1909,6 +2009,8 @@ export function ClipEditorDialog({
     setGeneratingThumb(true);
     setError(null);
     try {
+      const thumbLayoutMode: LayoutMode =
+        layoutMode === "split" ? "split" : thumbZoom < 0.995 ? "wide" : "fill";
       const updated = await onGenerateThumbnail(clip, {
         timestamp_seconds: thumbTime,
         text_enabled: thumbTextEnabled,
@@ -1917,10 +2019,10 @@ export function ClipEditorDialog({
         text_y: thumbY,
         text_scale: thumbScale,
         enhance_vibrancy: thumbVibrancy,
-        layout_mode: layoutMode,
-        crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.92) : cropZoom,
-        crop_x: cropX,
-        crop_y: cropY,
+        layout_mode: thumbLayoutMode,
+        crop_zoom: thumbZoom,
+        crop_x: thumbCropX,
+        crop_y: thumbCropY,
         split_ratio: splitRatio,
         face_x: faceX,
         face_y: faceY,
@@ -1975,7 +2077,7 @@ export function ClipEditorDialog({
         start_seconds: startSec,
         end_seconds: endSec,
         layout_mode: layoutMode,
-        crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.92) : cropZoom,
+        crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.98) : cropZoom,
         crop_x: cropX,
         crop_y: cropY,
         split_ratio: splitRatio,
@@ -2025,6 +2127,14 @@ export function ClipEditorDialog({
     ? audioItems.find((a) => a.id === selectedAudioId) ?? null
     : null;
   const widePreviewStyle = getWidePreviewStyle(cropZoom, cropX, cropY);
+  const thumbIsWideMode = layoutMode !== "split" && (thumbZoom < 0.995 || layoutMode === "wide");
+  const thumbWidePreviewStyle = getWidePreviewStyle(
+    thumbZoom >= 0.995 ? 0.58 : thumbZoom,
+    thumbCropX,
+    thumbCropY
+  );
+  const thumbObjPosX = `${Math.round((0.5 + 0.5 * thumbCropX) * 100)}%`;
+  const thumbObjPosY = `${Math.round((0.5 + 0.5 * thumbCropY) * 100)}%`;
   const selectedTransitionIdx = selectedTransitionSegId
     ? spans.findIndex((sp) => sp.segment.id === selectedTransitionSegId)
     : -1;
@@ -2127,7 +2237,9 @@ export function ClipEditorDialog({
               onChange={(e) => setTitle(e.target.value)}
               disabled={saving}
               aria-label="Clip Title"
-              className="bg-transparent text-sm font-semibold tracking-[-0.02em] text-foreground focus:outline-none focus:bg-secondary/60 rounded-lg px-2 py-1 min-w-[140px] max-w-[340px] truncate transition-colors"
+              placeholder="Enter clip title..."
+              title="Click to rename clip title"
+              className="bg-transparent border border-transparent hover:border-border focus:border-primary/50 focus:bg-secondary/60 text-sm font-semibold tracking-[-0.02em] text-foreground focus:outline-none rounded-lg px-2.5 py-1 min-w-[160px] max-w-[380px] truncate transition-colors"
             />
             <Badge variant="secondary" className="hidden sm:inline-flex text-[10.5px] font-medium gap-1 shrink-0">
               <Zap className="h-3 w-3" />
@@ -2212,11 +2324,14 @@ export function ClipEditorDialog({
         )}
 
         {/* ============================================================
-            2. UPPER 3-PANE CAPCUT WORKSPACE (Media Bin | Live Monitor | Inspector)
+            2. UPPER 3-PANE RESIZABLE CAPCUT WORKSPACE (Media Bin | Live Monitor | Inspector)
            ============================================================ */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[264px_1fr_340px] overflow-hidden">
-          {/* LEFT PANE: Media, Full Video Clipper & Insert Bin */}
-          <aside className="hidden lg:flex flex-col border-r border-border bg-card/55 min-h-0 overflow-hidden">
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          {/* LEFT PANE: Resizable Media, Full Video Clipper & Insert Bin */}
+          <aside
+            style={{ width: `${leftPaneWidth}px` }}
+            className="hidden lg:flex flex-col bg-card/55 min-h-0 overflow-hidden shrink-0"
+          >
             <div className="p-2.5 border-b border-border shrink-0">
               <div className="surface-tray rounded-xl p-1 grid grid-cols-3 gap-1">
                 <button
@@ -2681,8 +2796,20 @@ export function ClipEditorDialog({
             </div>
           </aside>
 
+          {/* LEFT RESIZE SPLITTER (Drag horizontally, double-click to reset) */}
+          <div
+            onPointerDown={(e) => startPanelResize(e, "left")}
+            onDoubleClick={() => setLeftPaneWidth(272)}
+            title="Drag to resize left panel · double-click to reset"
+            className={`hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-r border-border transition-colors group ${
+              resizingPanel === "left" ? "bg-amber-500/45" : "hover:bg-amber-500/30"
+            }`}
+          >
+            <div className="w-[2px] h-8 rounded-full bg-border group-hover:bg-amber-400 transition-colors" />
+          </div>
+
           {/* CENTER STAGE: Live Playable 9:16 Video Monitor */}
-          <section className="flex flex-col items-center justify-center p-3 sm:p-4 bg-muted/25 dark:bg-[#131210] min-h-0 overflow-hidden relative">
+          <section className="flex-1 min-w-0 flex flex-col items-center justify-center p-3 sm:p-4 bg-muted/25 dark:bg-[#131210] min-h-0 overflow-hidden relative">
             {/* Monitor Viewport */}
             <div
               ref={previewContainerRef}
@@ -2740,7 +2867,7 @@ export function ClipEditorDialog({
                         />
                       </div>
                     </div>
-                  ) : thumbFrameSrc && isWideMode ? (
+                  ) : thumbFrameSrc && thumbIsWideMode ? (
                     <div className="relative h-full w-full overflow-hidden">
                       <img
                         src={thumbFrameSrc}
@@ -2750,7 +2877,7 @@ export function ClipEditorDialog({
                       <img
                         src={thumbFrameSrc}
                         alt="Cover wide fg"
-                        style={widePreviewStyle}
+                        style={thumbWidePreviewStyle}
                         className="z-10 shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
                       />
                     </div>
@@ -2759,9 +2886,9 @@ export function ClipEditorDialog({
                       src={thumbFrameSrc}
                       alt="Cover preview"
                       style={{
-                        objectPosition: `${objPosX} ${objPosY}`,
-                        transform: `scale(${Math.max(1, cropZoom)})`,
-                        transformOrigin: `${objPosX} ${objPosY}`,
+                        objectPosition: `${thumbObjPosX} ${thumbObjPosY}`,
+                        transform: `scale(${Math.max(1, thumbZoom)})`,
+                        transformOrigin: `${thumbObjPosX} ${thumbObjPosY}`,
                       }}
                       className="h-full w-full object-cover"
                     />
@@ -3111,8 +3238,23 @@ export function ClipEditorDialog({
             </div>
           </section>
 
-          {/* RIGHT PANE: Context-Aware CapCut Inspector (Hook | Caption | Transition | Inserted | Main) */}
-          <aside className="border-l border-border bg-card/65 flex flex-col min-h-0 overflow-hidden">
+          {/* RIGHT RESIZE SPLITTER (Drag horizontally, double-click to reset) */}
+          <div
+            onPointerDown={(e) => startPanelResize(e, "right")}
+            onDoubleClick={() => setRightPaneWidth(340)}
+            title="Drag to resize right inspector · double-click to reset"
+            className={`hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-l border-border transition-colors group ${
+              resizingPanel === "right" ? "bg-amber-500/45" : "hover:bg-amber-500/30"
+            }`}
+          >
+            <div className="w-[2px] h-8 rounded-full bg-border group-hover:bg-amber-400 transition-colors" />
+          </div>
+
+          {/* RIGHT PANE: Resizable Context-Aware CapCut Inspector (Hook | Caption | Music | Transition | Inserted | Main) */}
+          <aside
+            style={{ width: `${rightPaneWidth}px` }}
+            className="bg-card/65 flex flex-col min-h-0 overflow-hidden shrink-0"
+          >
             {selectedHookItem ? (
               /* SELECTED HOOK BANNER INSPECTOR */
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
@@ -4001,16 +4143,38 @@ export function ClipEditorDialog({
                   </div>
                 </div>
 
-                <div className="surface-tray rounded-2xl p-3.5 flex items-center justify-between">
-                  <div>
-                    <p className="text-xs font-medium text-foreground">Mute This Clip</p>
-                    <p className="text-[10.5px] text-muted-foreground">
-                      Silence audio on this inserted clip during preview &amp; export.
-                    </p>
+                {/* Per-Clip Audio Volume (0%–200%) & Mute */}
+                <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      {selectedSegment.muted || (selectedSegment.volume ?? 1) <= 0.005 ? (
+                        <VolumeX className="h-3.5 w-3.5 text-destructive" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5 text-foreground/80" />
+                      )}
+                      <span className="text-xs font-semibold text-foreground">Clip Audio</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                        {selectedSegment.muted ? "Muted" : `${Math.round((selectedSegment.volume ?? 1) * 100)}%`}
+                      </span>
+                      <Switch
+                        checked={!Boolean(selectedSegment.muted)}
+                        onCheckedChange={(on) => updateSelectedSegment({ muted: !on })}
+                        title="Toggle clip audio on/off"
+                      />
+                    </div>
                   </div>
-                  <Switch
-                    checked={Boolean(selectedSegment.muted)}
-                    onCheckedChange={(v) => updateSelectedSegment({ muted: v })}
+                  <Slider
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    disabled={Boolean(selectedSegment.muted)}
+                    value={[selectedSegment.volume ?? 1]}
+                    onValueChange={(v) => {
+                      const nextV = Number(v[0].toFixed(2));
+                      updateSelectedSegment({ volume: nextV, muted: nextV <= 0.005 });
+                    }}
                   />
                 </div>
 
@@ -4582,6 +4746,101 @@ export function ClipEditorDialog({
                         />
                       </div>
 
+                      {/* Thumbnail Zoom & Pan Studio (Independent from video crop!) */}
+                      {layoutMode !== "split" && (
+                        <div className="surface-tray rounded-2xl p-3 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-semibold text-foreground">Thumbnail Zoom &amp; Pan</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setThumbZoom(cropZoom);
+                                setThumbCropX(cropX);
+                                setThumbCropY(cropY);
+                              }}
+                              className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+                              title="Match clip framing"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              Match Clip
+                            </button>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex justify-between text-[10.5px]">
+                              <Label>Zoom</Label>
+                              <span className="tabular-nums font-medium">{thumbZoom.toFixed(2)}x</span>
+                            </div>
+                            <Slider
+                              min={0.15}
+                              max={2.2}
+                              step={0.01}
+                              value={[thumbZoom]}
+                              onValueChange={(v) => setThumbZoom(Number(v[0].toFixed(2)))}
+                            />
+                            <div className="grid grid-cols-4 gap-1 pt-0.5">
+                              {(
+                                [
+                                  { z: 0.22, label: "0.22x Card" },
+                                  { z: 0.32, label: "Full 16:9" },
+                                  { z: 0.56, label: "0.56x" },
+                                  { z: 1.0, label: "1.0x Fill" },
+                                ] as const
+                              ).map((preset) => {
+                                const active = Math.abs(thumbZoom - preset.z) < 0.015;
+                                return (
+                                  <button
+                                    key={preset.z}
+                                    type="button"
+                                    onClick={() => setThumbZoom(preset.z)}
+                                    className={`rounded-lg py-1 px-1 text-[9.5px] font-medium border transition-all cursor-pointer ${
+                                      active
+                                        ? "bg-primary text-primary-foreground border-primary"
+                                        : "bg-card/80 text-muted-foreground border-border hover:text-foreground"
+                                    }`}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div className="space-y-1">
+                              <div className="flex justify-between text-[10.5px]">
+                                <Label>Pan X</Label>
+                                <span className="tabular-nums text-muted-foreground">
+                                  {Math.round(thumbCropX * 100)}%
+                                </span>
+                              </div>
+                              <Slider
+                                min={-1}
+                                max={1}
+                                step={0.05}
+                                value={[thumbCropX]}
+                                onValueChange={(v) => setThumbCropX(Number(v[0].toFixed(2)))}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex justify-between text-[10.5px]">
+                                <Label>Pan Y</Label>
+                                <span className="tabular-nums text-muted-foreground">
+                                  {Math.round(thumbCropY * 100)}%
+                                </span>
+                              </div>
+                              <Slider
+                                min={-1}
+                                max={1}
+                                step={0.05}
+                                value={[thumbCropY]}
+                                onValueChange={(v) => setThumbCropY(Number(v[0].toFixed(2)))}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="surface-tray rounded-2xl p-3 space-y-2.5">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-semibold text-foreground">Cover Headline</span>
@@ -4670,9 +4929,62 @@ export function ClipEditorDialog({
                     </div>
                   )}
 
-                  {/* TAB: DETAILS & MAIN SOURCE TRIM */}
+                  {/* TAB: DETAILS, AUDIO & MAIN SOURCE TRIM */}
                   {activeTab === "details" && (
                     <div className="space-y-3.5">
+                      <div className="space-y-1">
+                        <Label className="text-[11px]">Clip Title</Label>
+                        <Input
+                          value={title}
+                          onChange={(e) => setTitle(e.target.value)}
+                          maxLength={160}
+                          placeholder="Enter clip title..."
+                          className="h-8 text-xs"
+                          disabled={saving}
+                        />
+                      </div>
+
+                      {/* Main Clip (or Selected Main Slice) Audio Volume & Mute */}
+                      {selectedSegment && (
+                        <div className="surface-tray rounded-2xl p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {selectedSegment.muted || (selectedSegment.volume ?? 1) <= 0.005 ? (
+                                <VolumeX className="h-3.5 w-3.5 text-destructive shrink-0" />
+                              ) : (
+                                <Volume2 className="h-3.5 w-3.5 text-foreground/80 shrink-0" />
+                              )}
+                              <span className="text-xs font-semibold text-foreground truncate">
+                                Clip Audio ({selectedSegment.label})
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[10.5px] font-mono tabular-nums text-muted-foreground">
+                                {selectedSegment.muted
+                                  ? "Muted"
+                                  : `${Math.round((selectedSegment.volume ?? 1) * 100)}%`}
+                              </span>
+                              <Switch
+                                checked={!Boolean(selectedSegment.muted)}
+                                onCheckedChange={(on) => updateSelectedSegment({ muted: !on })}
+                                title="Mute or unmute this clip's audio"
+                              />
+                            </div>
+                          </div>
+                          <Slider
+                            min={0}
+                            max={2}
+                            step={0.05}
+                            disabled={Boolean(selectedSegment.muted)}
+                            value={[selectedSegment.volume ?? 1]}
+                            onValueChange={(v) => {
+                              const nextV = Number(v[0].toFixed(2));
+                              updateSelectedSegment({ volume: nextV, muted: nextV <= 0.005 });
+                            }}
+                          />
+                        </div>
+                      )}
+
                       <div className="space-y-1">
                         <Label className="text-[11px]">Description / Virality Hook</Label>
                         <textarea
@@ -4747,10 +5059,25 @@ export function ClipEditorDialog({
           </aside>
         </div>
 
+        {/* BOTTOM RESIZE SPLITTER (Drag vertically to resize timeline, double-click to reset) */}
+        <div
+          onPointerDown={(e) => startPanelResize(e, "bottom")}
+          onDoubleClick={() => setBottomPaneHeight(256)}
+          title="Drag up/down to resize timeline · double-click to reset"
+          className={`h-1.5 w-full shrink-0 cursor-row-resize flex items-center justify-center border-t border-border transition-colors group ${
+            resizingPanel === "bottom" ? "bg-amber-500/45" : "hover:bg-amber-500/30"
+          }`}
+        >
+          <div className="h-[2px] w-12 rounded-full bg-border group-hover:bg-amber-400 transition-colors" />
+        </div>
+
         {/* ============================================================
-            3. BOTTOM CAPCUT PRECISION MULTI-TRACK DRAG-AND-DROP TIMELINE
+            3. BOTTOM CAPCUT PRECISION MULTI-TRACK DRAG-AND-DROP TIMELINE (RESIZABLE)
            ============================================================ */}
-        <footer className="h-[256px] border-t border-border bg-card/90 flex flex-col shrink-0 select-none">
+        <footer
+          style={{ height: `${bottomPaneHeight}px` }}
+          className="bg-card/90 flex flex-col shrink-0 select-none"
+        >
           {/* Timeline Action & Zoom Toolbar */}
           <div className="h-9 px-3 border-b border-border flex items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -5293,32 +5620,70 @@ export function ClipEditorDialog({
                               <div className="w-[2px] h-5 rounded-full bg-white/75 group-hover/rh:bg-[#181715]" />
                             </div>
 
-                            {/* Header Row: Role Tag + Delete X */}
+                            {/* Header Row: Role Tag + 1-Click Mute + Delete X */}
                             <div className="relative z-10 flex items-center justify-between gap-1 pointer-events-none">
-                              <span
-                                className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded truncate ${
-                                  sp.role === "main"
-                                    ? "bg-white text-[#181715]"
-                                    : "bg-amber-400 text-[#181715]"
-                                }`}
-                              >
-                                {sp.role}
-                              </span>
+                              <div className="flex items-center gap-1 min-w-0">
+                                <span
+                                  className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded truncate ${
+                                    sp.role === "main"
+                                      ? "bg-white text-[#181715]"
+                                      : "bg-amber-400 text-[#181715]"
+                                  }`}
+                                >
+                                  {sp.role}
+                                </span>
+                                {(sp.segment.muted || Math.abs((sp.segment.volume ?? 1) - 1) > 0.02) && (
+                                  <span
+                                    className={`text-[8.5px] font-mono px-1 rounded ${
+                                      sp.segment.muted || (sp.segment.volume ?? 1) <= 0.005
+                                        ? "bg-red-600/90 text-white"
+                                        : "bg-black/65 text-white/90"
+                                    }`}
+                                  >
+                                    {sp.segment.muted || (sp.segment.volume ?? 1) <= 0.005
+                                      ? "MUTE"
+                                      : `${Math.round((sp.segment.volume ?? 1) * 100)}%`}
+                                  </span>
+                                )}
+                              </div>
 
-                              {segments.length > 1 && (
+                              <div className="flex items-center gap-0.5 shrink-0">
                                 <button
                                   type="button"
                                   onPointerDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    removeSegment(sp.segment.id);
+                                    toggleSegmentMute(sp.segment.id);
                                   }}
-                                  title="Delete this cut"
-                                  className="pointer-events-auto opacity-0 group-hover:opacity-100 h-4 w-4 rounded bg-red-600/85 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer transition-opacity shrink-0"
+                                  title={sp.segment.muted ? "Unmute this clip" : "Mute this clip"}
+                                  className={`pointer-events-auto h-4 w-4 rounded flex items-center justify-center cursor-pointer transition-opacity shrink-0 ${
+                                    sp.segment.muted
+                                      ? "opacity-100 bg-red-600/90 text-white"
+                                      : "opacity-0 group-hover:opacity-100 bg-black/60 text-white hover:bg-black/85"
+                                  }`}
                                 >
-                                  <X className="h-2.5 w-2.5" />
+                                  {sp.segment.muted ? (
+                                    <VolumeX className="h-2.5 w-2.5" />
+                                  ) : (
+                                    <Volume2 className="h-2.5 w-2.5" />
+                                  )}
                                 </button>
-                              )}
+
+                                {segments.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      removeSegment(sp.segment.id);
+                                    }}
+                                    title="Delete this cut"
+                                    className="pointer-events-auto opacity-0 group-hover:opacity-100 h-4 w-4 rounded bg-red-600/85 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer transition-opacity shrink-0"
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
 
                             {/* Footer Row: Label + Live Trimmed Duration */}

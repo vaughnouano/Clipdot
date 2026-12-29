@@ -2387,6 +2387,170 @@ def test_render_stitched_mixed_hard_cut_then_xfade_timebase_regression(tmp_path:
     assert 5.3 <= info.duration <= 6.1
 
 
+def test_title_rename_per_clip_volume_mute_and_independent_thumbnail_zoom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify title-only save updates metadata & filename, per-clip volume/mute works on MAIN &
+    inserted clips, and thumbnail zoom persists independently of video crop_zoom."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "title_vol_thumb_321"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_old_title.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    manifest = {
+        "video_title": "Title Vol Thumb Test",
+        "video_url": "https://www.youtube.com/watch?v=321",
+        "video_duration": 3.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Old Title",
+                "start_seconds": 0.0,
+                "end_seconds": 3.0,
+                "virality_score": 8,
+                "reason": "Testing title, volume, and thumbnail zoom.",
+                "file_path": str(out_mp4),
+                "word_count": 0,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+                "crop_zoom": 1.0,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Title-only save updates clip_title AND renames the MP4 filename on disk cleanly
+    t_resp = client.patch(
+        "/api/clips/title_vol_thumb_321/1",
+        json={
+            "clip_title": "Brand New Ferrari Hook",
+            "reason": "Testing title, volume, and thumbnail zoom.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "fill",
+        },
+    )
+    assert t_resp.status_code == 200, t_resp.text
+    tbody = t_resp.json()
+    assert tbody["clip"]["clip_title"] == "Brand New Ferrari Hook"
+    assert tbody["clip"]["filename"] == "01_brand_new_ferrari_hook.mp4"
+    assert (slug_dir / "01_brand_new_ferrari_hook.mp4").is_file()
+
+    # 2. Independent thumbnail zoom (0.28x) persists without altering video's crop_zoom (1.0x)
+    th_resp = client.post(
+        "/api/clips/title_vol_thumb_321/1/thumbnail",
+        json={
+            "timestamp_seconds": 1.0,
+            "text_enabled": False,
+            "layout_mode": "wide",
+            "crop_zoom": 0.28,
+            "crop_x": 0.1,
+            "crop_y": -0.2,
+        },
+    )
+    assert th_resp.status_code == 200, th_resp.text
+    th_clip = th_resp.json()["clip"]
+    assert abs(th_clip["thumbnail_zoom"] - 0.28) < 0.01
+    assert abs(th_clip["crop_zoom"] - 1.0) < 0.01
+
+    # 3. Per-clip volume (0.35) & mute on split MAIN slices -> instant save + clean export
+    v_resp = client.patch(
+        "/api/clips/title_vol_thumb_321/1",
+        json={
+            "clip_title": "Brand New Ferrari Hook",
+            "reason": "Testing title, volume, and thumbnail zoom.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "fill",
+            "timeline_segments": [
+                {
+                    "id": "main_1",
+                    "kind": "main",
+                    "label": "Part 1",
+                    "duration": 3.0,
+                    "trim_start": 0.0,
+                    "trim_end": 1.5,
+                    "fit_mode": "cover",
+                    "muted": True,
+                    "volume": 0.0,
+                },
+                {
+                    "id": "main_2",
+                    "kind": "main",
+                    "label": "Part 2",
+                    "duration": 3.0,
+                    "trim_start": 1.5,
+                    "trim_end": 3.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "volume": 0.35,
+                },
+            ],
+        },
+    )
+    assert v_resp.status_code == 200, v_resp.text
+    vbody = v_resp.json()
+    assert vbody["instant_saved"] is True
+    assert vbody["clip"]["timeline_segments"][0]["muted"] is True
+    assert abs(vbody["clip"]["timeline_segments"][1]["volume"] - 0.35) < 0.01
+
+    exp_resp = client.post("/api/clips/title_vol_thumb_321/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked.width == 1080 and baked.height == 1920
+
+
+
 
 
 

@@ -753,6 +753,7 @@ class TimelineSegmentSpec:
     trim_end: float | None = None
     fit_mode: str = "cover"  # "cover" | "contain" (for inserted clips)
     muted: bool = False
+    volume: float = 1.0
     crop_zoom: float = 1.0
     crop_x: float = 0.0
     crop_y: float = 0.0
@@ -975,10 +976,12 @@ def render_stitched_clip(
                     f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
 
-        if not seg.muted and has_audio_stream(seg_abs):
+        seg_vol = max(0.0, min(2.0, float(seg.volume)))
+        if not seg.muted and seg_vol > 0.005 and has_audio_stream(seg_abs):
+            vol_filter = f",volume={seg_vol:.3f}" if abs(seg_vol - 1.0) > 0.01 else ""
             filter_parts.append(
                 f"[{idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{seg_dur:.3f},asetpts=PTS-STARTPTS[{a_out}]"
+                f"atrim=0:{seg_dur:.3f},asetpts=PTS-STARTPTS{vol_filter}[{a_out}]"
             )
         else:
             filter_parts.append(
