@@ -1730,6 +1730,9 @@ def test_fastapi_full_source_video_range_insert_instant_and_export(
                     "trim_start": 3.5,
                     "trim_end": 5.5,
                     "fit_mode": "contain",
+                    "crop_zoom": 0.25,
+                    "crop_x": 0.15,
+                    "crop_y": -0.1,
                     "muted": False,
                 },
             ],
@@ -1740,6 +1743,7 @@ def test_fastapi_full_source_video_range_insert_instant_and_export(
     assert pbody["instant_saved"] is True
     assert pbody["rerendered"] is False
     assert pbody["clip"]["inserted_clip_count"] == 1
+    assert abs(pbody["clip"]["timeline_segments"][1]["crop_zoom"] - 0.25) < 0.01
     assert 4.8 <= pbody["clip"]["total_timeline_duration"] <= 5.2
 
     # 4. Export MP4 stitches Main (3s) + Full Source [3.5s->5.5s] (2s) -> ~5s 1080x1920 MP4!

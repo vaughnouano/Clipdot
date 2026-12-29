@@ -420,9 +420,17 @@ export function ClipCard({
         }`}
       >
         {isLivePreview && currentSrc ? (
-          !isCurrentMain ? (
-            /* Live preview of an inserted Before/After clip */
-            currentSeg?.fit_mode === "contain" ? (
+          !isCurrentMain ? (() => {
+            /* Live preview of an inserted / Full Video clip with per-segment zoom & pan */
+            const insZoom =
+              currentSeg?.crop_zoom ?? (currentSeg?.fit_mode === "contain" ? 0.32 : 1.0);
+            const insX = currentSeg?.crop_x ?? 0;
+            const insY = currentSeg?.crop_y ?? 0;
+            const insUseBlur = currentSeg?.fit_mode === "contain" || insZoom < 0.995;
+            const insWide = getWidePreviewStyle(insZoom >= 0.995 ? 0.32 : insZoom, insX, insY);
+            const insPosX = `${Math.round((0.5 + 0.5 * insX) * 100)}%`;
+            const insPosY = `${Math.round((0.5 + 0.5 * insY) * 100)}%`;
+            return insUseBlur ? (
               <div className="relative h-full w-full overflow-hidden bg-[#181715]">
                 <video
                   key={`aux_card_ins_${currentSeg.id}_${currentSrc}`}
@@ -446,7 +454,8 @@ export function ClipCard({
                   onPause={syncAuxPause}
                   onSeeked={(e) => syncAuxSeek(e.currentTarget)}
                   onEnded={handleSegmentEnded}
-                  className="relative z-10 h-full w-full object-contain"
+                  style={insWide}
+                  className="z-10 shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
                 />
               </div>
             ) : (
@@ -463,10 +472,15 @@ export function ClipCard({
                 onPause={syncAuxPause}
                 onSeeked={(e) => syncAuxSeek(e.currentTarget)}
                 onEnded={handleSegmentEnded}
+                style={{
+                  objectPosition: `${insPosX} ${insPosY}`,
+                  transform: `scale(${Math.max(1, insZoom)})`,
+                  transformOrigin: `${insPosX} ${insPosY}`,
+                }}
                 className="h-full w-full object-cover"
               />
-            )
-          ) : mode === "split" ? (
+            );
+          })() : mode === "split" ? (
             <div className="relative h-full w-full flex flex-col overflow-hidden bg-[#181715]">
               <div
                 style={{ height: `${splitPct}%` }}

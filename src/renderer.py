@@ -753,6 +753,9 @@ class TimelineSegmentSpec:
     trim_end: float | None = None
     fit_mode: str = "cover"  # "cover" | "contain" (for inserted clips)
     muted: bool = False
+    crop_zoom: float = 1.0
+    crop_x: float = 0.0
+    crop_y: float = 0.0
     transition_type: str = "none"  # transition leaving this segment into the next segment
     transition_duration: float = 0.4
 
@@ -945,19 +948,31 @@ def render_stitched_clip(
                     f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
         else:
-            # Inserted Before / After clip normalized cleanly to 1080x1920 30fps
-            if (seg.fit_mode or "cover").lower() == "contain":
+            # Inserted Before / After / Full Video clip with per-segment zoom (0.15x-2.20x) & X/Y pan
+            ins_zoom = max(0.15, min(2.2, float(seg.crop_zoom)))
+            ins_x = 0.5 + 0.5 * max(-1.0, min(1.0, float(seg.crop_x)))
+            ins_y = 0.5 + 0.5 * max(-1.0, min(1.0, float(seg.crop_y)))
+            use_ins_blur = (seg.fit_mode or "cover").lower() == "contain" or ins_zoom < 0.995
+            if use_ins_blur:
+                eff_z = FULL_16_9_FIT_ZOOM if ins_zoom >= 0.995 else ins_zoom
+                fg_crop = _build_wide_fg_crop(eff_z, ins_x)
+                overlay_y = f"max(0,min(H-h,(H-h)*{ins_y:.4f}))"
                 filter_parts.append(
                     f"[{idx}:v]split=2[ibg{idx}][ifg{idx}];"
                     f"[ibg{idx}]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
                     f"gblur=sigma=5,scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08[ibgo{idx}];"
-                    f"[ifg{idx}]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[ifgo{idx}];"
-                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[ifg{idx}]{fg_crop}[ifgo{idx}];"
+                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             else:
+                crop_w = f"min(iw,ih*9/16)/{ins_zoom:.4f}"
+                crop_h = f"min(ih,iw*16/9)/{ins_zoom:.4f}"
                 filter_parts.append(
-                    f"[{idx}:v]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[{idx}:v]crop='{crop_w}':'{crop_h}':"
+                    f"'max(0,min(iw-out_w,(iw-out_w)*{ins_x:.4f}))':"
+                    f"'max(0,min(ih-out_h,(ih-out_h)*{ins_y:.4f}))',"
+                    f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
+                    f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
 
         if not seg.muted and has_audio_stream(seg_abs):
