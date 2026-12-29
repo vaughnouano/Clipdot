@@ -2153,6 +2153,176 @@ def test_timed_hook_banners_and_custom_caption_blocks_instant_and_export(
     assert reset_resp.json()["clip"]["caption_items"] is None
 
 
+def test_external_music_upload_instant_save_and_unrestricted_wide_zoom_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify uploading external music, unrestricted wide zoom-out (0.22x), instant zero-render save,
+    and FFmpeg audio mixing + 1080x1920 export."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "music_zoom_888"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_music_zoom.mp4"
+    music_wav = tmp_path / "lofi_beat.wav"
+
+    # 3s 16:9 video with voice-like sine tone
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    # 5s external music track (.wav)
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=5",
+            str(music_wav),
+        ],
+        check=True,
+    )
+
+    manifest = {
+        "video_title": "Music & Zoom Test",
+        "video_url": "https://www.youtube.com/watch?v=888",
+        "video_duration": 3.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Wide Zoom + Music",
+                "start_seconds": 0.0,
+                "end_seconds": 3.0,
+                "virality_score": 9,
+                "reason": "Testing zoom-out & music mixing.",
+                "file_path": str(out_mp4),
+                "word_count": 0,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "wide",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Upload external music track -> instant, zero re-render
+    up_resp = client.post(
+        "/api/clips/music_zoom_888/1/audio",
+        files={"file": ("lofi_beat.wav", music_wav.read_bytes(), "audio/wav")},
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    aud = up_resp.json()["audio"]
+    assert 4.7 <= aud["duration"] <= 5.3
+    assert aud["media_url"].startswith("/api/clips/music_zoom_888/1/audio/")
+
+    # Stream audio track back cleanly
+    stream_resp = client.get(aud["media_url"])
+    assert stream_resp.status_code == 200
+    assert stream_resp.headers["content-type"].startswith("audio/")
+
+    # 2. Save unrestricted zoom-out (0.22x, well below 0.56x) + external music -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/music_zoom_888/1",
+        json={
+            "clip_title": "Wide Zoom + Music",
+            "reason": "Testing zoom-out & music mixing.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "wide",
+            "crop_zoom": 0.22,
+            "crop_x": 0.0,
+            "crop_y": 0.0,
+            "audio_items": [
+                {
+                    "id": aud["id"],
+                    "label": "LoFi Beat",
+                    "source_filename": aud["source_filename"],
+                    "duration": aud["duration"],
+                    "start_seconds": 0.2,
+                    "end_seconds": 2.8,
+                    "trim_start": 1.0,
+                    "volume": 0.32,
+                    "fade_in": 0.3,
+                    "fade_out": 0.4,
+                    "muted": False,
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert abs(pbody["clip"]["crop_zoom"] - 0.22) < 0.01
+    assert len(pbody["clip"]["audio_items"]) == 1
+    assert pbody["clip"]["audio_items"][0]["media_url"].startswith("/api/clips/music_zoom_888/1/audio/")
+
+    # 3. Export MP4 renders 1080x1920 wide zoomed-out card + mixed external music audio!
+    exp_resp = client.post("/api/clips/music_zoom_888/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked_path = Path(exp_resp.json()["clip"]["file_path"])
+    baked = renderer.probe_video(baked_path)
+    assert baked.width == 1080 and baked.height == 1920
+    assert renderer.has_audio_stream(baked_path) is True
+    assert 2.6 <= baked.duration <= 3.5
+
+    # 4. Thumbnail generation also supports 0.22x zoom-out cleanly
+    thumb_resp = client.post(
+        "/api/clips/music_zoom_888/1/thumbnail",
+        json={"timestamp_seconds": 1.0, "text_enabled": False, "layout_mode": "wide", "crop_zoom": 0.22},
+    )
+    assert thumb_resp.status_code == 200, thumb_resp.text
+
+
+
 
 
 

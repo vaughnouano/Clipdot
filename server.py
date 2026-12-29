@@ -81,9 +81,11 @@ from src.downloader import (
 )
 from src.renderer import (
     VALID_XFADE_TRANSITIONS,
+    AudioTrackSpec,
     TimelineSegmentSpec,
     cut_raw_clip,
     extract_preview_frame,
+    probe_audio_duration,
     probe_video,
     render_clip_thumbnail,
     render_stitched_clip,
@@ -231,6 +233,47 @@ def _clip_workspace_dir(folder: Path, clip_index: int) -> Path:
 
 def _clip_attachments_dir(folder: Path, clip_index: int) -> Path:
     return _clip_workspace_dir(folder, clip_index) / "attachments"
+
+
+def _clip_audio_dir(folder: Path, clip_index: int) -> Path:
+    return _clip_workspace_dir(folder, clip_index) / "audio"
+
+
+def _enrich_audio_items(
+    clip: dict[str, Any], folder_name: str, clip_idx: int
+) -> list[dict[str, Any]]:
+    raw_items = clip.get("audio_items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return []
+    audio_dir = _clip_audio_dir(OUTPUT_DIR / folder_name, clip_idx)
+    enriched: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        fn = str(item.get("source_filename") or "").strip()
+        if not fn or not (audio_dir / fn).is_file():
+            continue
+        dur = max(0.2, float(item.get("duration", 10.0)))
+        start_s = max(0.0, float(item.get("start_seconds", 0.0)))
+        end_s = max(start_s + 0.2, float(item.get("end_seconds", start_s + dur)))
+        trim_s = max(0.0, min(dur - 0.1, float(item.get("trim_start", 0.0))))
+        enriched.append(
+            {
+                "id": str(item.get("id") or uuid.uuid4().hex[:8]),
+                "label": str(item.get("label") or Path(fn).stem),
+                "source_filename": fn,
+                "duration": round(dur, 2),
+                "start_seconds": round(start_s, 2),
+                "end_seconds": round(end_s, 2),
+                "trim_start": round(trim_s, 2),
+                "volume": round(max(0.0, min(1.5, float(item.get("volume", 0.28)))), 2),
+                "fade_in": round(max(0.0, min(3.0, float(item.get("fade_in", 0.4)))), 2),
+                "fade_out": round(max(0.0, min(3.0, float(item.get("fade_out", 0.6)))), 2),
+                "muted": bool(item.get("muted", False)),
+                "media_url": f"/api/clips/{quote(folder_name)}/{clip_idx}/audio/{quote(fn)}",
+            }
+        )
+    return enriched
 
 
 def _resolve_cached_source_video(video_slug: str) -> Path | None:
@@ -550,6 +593,7 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "timeline_segments": timeline_segments,
         "hook_items": clip.get("hook_items"),
         "caption_items": clip.get("caption_items"),
+        "audio_items": _enrich_audio_items(clip, folder_name, clip_idx),
         "total_timeline_duration": total_timeline_duration,
         "inserted_clip_count": inserted_clip_count,
         "has_raw_workspace": has_raw_workspace,
@@ -739,13 +783,27 @@ class CaptionTrackItemPayload(BaseModel):
     scale: float | None = Field(default=None, ge=0.65, le=1.55)
 
 
+class AudioTrackItemPayload(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    label: str = Field(default="Music", max_length=160)
+    source_filename: str = Field(..., min_length=1, max_length=240)
+    duration: float = Field(default=10.0, ge=0.2)
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    end_seconds: float = Field(default=10.0, gt=0.0)
+    trim_start: float = Field(default=0.0, ge=0.0)
+    volume: float = Field(default=0.28, ge=0.0, le=1.5)
+    fade_in: float = Field(default=0.4, ge=0.0, le=3.0)
+    fade_out: float = Field(default=0.6, ge=0.0, le=3.0)
+    muted: bool = False
+
+
 class UpdateClipRequest(BaseModel):
     clip_title: str = Field(..., min_length=1, max_length=160)
     reason: str = Field(default="", max_length=500)
     start_seconds: float = Field(..., ge=0.0)
     end_seconds: float = Field(..., gt=0.0)
     layout_mode: Literal["fill", "split", "wide", "uncropped"] = DEFAULT_LAYOUT_MODE
-    crop_zoom: float = Field(default=1.0, ge=0.55, le=2.2)
+    crop_zoom: float = Field(default=1.0, ge=0.15, le=2.2)
     crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     split_ratio: float = Field(default=0.36, ge=0.24, le=0.56)
@@ -767,6 +825,7 @@ class UpdateClipRequest(BaseModel):
     timeline_segments: list[TimelineSegmentPayload] | None = None
     hook_items: list[HookTrackItemPayload] | None = None
     caption_items: list[CaptionTrackItemPayload] | None = None
+    audio_items: list[AudioTrackItemPayload] | None = None
     clear_caption_items: bool = False
     bake_now: bool = False
 
@@ -780,7 +839,7 @@ class GenerateThumbnailRequest(BaseModel):
     text_scale: float = Field(default=1.15, ge=0.65, le=1.6)
     enhance_vibrancy: bool = True
     layout_mode: Literal["fill", "split", "wide", "uncropped"] | None = None
-    crop_zoom: float | None = Field(default=None, ge=0.55, le=2.2)
+    crop_zoom: float | None = Field(default=None, ge=0.15, le=2.2)
     crop_x: float | None = Field(default=None, ge=-1.0, le=1.0)
     crop_y: float | None = Field(default=None, ge=-1.0, le=1.0)
     split_ratio: float | None = Field(default=None, ge=0.24, le=0.56)
@@ -1926,6 +1985,88 @@ def api_serve_timeline_attachment(video_slug: str, clip_index: int, filename: st
     return FileResponse(target, media_type=media_type)
 
 
+@app.post("/api/clips/{video_slug}/{clip_index}/audio")
+async def api_upload_timeline_audio(
+    video_slug: str,
+    clip_index: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Upload an external music/audio track for instant zero-render timeline placement & mixing."""
+    if not has_feature("pro_timeline_stitch_editor"):
+        raise HTTPException(status_code=403, detail="External Music Tracks require Clipdot Pro.")
+
+    folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    orig_name = file.filename or "music.mp3"
+    ext = Path(orig_name).suffix.lower()
+    if ext not in (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".webm", ".opus"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported audio format. Please upload MP3, WAV, M4A, AAC, OGG, FLAC, or WebM.",
+        )
+
+    audio_dir = _clip_audio_dir(folder, clip_index)
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    track_id = f"aud_{uuid.uuid4().hex[:8]}"
+    safe_stem = slugify(Path(orig_name).stem, max_len=32) or "music"
+    saved_filename = f"{track_id}_{safe_stem}{ext}"
+    dest_path = audio_dir / saved_filename
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+    dest_path.write_bytes(content)
+
+    try:
+        dur = round(probe_audio_duration(dest_path), 2)
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Could not read audio file: {exc}") from exc
+
+    return {
+        "audio": {
+            "id": track_id,
+            "label": Path(orig_name).stem.replace("_", " ").replace("-", " ").strip() or "Music Track",
+            "source_filename": saved_filename,
+            "duration": dur,
+            "start_seconds": 0.0,
+            "end_seconds": dur,
+            "trim_start": 0.0,
+            "volume": 0.28,
+            "fade_in": 0.4,
+            "fade_out": 0.6,
+            "muted": False,
+            "media_url": f"/api/clips/{quote(video_slug)}/{clip_index}/audio/{quote(saved_filename)}",
+        }
+    }
+
+
+@app.get("/api/clips/{video_slug}/{clip_index}/audio/{filename}")
+def api_serve_timeline_audio(video_slug: str, clip_index: int, filename: str) -> FileResponse:
+    """Stream an uploaded external music track safely with HTTP Range support."""
+    folder = _resolve_output_folder(video_slug)
+    audio_dir = _clip_audio_dir(folder, clip_index).resolve()
+    target = (audio_dir / filename).resolve()
+    if not str(target).startswith(str(audio_dir)) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Audio track not found.")
+    ext = target.suffix.lower()
+    mime_map = {
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+        ".webm": "audio/webm",
+        ".opus": "audio/opus",
+    }
+    return FileResponse(target, media_type=mime_map.get(ext, "audio/mpeg"))
+
+
 @app.post("/api/clips/{video_slug}/{clip_index}/cancel-edit")
 def api_cancel_clip_edit(video_slug: str, clip_index: int) -> dict[str, Any]:
     """Cancel an in-flight clip re-render or export inside Edit Clip / Clip Card."""
@@ -2206,6 +2347,37 @@ def _bake_clip_from_workspace(
         final_output = folder / new_filename
         temp_render = folder / f".tmp_{uuid.uuid4().hex[:6]}_{new_filename}"
 
+        # Resolve external music tracks stored in .workspace/clip_XX/audio/
+        resolved_audio: list[AudioTrackSpec] = []
+        raw_audio = target.get("audio_items")
+        if isinstance(raw_audio, list) and raw_audio:
+            aud_dir = _clip_audio_dir(folder, clip_index).resolve()
+            for a_item in raw_audio:
+                if not isinstance(a_item, dict):
+                    continue
+                fn = str(a_item.get("source_filename") or "").strip()
+                if not fn:
+                    continue
+                a_path = (aud_dir / fn).resolve()
+                if not str(a_path).startswith(str(aud_dir)) or not a_path.is_file():
+                    continue
+                resolved_audio.append(
+                    AudioTrackSpec(
+                        path=a_path,
+                        start_seconds=max(0.0, float(a_item.get("start_seconds", 0.0))),
+                        end_seconds=(
+                            float(a_item["end_seconds"])
+                            if a_item.get("end_seconds") is not None
+                            else None
+                        ),
+                        trim_start=max(0.0, float(a_item.get("trim_start", 0.0))),
+                        volume=max(0.0, min(1.5, float(a_item.get("volume", 0.28)))),
+                        fade_in=max(0.0, min(3.0, float(a_item.get("fade_in", 0.4)))),
+                        fade_out=max(0.0, min(3.0, float(a_item.get("fade_out", 0.6)))),
+                        muted=bool(a_item.get("muted", False)),
+                    )
+                )
+
         if use_stitched:
             _rendered_path, encoder_used = render_stitched_clip(
                 segments=resolved_specs,
@@ -2222,6 +2394,7 @@ def _bake_clip_from_workspace(
                 game_x=float(target.get("game_x", 0.0)),
                 game_y=float(target.get("game_y", 0.0)),
                 game_zoom=float(target.get("game_zoom", 1.1)),
+                audio_tracks=resolved_audio or None,
                 cancel_event=cancel_ev,
             )
         else:
@@ -2240,6 +2413,7 @@ def _bake_clip_from_workspace(
                 game_x=float(target.get("game_x", 0.0)),
                 game_y=float(target.get("game_y", 0.0)),
                 game_zoom=float(target.get("game_zoom", 1.1)),
+                audio_tracks=resolved_audio or None,
                 cancel_event=cancel_ev,
             )
 
@@ -2384,6 +2558,14 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         new_caption_items_dicts = old_caption_items
         caption_items_changed = False
 
+    old_audio_items = target.get("audio_items") or []
+    new_audio_items_dicts = (
+        [item.model_dump() for item in payload.audio_items]
+        if payload.audio_items is not None
+        else old_audio_items
+    )
+    audio_items_changed = payload.audio_items is not None and new_audio_items_dicts != old_audio_items
+
     timing_changed = abs(payload.start_seconds - old_start) > 0.1 or abs(payload.end_seconds - old_end) > 0.1
     visual_changed = (
         payload.layout_mode != old_mode
@@ -2409,6 +2591,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or timeline_changed
         or hook_items_changed
         or caption_items_changed
+        or audio_items_changed
     )
 
     target["clip_title"] = payload.clip_title.strip()
@@ -2454,6 +2637,8 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
             target.pop("caption_items", None)
         elif payload.caption_items is not None:
             target["caption_items"] = new_caption_items_dicts
+        if payload.audio_items is not None:
+            target["audio_items"] = new_audio_items_dicts
         target["render_dirty"] = True
         reused_workspace = True
         instant_saved = True

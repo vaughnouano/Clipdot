@@ -85,6 +85,21 @@ export interface CaptionTrackItem {
   scale?: number | null;
 }
 
+export interface AudioTrackItem {
+  id: string;
+  label: string;
+  source_filename: string;
+  media_url?: string;
+  duration: number;
+  start_seconds: number;
+  end_seconds: number;
+  trim_start: number;
+  volume: number;
+  fade_in: number;
+  fade_out: number;
+  muted: boolean;
+}
+
 export interface TimelineSegment {
   id: string;
   kind: "main" | "attachment" | "library_clip" | "source_range";
@@ -198,6 +213,7 @@ export interface RenderedClip {
   timeline_segments?: TimelineSegment[];
   hook_items?: HookTrackItem[] | null;
   caption_items?: CaptionTrackItem[] | null;
+  audio_items?: AudioTrackItem[] | null;
   total_timeline_duration?: number;
   inserted_clip_count?: number;
   has_raw_workspace: boolean;

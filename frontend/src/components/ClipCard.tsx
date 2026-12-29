@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Music,
   Pencil,
   Star,
   Trash2,
@@ -22,6 +23,7 @@ import {
   findActiveCaptionItem,
   findActiveHookItems,
   getHookBannerStyle,
+  getWidePreviewStyle,
   resolveCaptionPreset,
 } from "@/lib/overlays";
 import type {
@@ -87,6 +89,7 @@ export function ClipCard({
 
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const auxVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cardAudioRefs = useRef<Record<string, HTMLAudioElement | null>>({});
   const autoAdvancePlayRef = useRef(false);
 
   const segments: TimelineSegment[] = useMemo(() => {
@@ -273,7 +276,36 @@ export function ClipCard({
   const gamePosX = `${Math.round((0.5 + 0.5 * (clip.game_x ?? 0)) * 100)}%`;
   const gamePosY = `${Math.round((0.5 + 0.5 * (clip.game_y ?? 0)) * 100)}%`;
   const splitPct = Math.round((clip.split_ratio ?? 0.36) * 100);
-  const wideScale = Math.min(0.95, Math.max(0.55, clip.crop_zoom ?? 0.58));
+  const cardWideStyle = getWidePreviewStyle(clip.crop_zoom ?? 0.58, clip.crop_x ?? 0, clip.crop_y ?? 0);
+  const cardAudioItems = useMemo(() => clip.audio_items || [], [clip.audio_items]);
+
+  // Synchronize external music <audio> elements during live ClipCard playback
+  useEffect(() => {
+    if (!isLivePreview || cardAudioItems.length === 0) return;
+    for (const item of cardAudioItems) {
+      const el = cardAudioRefs.current[item.id];
+      if (!el) continue;
+      const inRange =
+        !item.muted &&
+        timelinePlayTime >= item.start_seconds - 0.02 &&
+        timelinePlayTime < item.end_seconds - 0.02;
+      if (!inRange || !isPlaying) {
+        if (!el.paused) el.pause();
+        continue;
+      }
+      const relT = Math.max(0, timelinePlayTime - item.start_seconds);
+      const desiredT = Math.min(Math.max(0, item.duration - 0.05), item.trim_start + relT);
+      el.volume = Math.max(0, Math.min(1, item.volume));
+      if (Math.abs(el.currentTime - desiredT) > 0.35) {
+        try {
+          el.currentTime = desiredT;
+        } catch {
+          // ignore
+        }
+      }
+      if (el.paused) el.play().catch(() => {});
+    }
+  }, [isLivePreview, cardAudioItems, timelinePlayTime, isPlaying]);
 
   function syncAuxPlay(mainEl: HTMLVideoElement) {
     setIsPlaying(true);
@@ -493,29 +525,23 @@ export function ClipCard({
                 preload="metadata"
                 className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl brightness-75 pointer-events-none"
               />
-              <div className="relative z-10 h-full w-full flex items-center justify-center">
-                <video
-                  key={`card_wide_${currentSrc}`}
-                  ref={mainVideoRef}
-                  src={currentSrc}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
-                  onPlay={(e) => syncAuxPlay(e.currentTarget)}
-                  onPause={syncAuxPause}
-                  onSeeked={(e) => syncAuxSeek(e.currentTarget)}
-                  onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
-                  onRateChange={(e) => syncAuxPlay(e.currentTarget)}
-                  onEnded={handleSegmentEnded}
-                  style={{
-                    height: `${Math.round(wideScale * 88)}%`,
-                    objectPosition: `${objPosX} 50%`,
-                    transform: `translateY(${Math.round((clip.crop_y ?? 0) * 18)}%)`,
-                  }}
-                  className="w-full object-cover shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
-                />
-              </div>
+              <video
+                key={`card_wide_${currentSrc}`}
+                ref={mainVideoRef}
+                src={currentSrc}
+                controls
+                playsInline
+                preload="metadata"
+                onLoadedMetadata={(e) => handleSegmentVideoLoaded(e.currentTarget)}
+                onPlay={(e) => syncAuxPlay(e.currentTarget)}
+                onPause={syncAuxPause}
+                onSeeked={(e) => syncAuxSeek(e.currentTarget)}
+                onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
+                onRateChange={(e) => syncAuxPlay(e.currentTarget)}
+                onEnded={handleSegmentEnded}
+                style={cardWideStyle}
+                className="z-10 shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
+              />
             </div>
           ) : mode === "uncropped" ? (
             <video
@@ -566,6 +592,22 @@ export function ClipCard({
             className="h-full w-full object-cover"
           />
         )}
+
+        {/* Hidden live synchronized external music <audio> elements */}
+        {isLivePreview &&
+          cardAudioItems.map((aItem) =>
+            aItem.media_url ? (
+              <audio
+                key={aItem.id}
+                ref={(el) => {
+                  cardAudioRefs.current[aItem.id] = el;
+                }}
+                src={aItem.media_url}
+                preload="metadata"
+                className="hidden"
+              />
+            ) : null
+          )}
 
         {/* LIVE TIMED HOOK BANNERS OVERLAY (instant zero-render preview across ALL stitched clips) */}
         {isLivePreview &&
@@ -633,7 +675,7 @@ export function ClipCard({
           </Badge>
         </div>
 
-        {(hasCustomCrop || isLivePreview || totalSegCount > 1) && (
+        {(hasCustomCrop || isLivePreview || totalSegCount > 1 || cardAudioItems.length > 0) && (
           <div className="pointer-events-none absolute bottom-12 left-2.5 right-2.5 flex items-center flex-wrap gap-1.5 z-20">
             {hasCustomCrop && (
               <Badge variant="glass" className="text-[10px] tabular-nums">
@@ -649,6 +691,12 @@ export function ClipCard({
               <Badge variant="glass" className="text-[10px] tabular-nums">
                 <Film className="h-2.5 w-2.5 opacity-80" />
                 {totalSegCount} cuts
+              </Badge>
+            )}
+            {cardAudioItems.length > 0 && (
+              <Badge variant="glass" className="text-[10px] tabular-nums">
+                <Music className="h-2.5 w-2.5 text-emerald-400" />
+                Music
               </Badge>
             )}
             {isLivePreview && (

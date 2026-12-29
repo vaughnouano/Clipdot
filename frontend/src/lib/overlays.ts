@@ -392,6 +392,45 @@ export function findActiveCaptionState(
   return null;
 }
 
+export const FULL_16_9_FIT_ZOOM = 0.3164;
+
+/**
+ * Compute exact 1:1 CSS layout for Wide Blur foreground video/image matching FFmpeg's
+ * `_build_wide_fg_crop` + `overlay=(W-w)/2:(H-h)*y_factor` across unrestricted zoom `0.15x..0.995x`.
+ */
+export function getWidePreviewStyle(
+  cropZoom: number,
+  cropX: number,
+  cropY: number
+): CSSProperties {
+  const z = Math.max(0.15, Math.min(0.995, cropZoom || 0.58));
+  const xFactor = 0.5 + 0.5 * Math.max(-1, Math.min(1, cropX || 0));
+  const yFactor = 0.5 + 0.5 * Math.max(-1, Math.min(1, cropY || 0));
+  const objPosX = `${Math.round(xFactor * 100)}%`;
+
+  let widthPct: number;
+  let heightPct: number;
+  if (z < FULL_16_9_FIT_ZOOM) {
+    widthPct = Math.max(22, Math.min(100, (z / FULL_16_9_FIT_ZOOM) * 100));
+    heightPct = widthPct * FULL_16_9_FIT_ZOOM;
+  } else {
+    widthPct = 100;
+    heightPct = Math.min(100, z * 100);
+  }
+  const topPct = yFactor * Math.max(0, 100 - heightPct);
+  const leftPct = (100 - widthPct) * 0.5;
+
+  return {
+    position: "absolute",
+    width: `${widthPct.toFixed(2)}%`,
+    height: `${heightPct.toFixed(2)}%`,
+    top: `${topPct.toFixed(2)}%`,
+    left: `${leftPct.toFixed(2)}%`,
+    objectFit: z < FULL_16_9_FIT_ZOOM ? "contain" : "cover",
+    objectPosition: `${objPosX} 50%`,
+  };
+}
+
 export function resolveCaptionPreset(
   presets: CaptionPresetInfo[],
   presetName?: string
