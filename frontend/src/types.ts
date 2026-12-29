@@ -56,6 +56,22 @@ export interface WordCue {
   end: number;
 }
 
+export interface TimelineSegment {
+  id: string;
+  kind: "main" | "attachment" | "library_clip";
+  label: string;
+  source_filename?: string | null;
+  source_video_slug?: string | null;
+  source_clip_index?: number | null;
+  duration: number;
+  trim_start: number;
+  trim_end: number;
+  fit_mode: "cover" | "contain";
+  muted: boolean;
+  media_url?: string;
+  thumb_url?: string;
+}
+
 export interface OllamaStatus {
   available: boolean;
   installed: boolean;
@@ -148,6 +164,9 @@ export interface RenderedClip {
   thumbnail_y?: number;
   thumbnail_scale?: number;
   thumbnail_vibrancy?: boolean;
+  timeline_segments?: TimelineSegment[];
+  total_timeline_duration?: number;
+  inserted_clip_count?: number;
   has_raw_workspace: boolean;
   render_dirty?: boolean;
   raw_video_url?: string | null;

@@ -51,6 +51,12 @@ PRO_FEATURES: dict[str, ProFeatureSpec] = {
         version="v1",
         description="Pick any exact video frame via filmstrip scrubber and generate styled 1080x1920 cover thumbnails.",
     ),
+    "pro_timeline_stitch_editor": ProFeatureSpec(
+        key="pro_timeline_stitch_editor",
+        name="CapCut-Style Timeline & Clip Insertion",
+        version="v1",
+        description="Insert local or library clips before/after generated shorts with instant zero-render timeline editing.",
+    ),
     "pro_local_video_upload": ProFeatureSpec(
         key="pro_local_video_upload",
         name="Local Video Upload",
