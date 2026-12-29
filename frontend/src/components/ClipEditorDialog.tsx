@@ -58,8 +58,20 @@ import type {
   LayoutMode,
   RenderedClip,
   TimelineSegment,
+  TransitionType,
   WordCue,
 } from "@/types";
+
+const TRANSITION_OPTIONS: { id: TransitionType; label: string; desc: string }[] = [
+  { id: "none", label: "Cut (None)", desc: "Instant clean jump cut" },
+  { id: "fade", label: "Cross Dissolve", desc: "Smooth opacity blend" },
+  { id: "fadeblack", label: "Fade Black", desc: "Dip to black between cuts" },
+  { id: "fadewhite", label: "Flash White", desc: "High-energy white flash" },
+  { id: "slideleft", label: "Slide Left", desc: "Next clip slides in left" },
+  { id: "slideright", label: "Slide Right", desc: "Next clip slides in right" },
+  { id: "wipeleft", label: "Wipe Left", desc: "Crisp horizontal wipe" },
+  { id: "smoothleft", label: "Smooth Push", desc: "Soft motion push left" },
+];
 
 export interface ClipEditPayload {
   clip_title: string;
@@ -98,6 +110,8 @@ export interface ClipEditPayload {
     trim_end: number;
     fit_mode: "cover" | "contain";
     muted: boolean;
+    transition_type: TransitionType;
+    transition_duration: number;
   }[];
 }
 
@@ -173,6 +187,8 @@ function serializeSegmentsForCompare(segs: TimelineSegment[]) {
     trim_end: Number((s.trim_end ?? s.duration).toFixed(2)),
     fit_mode: s.fit_mode || "cover",
     muted: Boolean(s.muted),
+    transition_type: (s.transition_type || "none") as TransitionType,
+    transition_duration: Number((s.transition_duration ?? 0.4).toFixed(2)),
   }));
 }
 
@@ -245,6 +261,7 @@ export function ClipEditorDialog({
   const [segments, setSegments] = useState<TimelineSegment[]>([]);
   const [initialSegJson, setInitialSegJson] = useState("[]");
   const [selectedSegId, setSelectedSegId] = useState<string>("main");
+  const [selectedTransitionSegId, setSelectedTransitionSegId] = useState<string | null>(null);
   const [uploadingSlot, setUploadingSlot] = useState<"before" | "after" | null>(null);
 
   // Live Playable Sequencer Monitor State
@@ -326,13 +343,16 @@ export function ClipEditorDialog({
               trim_end: mainDur,
               fit_mode: "cover",
               muted: false,
+              transition_type: "none",
+              transition_duration: 0.4,
               media_url: clip.raw_video_url || clip.media_url,
               thumb_url: `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=1.0&thumb_w=180`,
             },
           ];
     setSegments(initSegs);
     setInitialSegJson(JSON.stringify(serializeSegmentsForCompare(initSegs)));
-    setSelectedSegId("main");
+    setSelectedSegId(initSegs[0]?.id || "main");
+    setSelectedTransitionSegId(null);
     setPlayhead(0);
     setIsPlaying(false);
     setCancellingEdit(false);
@@ -392,9 +412,9 @@ export function ClipEditorDialog({
     return () => window.clearTimeout(handle);
   }, [clip, open, activeTab, thumbTime]);
 
-  // Compute proportional timeline spans for all segments
-  const { spans, totalDuration, mainSpan } = useMemo(() => {
-    const mainIdx = segments.findIndex((s) => s.kind === "main");
+  // Compute proportional timeline spans for all segments (supporting split Main slices!)
+  const { spans, totalDuration, mainSpans } = useMemo(() => {
+    const firstMainIdx = segments.findIndex((s) => s.kind === "main");
     let cursor = 0;
     const list: ComputedSegmentSpan[] = segments.map((seg, idx) => {
       const ts = Math.max(0, seg.trim_start ?? 0);
@@ -403,7 +423,7 @@ export function ClipEditorDialog({
       const start = cursor;
       cursor += eff;
       const role: "before" | "main" | "after" =
-        seg.kind === "main" ? "main" : mainIdx >= 0 && idx < mainIdx ? "before" : "after";
+        seg.kind === "main" ? "main" : firstMainIdx >= 0 && idx < firstMainIdx ? "before" : "after";
       return {
         segment: seg,
         index: idx,
@@ -413,11 +433,10 @@ export function ClipEditorDialog({
         role,
       };
     });
-    const foundMain = list.find((s) => s.role === "main") ?? list[0] ?? null;
     return {
       spans: list,
       totalDuration: Math.max(0.5, cursor),
-      mainSpan: foundMain,
+      mainSpans: list.filter((s) => s.role === "main"),
     };
   }, [segments]);
 
@@ -434,9 +453,54 @@ export function ClipEditorDialog({
   const activeSegId = activeSpan?.segment.id || "main";
   const isOnMainSegment = activeSpan?.segment.kind === "main";
   const mainLocalTime =
-    mainSpan && playhead >= mainSpan.timelineStart && playhead <= mainSpan.timelineEnd
-      ? Math.max(0, playhead - mainSpan.timelineStart)
+    isOnMainSegment && activeSpan
+      ? Math.max(0, (activeSpan.segment.trim_start ?? 0) + (playhead - activeSpan.timelineStart))
       : null;
+
+  // Compute live CSS transition effect when playhead crosses an active transition seam!
+  const liveTransitionFx = useMemo(() => {
+    if (!activeSpan || activeTab === "thumbnail") {
+      return { videoStyle: undefined as React.CSSProperties | undefined, flashOverlay: null as string | null, flashOpacity: 0 };
+    }
+    // Check outgoing transition leaving activeSpan into activeSpan.index + 1
+    const outType = activeSpan.segment.transition_type || "none";
+    const outHalf = Math.min(0.6, (activeSpan.segment.transition_duration ?? 0.4) * 0.5);
+    const timeToEnd = activeSpan.timelineEnd - playhead;
+    if (activeSpan.index < spans.length - 1 && outType !== "none" && timeToEnd >= 0 && timeToEnd < outHalf) {
+      const p = 1 - timeToEnd / Math.max(0.05, outHalf); // 0 -> 1 leaving
+      if (outType === "fade") return { videoStyle: { opacity: Math.max(0.15, 1 - p * 0.85) }, flashOverlay: null, flashOpacity: 0 };
+      if (outType === "fadeblack") return { videoStyle: undefined, flashOverlay: "#000000", flashOpacity: Math.min(0.96, p) };
+      if (outType === "fadewhite") return { videoStyle: undefined, flashOverlay: "#FFFFFF", flashOpacity: Math.min(0.96, p) };
+      if (outType === "slideleft" || outType === "smoothleft" || outType === "wipeleft") {
+        return { videoStyle: { transform: `translateX(${-p * 28}%)`, opacity: 1 - p * 0.35 }, flashOverlay: null, flashOpacity: 0 };
+      }
+      if (outType === "slideright") {
+        return { videoStyle: { transform: `translateX(${p * 28}%)`, opacity: 1 - p * 0.35 }, flashOverlay: null, flashOpacity: 0 };
+      }
+    }
+
+    // Check incoming transition arriving from spans[activeSpan.index - 1]
+    if (activeSpan.index > 0) {
+      const prevSeg = spans[activeSpan.index - 1].segment;
+      const inType = prevSeg.transition_type || "none";
+      const inHalf = Math.min(0.6, (prevSeg.transition_duration ?? 0.4) * 0.5);
+      const timeFromStart = playhead - activeSpan.timelineStart;
+      if (inType !== "none" && timeFromStart >= 0 && timeFromStart < inHalf) {
+        const p = 1 - timeFromStart / Math.max(0.05, inHalf); // 1 -> 0 entering
+        if (inType === "fade") return { videoStyle: { opacity: Math.max(0.15, 1 - p * 0.85) }, flashOverlay: null, flashOpacity: 0 };
+        if (inType === "fadeblack") return { videoStyle: undefined, flashOverlay: "#000000", flashOpacity: Math.min(0.96, p) };
+        if (inType === "fadewhite") return { videoStyle: undefined, flashOverlay: "#FFFFFF", flashOpacity: Math.min(0.96, p) };
+        if (inType === "slideleft" || inType === "smoothleft" || inType === "wipeleft") {
+          return { videoStyle: { transform: `translateX(${p * 28}%)`, opacity: 1 - p * 0.35 }, flashOverlay: null, flashOpacity: 0 };
+        }
+        if (inType === "slideright") {
+          return { videoStyle: { transform: `translateX(${-p * 28}%)`, opacity: 1 - p * 0.35 }, flashOverlay: null, flashOpacity: 0 };
+        }
+      }
+    }
+
+    return { videoStyle: undefined, flashOverlay: null, flashOpacity: 0 };
+  }, [activeSpan, spans, playhead, activeTab]);
 
   const captionChunks = useMemo(() => groupWordsIntoChunks(words), [words]);
   const activeCaption = useMemo(() => {
@@ -537,7 +601,7 @@ export function ClipEditorDialog({
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, activeSpan, spans, totalDuration, activeTab]);
 
-  // Spacebar toggles play/pause when not typing in an input
+  // Keyboard shortcuts: Space = Play/Pause, S = Split at Playhead
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -546,12 +610,15 @@ export function ClipEditorDialog({
       if (e.code === "Space") {
         e.preventDefault();
         togglePlayPause();
+      } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleSplitAtPlayhead();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, isPlaying, playhead, totalDuration, activeTab]);
+  }, [open, isPlaying, playhead, totalDuration, activeTab, activeSpan, segments]);
 
   const clipDurForThumb = clip ? Math.max(1, clip.end_seconds - clip.start_seconds) : 30;
   const filmstripTimes = useMemo(() => {
@@ -651,19 +718,100 @@ export function ClipEditorDialog({
   }
 
   function insertSegmentAt(newSeg: TimelineSegment, position: "before" | "after") {
+    const segWithTrans: TimelineSegment = {
+      ...newSeg,
+      transition_type: newSeg.transition_type || "none",
+      transition_duration: newSeg.transition_duration ?? 0.4,
+    };
     setSegments((prev) => {
       const next = [...prev];
-      const mainIdx = next.findIndex((s) => s.kind === "main");
+      const anchorIdx = next.findIndex((s) => s.id === selectedSegId);
+      const fallbackMainIdx = next.findIndex((s) => s.kind === "main");
+      const baseIdx = anchorIdx >= 0 ? anchorIdx : fallbackMainIdx >= 0 ? fallbackMainIdx : 0;
       if (position === "before") {
-        const insertIdx = mainIdx >= 0 ? mainIdx : 0;
-        next.splice(insertIdx, 0, newSeg);
+        next.splice(baseIdx, 0, segWithTrans);
       } else {
-        next.push(newSeg);
+        next.splice(baseIdx + 1, 0, segWithTrans);
       }
       return next;
     });
-    setSelectedSegId(newSeg.id);
+    setSelectedSegId(segWithTrans.id);
+    setSelectedTransitionSegId(null);
     setIsPlaying(false);
+  }
+
+  const canSplitAtPlayhead = Boolean(
+    activeSpan &&
+      playhead - activeSpan.timelineStart >= 0.25 &&
+      activeSpan.timelineEnd - playhead >= 0.25
+  );
+
+  function handleSplitAtPlayhead() {
+    if (!activeSpan || !canSplitAtPlayhead) return;
+    const seg = activeSpan.segment;
+    const trimS = seg.trim_start ?? 0;
+    const trimE = seg.trim_end ?? seg.duration;
+    const offsetInSeg = playhead - activeSpan.timelineStart;
+    const splitPoint = Number((trimS + offsetInSeg).toFixed(2));
+    if (splitPoint <= trimS + 0.2 || splitPoint >= trimE - 0.2) return;
+
+    const rightId = `${seg.kind}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    const baseLabel = seg.label.replace(/\s*\(Pt \d+\)$/i, "").trim();
+
+    const leftHalf: TimelineSegment = {
+      ...seg,
+      label: seg.kind === "main" ? `${baseLabel} (Pt 1)` : seg.label,
+      trim_start: Number(trimS.toFixed(2)),
+      trim_end: splitPoint,
+      transition_type: "none",
+      transition_duration: 0.4,
+    };
+
+    const rightThumbUrl =
+      seg.kind === "main" && clip
+        ? `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?t=${Math.min(seg.duration - 0.1, splitPoint + 0.2).toFixed(1)}&thumb_w=180`
+        : seg.kind === "source_range" && seg.source_video_slug
+          ? `/api/jobs/${encodeURIComponent(seg.source_video_slug)}/source-frame?t=${splitPoint.toFixed(1)}&thumb_w=180`
+          : seg.thumb_url;
+
+    const rightHalf: TimelineSegment = {
+      ...seg,
+      id: rightId,
+      label: seg.kind === "main" ? `${baseLabel} (Pt 2)` : `${baseLabel} (Cut)`,
+      trim_start: splitPoint,
+      trim_end: Number(trimE.toFixed(2)),
+      transition_type: seg.transition_type || "none",
+      transition_duration: seg.transition_duration ?? 0.4,
+      thumb_url: rightThumbUrl,
+    };
+
+    setSegments((prev) => {
+      const idx = prev.findIndex((s) => s.id === seg.id);
+      if (idx < 0) return prev;
+      const next = [...prev];
+      next.splice(idx, 1, leftHalf, rightHalf);
+      return next;
+    });
+    setSelectedSegId(rightId);
+    setSelectedTransitionSegId(null);
+    setIsPlaying(false);
+  }
+
+  function updateTransitionForSegment(
+    segId: string,
+    patch: { transition_type?: TransitionType; transition_duration?: number }
+  ) {
+    setSegments((prev) => prev.map((s) => (s.id === segId ? { ...s, ...patch } : s)));
+  }
+
+  function applyTransitionToAllCuts(tType: TransitionType, tDur: number) {
+    setSegments((prev) =>
+      prev.map((s, idx) =>
+        idx < prev.length - 1
+          ? { ...s, transition_type: tType, transition_duration: tDur }
+          : s
+      )
+    );
   }
 
   function triggerUpload(position: "before" | "after") {
@@ -793,12 +941,16 @@ export function ClipEditorDialog({
   }
 
   function removeSegment(segId: string) {
+    if (segments.length <= 1) return;
     setSegments((prev) => {
-      const seg = prev.find((s) => s.id === segId);
-      if (!seg || seg.kind === "main") return prev;
-      return prev.filter((s) => s.id !== segId);
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((s) => s.id !== segId);
+      if (selectedSegId === segId) {
+        setSelectedSegId(next[0]?.id || "main");
+      }
+      return next;
     });
-    if (selectedSegId === segId) setSelectedSegId("main");
+    if (selectedTransitionSegId === segId) setSelectedTransitionSegId(null);
     setPlayhead(0);
     setIsPlaying(false);
   }
@@ -949,9 +1101,21 @@ export function ClipEditorDialog({
   }
 
   const playheadPct = Math.max(0, Math.min(100, (playhead / totalDuration) * 100));
-  const mainLeftPct = mainSpan ? (mainSpan.timelineStart / totalDuration) * 100 : 0;
-  const mainWidthPct = mainSpan ? (mainSpan.effectiveDuration / totalDuration) * 100 : 100;
   const insertedCount = segments.filter((s) => s.kind !== "main").length;
+  const activeTransitionCount = segments
+    .slice(0, -1)
+    .filter((s) => s.transition_type && s.transition_type !== "none").length;
+  const selectedTransitionIdx = selectedTransitionSegId
+    ? spans.findIndex((sp) => sp.segment.id === selectedTransitionSegId)
+    : -1;
+  const selectedTransitionSpan =
+    selectedTransitionIdx >= 0 && selectedTransitionIdx < spans.length - 1
+      ? spans[selectedTransitionIdx]
+      : null;
+  const nextAfterTransitionSpan =
+    selectedTransitionIdx >= 0 && selectedTransitionIdx + 1 < spans.length
+      ? spans[selectedTransitionIdx + 1]
+      : null;
   const rulerMarks = [0, 0.2, 0.4, 0.6, 0.8, 1.0].map((frac) => ({
     frac,
     label: formatMmss(frac * totalDuration),
@@ -1568,6 +1732,11 @@ export function ClipEditorDialog({
                   : "h-full max-h-[calc(100%-48px)] aspect-[9/16]"
               }`}
             >
+              {/* Live CSS Transition Effect Layer (Crossfade / Slide / Wipe / Fade Black / Flash White) */}
+              <div
+                style={liveTransitionFx.videoStyle}
+                className="relative h-full w-full transition-[opacity,transform] duration-75"
+              >
               {activeTab === "thumbnail" ? (
                 /* THUMBNAIL COVER PREVIEW MODE */
                 <div
@@ -1898,6 +2067,18 @@ export function ClipEditorDialog({
                   </span>
                 )}
               </div>
+              </div>
+
+              {/* Fade-to-Black / Flash-White live transition overlay */}
+              {liveTransitionFx.flashOverlay && liveTransitionFx.flashOpacity > 0.01 && (
+                <div
+                  style={{
+                    backgroundColor: liveTransitionFx.flashOverlay,
+                    opacity: liveTransitionFx.flashOpacity,
+                  }}
+                  className="pointer-events-none absolute inset-0 z-30"
+                />
+              )}
             </div>
 
             {/* CapCut Transport Control Strip */}
@@ -1939,9 +2120,131 @@ export function ClipEditorDialog({
             </div>
           </section>
 
-          {/* RIGHT PANE: Context-Aware CapCut Inspector */}
+          {/* RIGHT PANE: Context-Aware CapCut Inspector (Transition | Inserted Clip | Main Clip) */}
           <aside className="border-l border-border bg-card/65 flex flex-col min-h-0 overflow-hidden">
-            {isInsertedSelected && selectedSegment ? (
+            {selectedTransitionSpan && nextAfterTransitionSpan ? (
+              /* CAPCUT TRANSITION INSPECTOR (between adjacent clips on the timeline) */
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sparkles className="h-4 w-4 text-amber-500 shrink-0" />
+                    <span className="text-xs font-semibold text-foreground truncate">
+                      Transition Between Cuts
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px] rounded-lg"
+                    onClick={() => setSelectedTransitionSegId(null)}
+                  >
+                    Done
+                  </Button>
+                </div>
+
+                <div className="surface-tray rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate font-medium text-foreground max-w-[44%]">
+                    {selectedTransitionSpan.segment.label}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                  <span className="truncate font-medium text-foreground max-w-[44%] text-right">
+                    {nextAfterTransitionSpan.segment.label}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {TRANSITION_OPTIONS.map((opt) => {
+                    const active =
+                      (selectedTransitionSpan.segment.transition_type || "none") === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          updateTransitionForSegment(selectedTransitionSpan.segment.id, {
+                            transition_type: opt.id,
+                          })
+                        }
+                        className={`rounded-xl p-2.5 text-left border transition-all cursor-pointer ${
+                          active
+                            ? "bg-primary text-primary-foreground border-primary shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+                            : "bg-card/80 text-foreground border-border hover:bg-card"
+                        }`}
+                      >
+                        <p className="text-[11.5px] font-semibold">{opt.label}</p>
+                        <p
+                          className={`text-[9.5px] mt-0.5 leading-tight ${
+                            active ? "text-primary-foreground/75" : "text-muted-foreground"
+                          }`}
+                        >
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(selectedTransitionSpan.segment.transition_type || "none") !== "none" && (
+                  <div className="surface-tray rounded-2xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <Label className="text-[11.5px]">Transition Duration</Label>
+                      <span className="font-mono tabular-nums text-[11px] text-foreground font-semibold">
+                        {(selectedTransitionSpan.segment.transition_duration ?? 0.4).toFixed(1)}s
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.2}
+                      max={1.2}
+                      step={0.1}
+                      value={[selectedTransitionSpan.segment.transition_duration ?? 0.4]}
+                      onValueChange={(v) =>
+                        updateTransitionForSegment(selectedTransitionSpan.segment.id, {
+                          transition_duration: Number(v[0].toFixed(2)),
+                        })
+                      }
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    className="h-9 rounded-xl text-xs"
+                    onClick={() => {
+                      setActiveTab("overlays");
+                      const jumpT = Math.max(0, selectedTransitionSpan.timelineEnd - 1.2);
+                      seekToPlayhead(jumpT);
+                      setIsPlaying(true);
+                    }}
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Preview Cut
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-9 rounded-xl text-xs"
+                    onClick={() =>
+                      applyTransitionToAllCuts(
+                        (selectedTransitionSpan.segment.transition_type || "none") as TransitionType,
+                        selectedTransitionSpan.segment.transition_duration ?? 0.4
+                      )
+                    }
+                  >
+                    Apply to All
+                  </Button>
+                </div>
+
+                <p className="text-[10.5px] text-muted-foreground leading-relaxed">
+                  Transitions preview live in real time and render natively with FFmpeg{" "}
+                  <span className="font-mono">xfade</span> + audio crossfade when you Export MP4.
+                </p>
+              </div>
+            ) : isInsertedSelected && selectedSegment ? (
               /* INSERTED CLIP (BEFORE / AFTER) INSPECTOR */
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
                 <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
@@ -2723,10 +3026,40 @@ export function ClipEditorDialog({
         {/* ============================================================
             3. BOTTOM CAPCUT MULTI-TRACK TIMELINE DOCK
            ============================================================ */}
-        <footer className="h-[192px] border-t border-border bg-card/90 flex flex-col shrink-0 select-none">
+        <footer className="h-[196px] border-t border-border bg-card/90 flex flex-col shrink-0 select-none">
           {/* Timeline Action Toolbar */}
           <div className="h-9 px-3 border-b border-border flex items-center justify-between gap-2 text-[11px]">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <Button
+                type="button"
+                size="sm"
+                variant={canSplitAtPlayhead ? "default" : "outline"}
+                className="h-6 px-2.5 text-[10.5px] rounded-lg gap-1"
+                onClick={handleSplitAtPlayhead}
+                disabled={!canSplitAtPlayhead || saving}
+                title="Split clip cleanly at the orange playhead (Shortcut: S)"
+              >
+                <Scissors className="h-3 w-3" />
+                Split (S)
+              </Button>
+
+              {segments.length > 1 && selectedSegment && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[10.5px] rounded-lg gap-1 hover:text-destructive hover:border-destructive/40"
+                  onClick={() => removeSegment(selectedSegment.id)}
+                  disabled={saving}
+                  title="Delete the selected cut from the timeline (zero re-render)"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Delete Cut
+                </Button>
+              )}
+
+              <Separator orientation="vertical" className="h-4 mx-0.5" />
+
               <Button
                 type="button"
                 size="sm"
@@ -2740,7 +3073,7 @@ export function ClipEditorDialog({
                 ) : (
                   <Plus className="h-3 w-3" />
                 )}
-                Insert Before
+                Before
               </Button>
               <Button
                 type="button"
@@ -2755,20 +3088,27 @@ export function ClipEditorDialog({
                 ) : (
                   <Plus className="h-3 w-3" />
                 )}
-                Insert After
+                After
               </Button>
+
               {insertedCount > 0 && (
-                <Badge variant="secondary" className="text-[10px] px-2 py-0">
-                  +{insertedCount} inserted
+                <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                  +{insertedCount} clip{insertedCount === 1 ? "" : "s"}
+                </Badge>
+              )}
+              {activeTransitionCount > 0 && (
+                <Badge variant="secondary" className="text-[10px] px-1.5 py-0 text-amber-600 dark:text-amber-400">
+                  <Sparkles className="h-2.5 w-2.5 mr-0.5" />
+                  {activeTransitionCount} fx
                 </Badge>
               )}
             </div>
 
             <div className="flex items-center gap-3 text-[10.5px] text-muted-foreground">
-              <span className="hidden sm:inline">
+              <span className="hidden md:inline">
                 {instantSaveReady
-                  ? "Unsaved edits — clicks Save Instantly (0s re-render)"
-                  : "Click ruler to scrub · click any clip block to inspect"}
+                  ? "Unsaved edits — click Save Instantly (0s re-render)"
+                  : "Scrub playhead & press S to split · click seams for transitions"}
               </span>
               <span className="font-mono tabular-nums text-foreground font-medium">
                 {formatTimecode(playhead)}
@@ -2834,143 +3174,196 @@ export function ClipEditorDialog({
                   <div className="w-2.5 h-2.5 rounded-full bg-amber-500 -translate-x-[4px] -translate-y-1.5" />
                 </div>
 
-                {/* Track 1: Hook Banner Track */}
+                {/* Track 1: Hook Banner Track (spans every kept Main slice!) */}
                 <div className="h-7 border-b border-border/50 relative flex items-center">
-                  {hookEnabled && hookText.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedSegId("main");
-                        setActiveTab("overlays");
-                      }}
-                      style={{ left: `${mainLeftPct}%`, width: `${mainWidthPct}%` }}
-                      className="absolute h-5 rounded-md bg-amber-500/20 border border-amber-500/45 px-2 text-[10px] font-medium text-foreground truncate text-left hover:bg-amber-500/30 transition-colors cursor-pointer"
-                      title={`Hook Banner: ${hookText}`}
-                    >
-                      {hookText}
-                    </button>
-                  )}
+                  {hookEnabled &&
+                    hookText.trim() &&
+                    mainSpans.map((ms) => {
+                      const leftP = (ms.timelineStart / totalDuration) * 100;
+                      const widthP = (ms.effectiveDuration / totalDuration) * 100;
+                      return (
+                        <button
+                          key={`hook_${ms.segment.id}`}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSegId(ms.segment.id);
+                            setSelectedTransitionSegId(null);
+                            setActiveTab("overlays");
+                          }}
+                          style={{ left: `${leftP}%`, width: `${widthP}%` }}
+                          className="absolute h-5 rounded-md bg-amber-500/20 border border-amber-500/45 px-2 text-[10px] font-medium text-foreground truncate text-left hover:bg-amber-500/30 transition-colors cursor-pointer"
+                          title={`Hook Banner: ${hookText}`}
+                        >
+                          {hookText}
+                        </button>
+                      );
+                    })}
                 </div>
 
-                {/* Track 2: Word Captions Track */}
+                {/* Track 2: Word Captions Track (spans every kept Main slice!) */}
                 <div className="h-7 border-b border-border/50 relative flex items-center">
-                  {captionEnabled && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedSegId("main");
-                        setActiveTab("overlays");
-                      }}
-                      style={{ left: `${mainLeftPct}%`, width: `${mainWidthPct}%` }}
-                      className="absolute h-5 rounded-md bg-secondary/90 border border-border px-2 text-[10px] text-muted-foreground truncate text-left hover:text-foreground transition-colors cursor-pointer"
-                      title={`Captions: ${captionPreset}`}
-                    >
-                      CC · {captionPreset} ({words.length} words)
-                    </button>
-                  )}
+                  {captionEnabled &&
+                    mainSpans.map((ms) => {
+                      const leftP = (ms.timelineStart / totalDuration) * 100;
+                      const widthP = (ms.effectiveDuration / totalDuration) * 100;
+                      return (
+                        <button
+                          key={`cap_${ms.segment.id}`}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSegId(ms.segment.id);
+                            setSelectedTransitionSegId(null);
+                            setActiveTab("overlays");
+                          }}
+                          style={{ left: `${leftP}%`, width: `${widthP}%` }}
+                          className="absolute h-5 rounded-md bg-secondary/90 border border-border px-2 text-[10px] text-muted-foreground truncate text-left hover:text-foreground transition-colors cursor-pointer"
+                          title={`Captions: ${captionPreset}`}
+                        >
+                          CC · {captionPreset}
+                        </button>
+                      );
+                    })}
                 </div>
 
-                {/* Track 3: Main Video Sequence Track (Before -> Main -> After) */}
+                {/* Track 3: Main Video Sequence Track with Clickable Transition Seam Buttons */}
                 <div className="flex-1 py-1.5 flex items-center gap-1 min-w-0">
                   {/* Quick + Before slot */}
                   <button
                     type="button"
                     onClick={() => triggerUpload("before")}
                     disabled={uploadingSlot !== null || saving}
-                    title="Insert a local video clip BEFORE the main clip"
-                    className="h-full w-8 rounded-xl border border-dashed border-border hover:border-foreground/45 hover:bg-secondary/70 flex items-center justify-center text-muted-foreground hover:text-foreground transition-all cursor-pointer shrink-0"
+                    title="Insert a local video clip BEFORE the selected clip"
+                    className="h-full w-7 rounded-xl border border-dashed border-border hover:border-foreground/45 hover:bg-secondary/70 flex items-center justify-center text-muted-foreground hover:text-foreground transition-all cursor-pointer shrink-0"
                   >
                     <Plus className="h-3.5 w-3.5" />
                   </button>
 
-                  {/* Proportional Video Clip Blocks */}
-                  <div className="flex-1 h-full flex items-stretch gap-1 min-w-0">
-                    {spans.map((sp) => {
+                  {/* Proportional Video Clip Blocks + Inter-Clip Transition Seam Buttons */}
+                  <div className="flex-1 h-full flex items-stretch min-w-0">
+                    {spans.map((sp, idx) => {
                       const pct = Math.max(8, (sp.effectiveDuration / totalDuration) * 100);
-                      const isSel = sp.segment.id === selectedSegId;
+                      const isSel = sp.segment.id === selectedSegId && !selectedTransitionSegId;
+                      const hasNext = idx < spans.length - 1;
+                      const tType = sp.segment.transition_type || "none";
+                      const hasActiveTrans = tType !== "none";
+                      const isTransSel = selectedTransitionSegId === sp.segment.id;
+
                       return (
-                        <div
-                          key={sp.segment.id}
-                          style={{ width: `${pct}%` }}
-                          onClick={() => {
-                            setSelectedSegId(sp.segment.id);
-                            seekToPlayhead(sp.timelineStart + 0.02);
-                          }}
-                          className={`group relative h-full rounded-xl overflow-hidden border-2 transition-all cursor-pointer flex flex-col justify-between p-1.5 min-w-[68px] ${
-                            isSel
-                              ? "border-primary ring-2 ring-primary/20"
-                              : sp.role === "main"
-                                ? "border-foreground/25 hover:border-foreground/45"
-                                : "border-amber-500/45 hover:border-amber-500/80"
-                          }`}
-                        >
-                          {/* Subtle background thumbnail filmstrip texture */}
-                          {sp.segment.thumb_url && (
-                            <img
-                              src={sp.segment.thumb_url}
-                              alt=""
-                              className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-30"
-                            />
-                          )}
-                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-black/45" />
-
-                          <div className="relative z-10 flex items-center justify-between gap-1">
-                            <span
-                              className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded ${
-                                sp.role === "main"
-                                  ? "bg-white text-[#181715]"
-                                  : "bg-amber-400 text-[#181715]"
-                              }`}
-                            >
-                              {sp.role}
-                            </span>
-
-                            {sp.role !== "main" && (
-                              <div className="flex items-center gap-0.5 opacity-85 group-hover:opacity-100">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    moveSegment(sp.segment.id, -1);
-                                  }}
-                                  title="Move earlier"
-                                  className="h-4 w-4 rounded bg-black/55 text-white hover:bg-black/85 flex items-center justify-center cursor-pointer"
-                                >
-                                  <ArrowLeft className="h-2.5 w-2.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    moveSegment(sp.segment.id, 1);
-                                  }}
-                                  title="Move later"
-                                  className="h-4 w-4 rounded bg-black/55 text-white hover:bg-black/85 flex items-center justify-center cursor-pointer"
-                                >
-                                  <ArrowRight className="h-2.5 w-2.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    removeSegment(sp.segment.id);
-                                  }}
-                                  title="Remove clip"
-                                  className="h-4 w-4 rounded bg-red-600/80 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer"
-                                >
-                                  <X className="h-2.5 w-2.5" />
-                                </button>
-                              </div>
+                        <React.Fragment key={sp.segment.id}>
+                          <div
+                            style={{ width: `${pct}%` }}
+                            onClick={(e) => {
+                              setSelectedSegId(sp.segment.id);
+                              setSelectedTransitionSegId(null);
+                              // Scrub right to the exact clicked position inside this clip block!
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const rel = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+                              seekToPlayhead(sp.timelineStart + rel * sp.effectiveDuration);
+                            }}
+                            className={`group relative h-full rounded-xl overflow-hidden border-2 transition-all cursor-pointer flex flex-col justify-between p-1.5 min-w-[60px] ${
+                              isSel
+                                ? "border-primary ring-2 ring-primary/20"
+                                : sp.role === "main"
+                                  ? "border-foreground/25 hover:border-foreground/45"
+                                  : "border-amber-500/45 hover:border-amber-500/80"
+                            }`}
+                          >
+                            {sp.segment.thumb_url && (
+                              <img
+                                src={sp.segment.thumb_url}
+                                alt=""
+                                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-30"
+                              />
                             )}
+                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-black/45" />
+
+                            <div className="relative z-10 flex items-center justify-between gap-1">
+                              <span
+                                className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded ${
+                                  sp.role === "main"
+                                    ? "bg-white text-[#181715]"
+                                    : "bg-amber-400 text-[#181715]"
+                                }`}
+                              >
+                                {sp.role}
+                              </span>
+
+                              {segments.length > 1 && (
+                                <div className="flex items-center gap-0.5 opacity-80 group-hover:opacity-100">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      moveSegment(sp.segment.id, -1);
+                                    }}
+                                    title="Move earlier"
+                                    className="h-4 w-4 rounded bg-black/55 text-white hover:bg-black/85 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <ArrowLeft className="h-2.5 w-2.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      moveSegment(sp.segment.id, 1);
+                                    }}
+                                    title="Move later"
+                                    className="h-4 w-4 rounded bg-black/55 text-white hover:bg-black/85 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <ArrowRight className="h-2.5 w-2.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      removeSegment(sp.segment.id);
+                                    }}
+                                    title="Delete this cut"
+                                    className="h-4 w-4 rounded bg-red-600/80 text-white hover:bg-red-600 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="relative z-10 flex items-center justify-between gap-1 text-white">
+                              <span className="text-[10.5px] font-semibold truncate">{sp.segment.label}</span>
+                              <span className="text-[9.5px] font-mono tabular-nums opacity-85 shrink-0">
+                                {sp.effectiveDuration.toFixed(1)}s
+                              </span>
+                            </div>
                           </div>
 
-                          <div className="relative z-10 flex items-center justify-between gap-1 text-white">
-                            <span className="text-[10.5px] font-semibold truncate">{sp.segment.label}</span>
-                            <span className="text-[9.5px] font-mono tabular-nums opacity-85 shrink-0">
-                              {sp.effectiveDuration.toFixed(1)}s
-                            </span>
-                          </div>
-                        </div>
+                          {/* CAPCUT CLICKABLE TRANSITION SEAM BUTTON BETWEEN CLIPS */}
+                          {hasNext && (
+                            <div className="relative flex items-center justify-center w-4 shrink-0 z-20 -mx-0.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedTransitionSegId((prev) =>
+                                    prev === sp.segment.id ? null : sp.segment.id
+                                  );
+                                }}
+                                title={
+                                  hasActiveTrans
+                                    ? `Transition: ${tType} (${(sp.segment.transition_duration ?? 0.4).toFixed(1)}s) — click to edit`
+                                    : "Add transition between these clips"
+                                }
+                                className={`h-6 w-5 rounded-md border flex items-center justify-center transition-all cursor-pointer shadow-sm ${
+                                  isTransSel
+                                    ? "bg-amber-500 text-[#181715] border-amber-400 scale-110"
+                                    : hasActiveTrans
+                                      ? "bg-amber-500/90 text-[#181715] border-amber-400 hover:scale-110"
+                                      : "bg-card border-border text-muted-foreground hover:text-foreground hover:border-foreground/50 hover:scale-105"
+                                }`}
+                              >
+                                <Sparkles className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )}
+                        </React.Fragment>
                       );
                     })}
                   </div>
@@ -2980,8 +3373,8 @@ export function ClipEditorDialog({
                     type="button"
                     onClick={() => triggerUpload("after")}
                     disabled={uploadingSlot !== null || saving}
-                    title="Insert a local video clip AFTER the main clip"
-                    className="h-full w-8 rounded-xl border border-dashed border-border hover:border-foreground/45 hover:bg-secondary/70 flex items-center justify-center text-muted-foreground hover:text-foreground transition-all cursor-pointer shrink-0"
+                    title="Insert a local video clip AFTER the selected clip"
+                    className="h-full w-7 rounded-xl border border-dashed border-border hover:border-foreground/45 hover:bg-secondary/70 flex items-center justify-center text-muted-foreground hover:text-foreground transition-all cursor-pointer shrink-0"
                   >
                     <Plus className="h-3.5 w-3.5" />
                   </button>

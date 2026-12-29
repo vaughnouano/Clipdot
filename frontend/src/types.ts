@@ -48,6 +48,15 @@ export interface EntitlementsInfo {
 export type AiProvider = "ollama" | "offline" | "gemini";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
 export type HookStyle = "pill" | "dark" | "highlight" | "bold";
+export type TransitionType =
+  | "none"
+  | "fade"
+  | "fadeblack"
+  | "fadewhite"
+  | "slideleft"
+  | "slideright"
+  | "wipeleft"
+  | "smoothleft";
 export type ThemeMode = "light" | "dark";
 
 export interface WordCue {
@@ -68,6 +77,8 @@ export interface TimelineSegment {
   trim_end: number;
   fit_mode: "cover" | "contain";
   muted: boolean;
+  transition_type?: TransitionType;
+  transition_duration?: number;
   media_url?: string;
   thumb_url?: string;
 }

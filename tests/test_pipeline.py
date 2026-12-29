@@ -1751,6 +1751,222 @@ def test_fastapi_full_source_video_range_insert_instant_and_export(
     assert 4.5 <= stitched.duration <= 5.5
 
 
+def test_split_main_delete_cut_transitions_and_caption_remap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify splitting MAIN into slices, deleting a middle cut, adding a fade transition,
+    remapping Whisper words across cuts, saving instantly (zero re-render), and baking via xfade."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    # 1. Unit test remap_words_for_timeline + multi-span hook_spans
+    raw_words = [
+        transcriber.WordTimestamp("First", 0.2, 0.8),
+        transcriber.WordTimestamp("CutMe", 2.3, 3.0),
+        transcriber.WordTimestamp("After", 3.8, 4.4),
+        transcriber.WordTimestamp("End", 4.6, 5.1),
+    ]
+    remapped = subtitles.remap_words_for_timeline(
+        raw_words,
+        main_slices=[(0.0, 2.0, 0.0), (3.5, 5.5, 1.6)],
+    )
+    assert [w.word for w in remapped] == ["First", "After", "End"]
+    assert abs(remapped[0].start - 0.2) < 0.01
+    assert abs(remapped[1].start - 1.9) < 0.01  # (3.8 - 3.5) + 1.6
+    assert abs(remapped[1].end - 2.5) < 0.01
+    assert abs(remapped[2].start - 2.7) < 0.01
+
+    # Adjacent overlapping spans merge into 1 seamless Hook Banner; disjoint spans stay separate
+    ass_merged = subtitles.build_ass_content(
+        words=remapped,
+        hook_enabled=True,
+        hook_text="Tight Split Cut",
+        hook_spans=[(0.0, 2.0), (1.6, 3.6)],
+    )
+    merged_hook_lines = [ln for ln in ass_merged.splitlines() if ln.startswith("Dialogue: 1,")]
+    assert len(merged_hook_lines) == 1
+    assert "0:00:00.00,0:00:03.60" in merged_hook_lines[0]
+    assert "CUTME" not in ass_merged.upper()
+
+    ass_disjoint = subtitles.build_ass_content(
+        words=remapped,
+        hook_enabled=True,
+        hook_text="Tight Split Cut",
+        hook_spans=[(0.0, 2.0), (4.5, 6.5)],
+    )
+    disjoint_hook_lines = [ln for ln in ass_disjoint.splitlines() if ln.startswith("Dialogue: 1,")]
+    assert len(disjoint_hook_lines) == 2
+    assert "0:00:00.00,0:00:02.00" in disjoint_hook_lines[0]
+    assert "0:00:04.50,0:00:06.50" in disjoint_hook_lines[1]
+
+    # 2. Full API test: split MAIN + delete [2.0 -> 3.5] + 0.4s fade transition -> instant save & xfade export
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "split_xfade_999"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_split_cut.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([
+            {"word": "First", "start": 0.2, "end": 0.8},
+            {"word": "CutMe", "start": 2.3, "end": 3.0},
+            {"word": "After", "start": 3.8, "end": 4.4},
+        ]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Split Transition Test",
+        "video_url": "https://www.youtube.com/watch?v=999",
+        "video_duration": 6.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Split Cut Demo",
+                "hook_text": "Tight Split Cut",
+                "start_seconds": 0.0,
+                "end_seconds": 6.0,
+                "virality_score": 9,
+                "reason": "Testing split and xfade.",
+                "file_path": str(out_mp4),
+                "word_count": 3,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("Should never re-run Whisper on split/transition edits!")
+
+    monkeypatch.setattr(server, "transcribe_clip_words", _forbidden)
+
+    captured_ass: list[str] = []
+    real_generate_ass = server.generate_ass_file
+
+    def _spy_generate_ass(*args, **kwargs):
+        out_p = real_generate_ass(*args, **kwargs)
+        captured_ass.append(out_p.read_text(encoding="utf-8"))
+        return out_p
+
+    monkeypatch.setattr(server, "generate_ass_file", _spy_generate_ass)
+
+    client = TestClient(server.app)
+
+    patch_resp = client.patch(
+        "/api/clips/split_xfade_999/1",
+        json={
+            "clip_title": "Split Cut Demo",
+            "reason": "Testing split and xfade.",
+            "start_seconds": 0.0,
+            "end_seconds": 6.0,
+            "layout_mode": "fill",
+            "timeline_segments": [
+                {
+                    "id": "main_part1",
+                    "kind": "main",
+                    "label": "Split Cut Demo (1)",
+                    "duration": 6.0,
+                    "trim_start": 0.0,
+                    "trim_end": 2.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "transition_type": "fade",
+                    "transition_duration": 0.4,
+                },
+                {
+                    "id": "main_part2",
+                    "kind": "main",
+                    "label": "Split Cut Demo (2)",
+                    "duration": 6.0,
+                    "trim_start": 3.5,
+                    "trim_end": 5.5,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "transition_type": "none",
+                    "transition_duration": 0.4,
+                },
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert len(pbody["clip"]["timeline_segments"]) == 2
+    assert pbody["clip"]["timeline_segments"][0]["transition_type"] == "fade"
+    assert abs(pbody["clip"]["timeline_segments"][0]["transition_duration"] - 0.4) < 0.01
+    # 2.0s + 2.0s - 0.4s xfade overlap = 3.6s
+    assert 3.4 <= pbody["clip"]["total_timeline_duration"] <= 3.8
+
+    # 3. Export MP4 renders 1080x1920 with xfade + acrossfade + remapped captions!
+    exp_resp = client.post("/api/clips/split_xfade_999/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    ebody = exp_resp.json()
+    assert ebody["baked"] is True
+    assert ebody["clip"]["render_dirty"] is False
+
+    baked_info = renderer.probe_video(Path(ebody["clip"]["file_path"]))
+    assert baked_info.width == 1080 and baked_info.height == 1920
+    assert 3.2 <= baked_info.duration <= 4.1
+
+    # Verify deleted middle word "CutMe" was dropped from baked .ass subtitles
+    assert len(captured_ass) == 1
+    ass_text = captured_ass[0]
+    assert "FIRST" in ass_text.upper()
+    assert "AFTER" in ass_text.upper()
+    assert "CUTME" not in ass_text.upper()
+    # Verify overlapping hook spans merged cleanly into a single continuous banner (no double-draw)
+    baked_hook_lines = [ln for ln in ass_text.splitlines() if ln.startswith("Dialogue: 1,")]
+    assert len(baked_hook_lines) == 1
+    assert "0:00:00.00,0:00:03.60" in baked_hook_lines[0]
+
+
+
 
 
 

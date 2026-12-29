@@ -658,9 +658,14 @@ def has_audio_stream(video_path: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
+VALID_XFADE_TRANSITIONS: frozenset[str] = frozenset(
+    {"fade", "fadeblack", "fadewhite", "slideleft", "slideright", "wipeleft", "smoothleft"}
+)
+
+
 @dataclass(frozen=True)
 class TimelineSegmentSpec:
-    """A single ordered segment inside a multi-clip timeline (Before / Main / After)."""
+    """A single ordered segment inside a multi-clip timeline (Before / Split Main / After)."""
 
     path: Path
     kind: str  # "main" | "inserted"
@@ -668,6 +673,8 @@ class TimelineSegmentSpec:
     trim_end: float | None = None
     fit_mode: str = "cover"  # "cover" | "contain" (for inserted clips)
     muted: bool = False
+    transition_type: str = "none"  # transition leaving this segment into the next segment
+    transition_duration: float = 0.4
 
 
 def render_stitched_clip(
@@ -709,6 +716,7 @@ def render_stitched_clip(
     input_args: list[str] = []
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
+    seg_durations: list[float] = []
     mode = (layout_mode or "fill").strip().lower()
 
     for idx, seg in enumerate(segments):
@@ -721,6 +729,7 @@ def render_stitched_clip(
         t_start = max(0.0, min(raw_dur - 0.1, float(seg.trim_start)))
         t_end = raw_dur if seg.trim_end is None else max(t_start + 0.1, min(raw_dur, float(seg.trim_end)))
         seg_dur = max(0.1, t_end - t_start)
+        seg_durations.append(seg_dur)
 
         if t_start > 0.02:
             input_args.extend(["-ss", f"{t_start:.3f}"])
@@ -742,7 +751,7 @@ def render_stitched_clip(
                     f"[{idx}:v]split=2[mface{idx}][mgame{idx}];"
                     f"[mface{idx}]{top_chain}[mtop{idx}];"
                     f"[mgame{idx}]{bot_chain}[mbot{idx}];"
-                    f"[mtop{idx}][mbot{idx}]vstack=inputs=2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[mtop{idx}][mbot{idx}]vstack=inputs=2,fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             elif mode == "wide" or mode == "uncropped" or float(crop_zoom) < 0.995:
                 zoom = max(0.55, min(2.2, float(crop_zoom)))
@@ -767,7 +776,7 @@ def render_stitched_clip(
                     f"[{idx}:v]split=2[mbg{idx}][mfg{idx}];"
                     f"[mbg{idx}]{bg_chain}[mbgo{idx}];"
                     f"[mfg{idx}]{fg_crop}[mfgo{idx}];"
-                    f"[mbgo{idx}][mfgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[mbgo{idx}][mfgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             else:
                 zoom = max(1.0, min(2.2, float(crop_zoom)))
@@ -780,7 +789,7 @@ def render_stitched_clip(
                     f"'max(0,min(iw-out_w,(iw-out_w)*{x_factor:.4f}))':"
                     f"'max(0,min(ih-out_h,(ih-out_h)*{y_factor:.4f}))',"
                     f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
-                    f"fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
         else:
             # Inserted Before / After clip normalized cleanly to 1080x1920 30fps
@@ -790,12 +799,12 @@ def render_stitched_clip(
                     f"[ibg{idx}]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
                     f"gblur=sigma=5,scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08[ibgo{idx}];"
                     f"[ifg{idx}]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[ifgo{idx}];"
-                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             else:
                 filter_parts.append(
                     f"[{idx}:v]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[{v_out}]"
+                    f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
 
         if not seg.muted and has_audio_stream(seg_abs):
@@ -811,12 +820,58 @@ def render_stitched_clip(
         concat_inputs.append(f"[{v_out}][{a_out}]")
 
     n_segs = len(segments)
-    filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[catv][cata]")
+    has_any_transition = n_segs > 1 and any(
+        (seg.transition_type or "none").strip().lower() in VALID_XFADE_TRANSITIONS
+        for seg in segments[:-1]
+    )
+
+    if n_segs == 1:
+        final_v = "v0"
+        final_a = "a0"
+    elif not has_any_transition:
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[catv][cata]")
+        final_v = "catv"
+        final_a = "cata"
+    else:
+        cur_v = "v0"
+        cur_a = "a0"
+        acc_dur = seg_durations[0]
+        for i in range(n_segs - 1):
+            next_v = f"v{i + 1}"
+            next_a = f"a{i + 1}"
+            next_dur = seg_durations[i + 1]
+            out_v_step = f"xv{i + 1}"
+            out_a_step = f"xa{i + 1}"
+            t_type = (segments[i].transition_type or "none").strip().lower()
+            t_dur = max(0.1, min(1.5, float(segments[i].transition_duration or 0.4)))
+
+            if t_type in VALID_XFADE_TRANSITIONS and acc_dur > 0.25 and next_dur > 0.25:
+                d = min(t_dur, acc_dur * 0.45, next_dur * 0.45)
+                offset = max(0.0, acc_dur - d)
+                filter_parts.append(
+                    f"[{cur_v}][{next_v}]xfade=transition={t_type}:duration={d:.3f}:offset={offset:.3f}[{out_v_step}]"
+                )
+                filter_parts.append(
+                    f"[{cur_a}][{next_a}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{out_a_step}]"
+                )
+                acc_dur = max(0.1, acc_dur + next_dur - d)
+            else:
+                filter_parts.append(
+                    f"[{cur_v}][{cur_a}][{next_v}][{next_a}]concat=n=2:v=1:a=1[{out_v_step}][{out_a_step}]"
+                )
+                acc_dur += next_dur
+
+            cur_v = out_v_step
+            cur_a = out_a_step
+        final_v = cur_v
+        final_a = cur_a
+
     if ass_filter:
-        filter_parts.append(f"[catv]{ass_filter}[outv]")
+        filter_parts.append(f"[{final_v}]{ass_filter}[outv]")
         out_v_label = "[outv]"
     else:
-        out_v_label = "[catv]"
+        out_v_label = f"[{final_v}]"
+    out_a_label = f"[{final_a}]"
 
     filter_complex = ";".join(filter_parts)
     hw = detect_hardware()
@@ -825,7 +880,7 @@ def render_stitched_clip(
     def _build_cmd(encoder: str) -> list[str]:
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
         cmd.extend(input_args)
-        cmd.extend(["-filter_complex", filter_complex, "-map", out_v_label, "-map", "[cata]"])
+        cmd.extend(["-filter_complex", filter_complex, "-map", out_v_label, "-map", out_a_label])
         if encoder == "h264_nvenc":
             cmd.extend(
                 ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]

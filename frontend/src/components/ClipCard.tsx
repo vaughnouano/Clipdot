@@ -100,15 +100,15 @@ export function ClipCard({
     ];
   }, [clip]);
 
-  const insertedCount = clip.inserted_clip_count ?? segments.filter((s) => s.kind !== "main").length;
+  const totalSegCount = segments.length;
   const durationSecs = Math.max(
     0,
     Math.round(clip.total_timeline_duration ?? clip.end_seconds - clip.start_seconds)
   );
   const mode = clip.layout_mode || "fill";
-  const isUncropped = mode === "uncropped" && insertedCount === 0;
+  const isUncropped = mode === "uncropped" && totalSegCount <= 1;
   const isLivePreview = Boolean(
-    clip.render_dirty && (clip.raw_video_url || insertedCount > 0)
+    clip.render_dirty && (clip.raw_video_url || totalSegCount > 1)
   );
 
   // Clamp activeSegIdx if timeline changed
@@ -122,6 +122,27 @@ export function ClipCard({
     setPlayTime(0);
     setIsPlaying(false);
   }, [clip.video_slug, clip.index, segments.length]);
+
+  // Seek seamlessly when advancing between split slices that share the same video URL
+  useEffect(() => {
+    if (!isLivePreview) return;
+    const v = mainVideoRef.current;
+    if (!v || v.readyState < 1) return;
+    const startOffset = currentSeg?.trim_start ?? 0;
+    if (Math.abs(v.currentTime - startOffset) > 0.12) {
+      try {
+        v.currentTime = startOffset;
+        if (auxVideoRef.current) auxVideoRef.current.currentTime = startOffset;
+      } catch {
+        // ignore if not seekable yet
+      }
+    }
+    if (autoAdvancePlayRef.current) {
+      autoAdvancePlayRef.current = false;
+      v.play().catch(() => {});
+      auxVideoRef.current?.play().catch(() => {});
+    }
+  }, [isLivePreview, safeSegIdx, currentSeg?.id, currentSeg?.trim_start, currentSrc]);
 
   // Load saved Whisper words only when rendering live non-destructive preview
   useEffect(() => {
@@ -561,7 +582,7 @@ export function ClipCard({
           </Badge>
         </div>
 
-        {(hasCustomCrop || isLivePreview || insertedCount > 0) && (
+        {(hasCustomCrop || isLivePreview || totalSegCount > 1) && (
           <div className="pointer-events-none absolute bottom-12 left-2.5 right-2.5 flex items-center flex-wrap gap-1.5 z-20">
             {hasCustomCrop && (
               <Badge variant="glass" className="text-[10px] tabular-nums">
@@ -573,9 +594,10 @@ export function ClipCard({
                 {layoutLabel}
               </Badge>
             )}
-            {insertedCount > 0 && (
+            {totalSegCount > 1 && (
               <Badge variant="glass" className="text-[10px] tabular-nums">
-                <Film className="h-2.5 w-2.5 opacity-80" />+{insertedCount} {insertedCount === 1 ? "clip" : "clips"}
+                <Film className="h-2.5 w-2.5 opacity-80" />
+                {totalSegCount} cuts
               </Badge>
             )}
             {isLivePreview && (

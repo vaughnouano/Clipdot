@@ -79,6 +79,43 @@ def _wrap_hook_lines(text: str, max_chars: int = 24) -> str:
     return r"\N".join(escape_ass_text(line) for line in lines[:3])
 
 
+def remap_words_for_timeline(
+    words: list[WordTimestamp],
+    main_slices: list[tuple[float, float, float]],
+) -> list[WordTimestamp]:
+    """
+    Remap Whisper word timestamps from original `raw_clip.mp4` coordinates onto a
+    split/reordered/stitched timeline.
+
+    Each tuple in `main_slices` is `(src_trim_start, src_trim_end, output_timeline_start)`.
+    Words outside all kept slices (e.g., deleted middle cuts) are dropped automatically.
+    """
+    if not words or not main_slices:
+        return []
+
+    remapped: list[WordTimestamp] = []
+    for src_s, src_e, out_start in main_slices:
+        slice_len = max(0.0, src_e - src_s)
+        if slice_len <= 0.05:
+            continue
+        for w in words:
+            mid = 0.5 * (w.start + w.end)
+            if src_s - 0.03 <= mid <= src_e + 0.03:
+                rel_s = max(0.0, w.start - src_s)
+                rel_e = min(slice_len, max(rel_s + 0.04, w.end - src_s))
+                remapped.append(
+                    WordTimestamp(
+                        word=w.word,
+                        start=round(out_start + rel_s, 3),
+                        end=round(out_start + rel_e, 3),
+                        probability=w.probability,
+                    )
+                )
+
+    remapped.sort(key=lambda item: item.start)
+    return remapped
+
+
 def group_words_into_chunks(
     words: list[WordTimestamp],
     max_words: int = 3,
@@ -188,6 +225,7 @@ def build_ass_content(
     hook_scale: float = DEFAULT_HOOK_SCALE,
     clip_duration: float | None = None,
     time_offset: float = 0.0,
+    hook_spans: list[tuple[float, float]] | None = None,
 ) -> str:
     """
     Generate complete Advanced SubStation Alpha (.ass) subtitle text for 1080x1920 video.
@@ -240,18 +278,37 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     # Optional persistent Top Hook Banner (Layer 1 so it sits cleanly above any video/caption layer)
     cleaned_hook = (hook_text or "").strip()
     if hook_enabled and cleaned_hook:
-        max_word_end = words[-1].end if words else 0.0
-        banner_len = max(float(clip_duration or 0.0), max_word_end + 1.0, 60.0 if clip_duration is None else 0.5)
-        banner_start = offset
-        banner_end = offset + banner_len
         clamped_hook_y = max(0.06, min(0.88, float(hook_y)))
         hook_y_px = int(round(clamped_hook_y * play_res_y))
         wrapped_hook = _wrap_hook_lines(cleaned_hook, max_chars=24)
         if wrapped_hook:
-            events.append(
-                f"Dialogue: 1,{format_ass_time(banner_start)},{format_ass_time(banner_end)},"
-                f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
-            )
+            if hook_spans:
+                merged_spans: list[tuple[float, float]] = []
+                for raw_s, raw_e in sorted(hook_spans):
+                    if raw_e <= raw_s + 0.05:
+                        continue
+                    if merged_spans and raw_s <= merged_spans[-1][1] + 0.05:
+                        merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], raw_e))
+                    else:
+                        merged_spans.append((raw_s, raw_e))
+                for span_s, span_e in merged_spans:
+                    events.append(
+                        f"Dialogue: 1,{format_ass_time(span_s)},{format_ass_time(span_e)},"
+                        f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
+                    )
+            else:
+                max_word_end = words[-1].end if words else 0.0
+                banner_len = max(
+                    float(clip_duration or 0.0),
+                    max_word_end + 1.0,
+                    60.0 if clip_duration is None else 0.5,
+                )
+                banner_start = offset
+                banner_end = offset + banner_len
+                events.append(
+                    f"Dialogue: 1,{format_ass_time(banner_start)},{format_ass_time(banner_end)},"
+                    f"Hook,,0,0,0,,{{\\an5\\pos({play_res_x // 2},{hook_y_px})}}{wrapped_hook}"
+                )
 
     if caption_enabled and words:
         chunks = group_words_into_chunks(
@@ -324,6 +381,7 @@ def generate_ass_file(
     hook_scale: float = DEFAULT_HOOK_SCALE,
     clip_duration: float | None = None,
     time_offset: float = 0.0,
+    hook_spans: list[tuple[float, float]] | None = None,
 ) -> Path:
     """Write a styled .ass subtitle file (word captions + optional top hook banner) and return its Path."""
     preset = CAPTION_PRESETS.get(preset_name, CAPTION_PRESETS[DEFAULT_CAPTION_PRESET])
@@ -341,6 +399,7 @@ def generate_ass_file(
         hook_scale=hook_scale,
         clip_duration=clip_duration,
         time_offset=time_offset,
+        hook_spans=hook_spans,
     )
     output_path.write_text(ass_text, encoding="utf-8")
     return output_path

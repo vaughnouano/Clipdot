@@ -80,6 +80,7 @@ from src.downloader import (
     slugify,
 )
 from src.renderer import (
+    VALID_XFADE_TRANSITIONS,
     TimelineSegmentSpec,
     cut_raw_clip,
     extract_preview_frame,
@@ -88,7 +89,7 @@ from src.renderer import (
     render_stitched_clip,
     render_vertical_clip,
 )
-from src.subtitles import generate_ass_file
+from src.subtitles import generate_ass_file, remap_words_for_timeline
 from src.transcriber import WordTimestamp, transcribe_audio_fallback, transcribe_clip_words
 from src.viral_finder import (
     GeminiUsageMetadata,
@@ -295,38 +296,49 @@ def _enrich_timeline_segments(
             "trim_end": main_dur,
             "fit_mode": "cover",
             "muted": False,
+            "transition_type": "none",
+            "transition_duration": 0.4,
             "media_url": main_media_url,
             "thumb_url": main_thumb_url,
         }
         return [default_seg], main_dur, 0
 
     enriched: list[dict[str, Any]] = []
-    has_main = False
-    total_dur = 0.0
     inserted_count = 0
 
     for raw_seg in raw_list:
         if not isinstance(raw_seg, dict):
             continue
         kind = str(raw_seg.get("kind") or "main")
+        t_type = str(raw_seg.get("transition_type") or "none").strip().lower()
+        if t_type != "none" and t_type not in VALID_XFADE_TRANSITIONS:
+            t_type = "none"
+        t_dur = round(max(0.1, min(1.5, float(raw_seg.get("transition_duration", 0.4)))), 2)
+
         if kind == "main":
-            has_main = True
-            t_start = 0.0
-            t_end = main_dur
+            t_start = max(0.0, min(main_dur - 0.1, float(raw_seg.get("trim_start", 0.0))))
+            raw_te = raw_seg.get("trim_end")
+            t_end = main_dur if raw_te is None else max(t_start + 0.1, min(main_dur, float(raw_te)))
+            seg_thumb = (
+                f"/api/clips/{quote(folder_name)}/{clip_idx}/frame?t={round(t_start + 0.2, 1)}&thumb_w=180"
+                if t_start > 0.2
+                else main_thumb_url
+            )
             seg_obj = {
-                "id": str(raw_seg.get("id") or "main"),
+                "id": str(raw_seg.get("id") or f"main_{len(enriched)}"),
                 "kind": "main",
-                "label": str(clip.get("clip_title") or raw_seg.get("label") or f"Clip #{clip_idx:02d}"),
+                "label": str(raw_seg.get("label") or clip.get("clip_title") or f"Clip #{clip_idx:02d}"),
                 "duration": main_dur,
-                "trim_start": t_start,
-                "trim_end": t_end,
+                "trim_start": round(t_start, 2),
+                "trim_end": round(t_end, 2),
                 "fit_mode": "cover",
                 "muted": bool(raw_seg.get("muted", False)),
+                "transition_type": t_type,
+                "transition_duration": t_dur,
                 "media_url": main_media_url,
-                "thumb_url": main_thumb_url,
+                "thumb_url": seg_thumb,
             }
             enriched.append(seg_obj)
-            total_dur += main_dur
             continue
 
         dur = max(0.2, float(raw_seg.get("duration", 3.0)))
@@ -369,7 +381,6 @@ def _enrich_timeline_segments(
             continue
 
         inserted_count += 1
-        total_dur += max(0.1, t_end - t_start)
         enriched.append(
             {
                 "id": str(raw_seg.get("id") or uuid.uuid4().hex[:8]),
@@ -383,14 +394,15 @@ def _enrich_timeline_segments(
                 "trim_end": round(t_end, 2),
                 "fit_mode": "contain" if str(raw_seg.get("fit_mode")) == "contain" else "cover",
                 "muted": bool(raw_seg.get("muted", False)),
+                "transition_type": t_type,
+                "transition_duration": t_dur,
                 "media_url": media_url,
                 "thumb_url": thumb_url,
             }
         )
 
-    if not has_main:
-        enriched.insert(
-            0,
+    if not enriched:
+        enriched.append(
             {
                 "id": "main",
                 "kind": "main",
@@ -400,11 +412,29 @@ def _enrich_timeline_segments(
                 "trim_end": main_dur,
                 "fit_mode": "cover",
                 "muted": False,
+                "transition_type": "none",
+                "transition_duration": 0.4,
                 "media_url": main_media_url,
                 "thumb_url": main_thumb_url,
-            },
+            }
         )
-        total_dur += main_dur
+
+    # Compute accurate combined duration accounting for transition overlaps
+    total_dur = 0.0
+    for i, seg in enumerate(enriched):
+        seg_len = max(0.1, float(seg["trim_end"]) - float(seg["trim_start"]))
+        if i == 0:
+            total_dur = seg_len
+        else:
+            prev = enriched[i - 1]
+            prev_t = str(prev.get("transition_type") or "none")
+            prev_d = float(prev.get("transition_duration") or 0.4)
+            overlap = (
+                min(prev_d, total_dur * 0.45, seg_len * 0.45)
+                if prev_t in VALID_XFADE_TRANSITIONS and total_dur > 0.25 and seg_len > 0.25
+                else 0.0
+            )
+            total_dur = max(0.1, total_dur + seg_len - overlap)
 
     return enriched, round(total_dur, 2), inserted_count
 
@@ -670,6 +700,10 @@ class TimelineSegmentPayload(BaseModel):
     trim_end: float | None = Field(default=None, ge=0.1)
     fit_mode: Literal["cover", "contain"] = "cover"
     muted: bool = False
+    transition_type: Literal[
+        "none", "fade", "fadeblack", "fadewhite", "slideleft", "slideright", "wipeleft", "smoothleft"
+    ] = "none"
+    transition_duration: float = Field(default=0.4, ge=0.1, le=1.5)
 
 
 class UpdateClipRequest(BaseModel):
@@ -1911,27 +1945,34 @@ def _bake_clip_from_workspace(
     clip_hook_scale = float(target.get("hook_scale", DEFAULT_HOOK_SCALE))
     clip_dur = max(1.0, float(target.get("end_seconds", 30.0)) - float(target.get("start_seconds", 0.0)))
 
-    # Resolve optional multi-segment timeline (Before clips -> Main clip -> After clips)
+    # Resolve multi-segment / split / transitioned timeline (Before / Split Main slices / After)
     raw_timeline = target.get("timeline_segments")
     resolved_specs: list[TimelineSegmentSpec] = []
-    main_offset = 0.0
-    if isinstance(raw_timeline, list) and len(raw_timeline) > 1:
-        seen_main = False
+    if isinstance(raw_timeline, list) and len(raw_timeline) >= 1:
         att_dir = _clip_attachments_dir(folder, clip_index)
         for seg in raw_timeline:
             if not isinstance(seg, dict):
                 continue
             kind = str(seg.get("kind") or "main")
+            t_type = str(seg.get("transition_type") or "none").strip().lower()
+            if t_type not in VALID_XFADE_TRANSITIONS:
+                t_type = "none"
+            t_dur = max(0.1, min(1.5, float(seg.get("transition_duration", 0.4))))
+
             if kind == "main":
-                seen_main = True
+                ts = max(0.0, min(clip_dur - 0.1, float(seg.get("trim_start", 0.0))))
+                raw_te = seg.get("trim_end")
+                te = clip_dur if raw_te is None else max(ts + 0.1, min(clip_dur, float(raw_te)))
                 resolved_specs.append(
                     TimelineSegmentSpec(
                         path=main_source_clip,
                         kind="main",
-                        trim_start=0.0,
-                        trim_end=None,
+                        trim_start=ts,
+                        trim_end=te,
                         fit_mode="cover",
                         muted=bool(seg.get("muted", False)),
+                        transition_type=t_type,
+                        transition_duration=t_dur,
                     )
                 )
             elif kind == "attachment":
@@ -1941,8 +1982,6 @@ def _bake_clip_from_workspace(
                     dur = max(0.2, float(seg.get("duration", 3.0)))
                     ts = max(0.0, min(dur - 0.1, float(seg.get("trim_start", 0.0))))
                     te = dur if seg.get("trim_end") is None else max(ts + 0.1, min(dur, float(seg.get("trim_end"))))
-                    if not seen_main:
-                        main_offset += max(0.1, te - ts)
                     resolved_specs.append(
                         TimelineSegmentSpec(
                             path=att_path,
@@ -1951,6 +1990,8 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
                             muted=bool(seg.get("muted", False)),
+                            transition_type=t_type,
+                            transition_duration=t_dur,
                         )
                     )
             elif kind == "library_clip":
@@ -1961,8 +2002,6 @@ def _bake_clip_from_workspace(
                     dur = max(0.2, float(seg.get("duration", 3.0)))
                     ts = max(0.0, min(dur - 0.1, float(seg.get("trim_start", 0.0))))
                     te = dur if seg.get("trim_end") is None else max(ts + 0.1, min(dur, float(seg.get("trim_end"))))
-                    if not seen_main:
-                        main_offset += max(0.1, te - ts)
                     resolved_specs.append(
                         TimelineSegmentSpec(
                             path=lib_path,
@@ -1971,6 +2010,8 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
                             muted=bool(seg.get("muted", False)),
+                            transition_type=t_type,
+                            transition_duration=t_dur,
                         )
                     )
             elif kind == "source_range":
@@ -1986,8 +2027,6 @@ def _bake_clip_from_workspace(
                     src_dur = max(0.2, float(seg.get("duration") or probe_video(src_path).duration or 10.0))
                     ts = max(0.0, min(src_dur - 0.1, float(seg.get("trim_start", 0.0))))
                     te = src_dur if seg.get("trim_end") is None else max(ts + 0.1, min(src_dur, float(seg.get("trim_end"))))
-                    if not seen_main:
-                        main_offset += max(0.1, te - ts)
                     resolved_specs.append(
                         TimelineSegmentSpec(
                             path=src_path,
@@ -1996,18 +2035,59 @@ def _bake_clip_from_workspace(
                             trim_end=te,
                             fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
                             muted=bool(seg.get("muted", False)),
+                            transition_type=t_type,
+                            transition_duration=t_dur,
                         )
                     )
 
-    use_stitched = len(resolved_specs) > 1
+    single_main_trimmed = (
+        len(resolved_specs) == 1
+        and resolved_specs[0].kind == "main"
+        and (
+            resolved_specs[0].trim_start > 0.05
+            or (resolved_specs[0].trim_end is not None and resolved_specs[0].trim_end < clip_dur - 0.05)
+        )
+    )
+    use_stitched = len(resolved_specs) > 1 or single_main_trimmed
+
+    # Compute exact output timeline coordinates for every kept Main slice (accounting for xfade overlaps!)
+    effective_words = words
+    hook_spans: list[tuple[float, float]] | None = None
+    if use_stitched and resolved_specs:
+        main_slices: list[tuple[float, float, float]] = []
+        hook_spans = []
+        acc_dur = 0.0
+        for i, spec in enumerate(resolved_specs):
+            s_start = float(spec.trim_start)
+            s_end = float(spec.trim_end) if spec.trim_end is not None else clip_dur
+            s_len = max(0.1, s_end - s_start)
+            if i == 0:
+                seg_out_start = 0.0
+                acc_dur = s_len
+            else:
+                prev_spec = resolved_specs[i - 1]
+                prev_t = (prev_spec.transition_type or "none").strip().lower()
+                prev_d = max(0.1, min(1.5, float(prev_spec.transition_duration or 0.4)))
+                overlap = (
+                    min(prev_d, acc_dur * 0.45, s_len * 0.45)
+                    if prev_t in VALID_XFADE_TRANSITIONS and acc_dur > 0.25 and s_len > 0.25
+                    else 0.0
+                )
+                seg_out_start = max(0.0, acc_dur - overlap)
+                acc_dur = max(0.1, acc_dur + s_len - overlap)
+            if spec.kind == "main":
+                main_slices.append((s_start, s_end, seg_out_start))
+                hook_spans.append((seg_out_start, seg_out_start + s_len))
+
+        effective_words = remap_words_for_timeline(words, main_slices)
 
     try:
         ass_path: Path | None = None
         if (layout_mode != "uncropped" or use_stitched) and (
-            (clip_caption_enabled and words) or (clip_hook_enabled and clip_hook_text.strip())
+            (clip_caption_enabled and effective_words) or (clip_hook_enabled and clip_hook_text.strip())
         ):
             ass_path = generate_ass_file(
-                words=words,
+                words=effective_words,
                 output_path=edit_work_dir / "captions.ass",
                 preset_name=clip_caption_preset,
                 caption_enabled=clip_caption_enabled,
@@ -2019,7 +2099,7 @@ def _bake_clip_from_workspace(
                 hook_y=clip_hook_y,
                 hook_scale=clip_hook_scale,
                 clip_duration=clip_dur,
-                time_offset=main_offset if use_stitched else 0.0,
+                hook_spans=hook_spans if use_stitched else None,
             )
 
         existing_file = Path(target.get("file_path", ""))
