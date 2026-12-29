@@ -726,6 +726,7 @@ export function App() {
                   <ClipCard
                     key={`${clip.video_slug}_${clip.index}_${clip.filename}`}
                     clip={clip}
+                    captionPresets={bootstrap.config.caption_presets}
                     onEdit={setEditingClip}
                     onDelete={handleDeleteClip}
                     onExport={handleExportClip}
@@ -769,10 +770,11 @@ export function App() {
         </main>
       </div>
 
-      {/* Interactive Edit Clip Modal (Title, Description, Duration, Split-Screen & Crop) */}
+      {/* Interactive Edit Clip Modal (Hook Banner, Caption Studio, Split-Screen, Crop & Trim) */}
       <ClipEditorDialog
         clip={editingClip}
         videoDuration={activeJobGroup?.video_duration ?? 0}
+        captionPresets={bootstrap.config.caption_presets}
         open={editingClip !== null}
         onOpenChange={(open) => {
           if (!open) setEditingClip(null);

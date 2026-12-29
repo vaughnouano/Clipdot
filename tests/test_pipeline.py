@@ -1075,6 +1075,184 @@ def test_sanitize_clips_strictly_enforces_min_and_max_duration() -> None:
     assert sanitized[0].end_seconds == 32.0
     assert sanitized[1].end_seconds == 129.0
     assert sanitized[2].end_seconds == 234.0
+    # Verify auto-derived hook_text when omitted by LLM
+    assert sanitized[0].hook_text == "Too Short 1"
+
+
+def test_ass_top_hook_banner_and_custom_caption_position(tmp_path: Path) -> None:
+    """Verify .ass emits Layer 1 Top Hook Banner + exact custom caption Y position and scale."""
+    words = [
+        transcriber.WordTimestamp("Why", 0.1, 0.4),
+        transcriber.WordTimestamp("doomscrolling", 0.45, 1.0),
+        transcriber.WordTimestamp("hurts", 1.05, 1.5),
+    ]
+    ass_path = subtitles.generate_ass_file(
+        words=words,
+        output_path=tmp_path / "hook_and_caps.ass",
+        preset_name="Neon Cyan Pop",
+        caption_enabled=True,
+        caption_position_y=0.62,
+        caption_scale=1.25,
+        hook_enabled=True,
+        hook_text="Why doomscrolling is an addiction",
+        hook_style="pill",
+        hook_y=0.14,
+        hook_scale=1.1,
+        clip_duration=35.0,
+    )
+    content = ass_path.read_text(encoding="utf-8")
+    assert "Style: Hook," in content
+    assert "Dialogue: 1,0:00:00.00," in content
+    assert r"\an5\pos(540,269)" in content  # 0.14 * 1920 = 268.8 -> 269
+    assert "Why doomscrolling" in content
+    assert r"\an5\pos(540,1190)" in content  # 0.62 * 1920 = 1190.4 -> 1190
+
+    # Verify captions can be toggled off while keeping Top Hook Banner active
+    hook_only = subtitles.build_ass_content(
+        words=words,
+        caption_enabled=False,
+        hook_enabled=True,
+        hook_text="Why doomscrolling is an addiction",
+        hook_style="highlight",
+        hook_y=0.12,
+    )
+    dialogue_lines = [line for line in hook_only.splitlines() if line.startswith("Dialogue:")]
+    assert len(dialogue_lines) == 1
+    assert dialogue_lines[0].startswith("Dialogue: 1,")
+
+
+def test_fastapi_instant_hook_and_caption_edit_and_words_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Editing hook text/style/position or caption style/position must save instantly with zero FFmpeg."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "hook_demo_123"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_doomscrolling.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=640x360:d=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Doomscrolling", "start": 0.2, "end": 1.1, "probability": 0.99}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Phone Addiction",
+        "video_url": "https://www.youtube.com/watch?v=123",
+        "video_duration": 120.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Phone Addiction",
+                "hook_text": "Why doomscrolling is an addiction",
+                "hook_enabled": True,
+                "hook_style": "pill",
+                "hook_y": 0.14,
+                "hook_scale": 1.0,
+                "caption_enabled": True,
+                "caption_preset": config.DEFAULT_CAPTION_PRESET,
+                "caption_position_y": 0.78,
+                "caption_scale": 1.0,
+                "start_seconds": 10.0,
+                "end_seconds": 40.0,
+                "virality_score": 9,
+                "reason": "Strong hook.",
+                "file_path": str(out_mp4),
+                "word_count": 1,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("Should not re-run Whisper or download on instant hook/caption edit!")
+
+    monkeypatch.setattr(server, "transcribe_clip_words", _forbidden)
+
+    client = TestClient(server.app)
+
+    # 1. Verify /words endpoint returns saved Whisper timestamps for live preview
+    words_resp = client.get("/api/clips/hook_demo_123/1/words")
+    assert words_resp.status_code == 200
+    assert words_resp.json()["words"][0]["word"] == "Doomscrolling"
+
+    # 2. Instant edit of hook text + style + caption preset + caption Y position -> ZERO re-render!
+    patch_resp = client.patch(
+        "/api/clips/hook_demo_123/1",
+        json={
+            "clip_title": "Phone Addiction",
+            "reason": "Strong hook.",
+            "start_seconds": 10.0,
+            "end_seconds": 40.0,
+            "layout_mode": "fill",
+            "hook_enabled": True,
+            "hook_text": "Stop scrolling before bed",
+            "hook_style": "highlight",
+            "hook_y": 0.18,
+            "hook_scale": 1.15,
+            "caption_enabled": True,
+            "caption_preset": "Neon Cyan Pop",
+            "caption_position_y": 0.65,
+            "caption_scale": 1.2,
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert pbody["clip"]["render_dirty"] is True
+    assert pbody["clip"]["hook_text"] == "Stop scrolling before bed"
+    assert pbody["clip"]["hook_style"] == "highlight"
+    assert pbody["clip"]["caption_preset"] == "Neon Cyan Pop"
+    assert pbody["clip"]["caption_position_y"] == 0.65
+
+    # 3. Export bakes the new hook banner + restyled/repositioned captions cleanly on demand
+    exp_resp = client.post("/api/clips/hook_demo_123/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    assert exp_resp.json()["clip"]["render_dirty"] is False
+
 
 
 

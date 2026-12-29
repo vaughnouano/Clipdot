@@ -10,6 +10,7 @@ import {
   Save,
   Sparkles,
   Square,
+  Type,
   Zap,
 } from "lucide-react";
 import { FACE_CORNER_COORDS, type FaceCornerPreset } from "@/components/Sidebar";
@@ -26,7 +27,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
-import type { LayoutMode, RenderedClip } from "@/types";
+import { Switch } from "@/components/ui/switch";
+import {
+  getHookBannerStyle,
+  HOOK_STYLE_OPTIONS,
+  resolveCaptionPreset,
+} from "@/lib/overlays";
+import type { CaptionPresetInfo, HookStyle, LayoutMode, RenderedClip } from "@/types";
 
 export interface ClipEditPayload {
   clip_title: string;
@@ -44,15 +51,27 @@ export interface ClipEditPayload {
   game_x: number;
   game_y: number;
   game_zoom: number;
+  hook_enabled: boolean;
+  hook_text: string;
+  hook_style: HookStyle;
+  hook_y: number;
+  hook_scale: number;
+  caption_enabled: boolean;
+  caption_preset: string;
+  caption_position_y: number;
+  caption_scale: number;
 }
 
 interface ClipEditorDialogProps {
   clip: RenderedClip | null;
   videoDuration: number;
+  captionPresets: CaptionPresetInfo[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSave: (clip: RenderedClip, payload: ClipEditPayload) => Promise<void>;
 }
+
+type EditorTab = "overlays" | "framing" | "details";
 
 function formatMmss(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
@@ -64,10 +83,12 @@ function formatMmss(seconds: number): string {
 export function ClipEditorDialog({
   clip,
   videoDuration,
+  captionPresets,
   open,
   onOpenChange,
   onSave,
 }: ClipEditorDialogProps) {
+  const [activeTab, setActiveTab] = useState<EditorTab>("overlays");
   const [title, setTitle] = useState("");
   const [reason, setReason] = useState("");
   const [startSec, setStartSec] = useState(0);
@@ -88,6 +109,17 @@ export function ClipEditorDialog({
   const [gameY, setGameY] = useState(0.0);
   const [gameZoom, setGameZoom] = useState(1.1);
 
+  // Top Hook Banner & Overall Caption Studio (Instant Zero-Render)
+  const [hookEnabled, setHookEnabled] = useState(true);
+  const [hookText, setHookText] = useState("");
+  const [hookStyle, setHookStyle] = useState<HookStyle>("pill");
+  const [hookY, setHookY] = useState(0.14);
+  const [hookScale, setHookScale] = useState(1.0);
+  const [captionEnabled, setCaptionEnabled] = useState(true);
+  const [captionPreset, setCaptionPreset] = useState("TikTok Classic (Yellow Highlight)");
+  const [captionY, setCaptionY] = useState(0.78);
+  const [captionScale, setCaptionScale] = useState(1.0);
+
   const [sourcePreviewLoaded, setSourcePreviewLoaded] = useState(false);
   const [loadingSourceFrame, setLoadingSourceFrame] = useState(false);
   const [frameSrc, setFrameSrc] = useState<string>("");
@@ -97,6 +129,7 @@ export function ClipEditorDialog({
 
   useEffect(() => {
     if (!clip || !open) return;
+    setActiveTab("overlays");
     setTitle(clip.clip_title);
     setReason(clip.reason);
     setStartSec(clip.start_seconds);
@@ -112,13 +145,26 @@ export function ClipEditorDialog({
     setGameX(Number((clip.game_x ?? 0.0).toFixed(2)));
     setGameY(Number((clip.game_y ?? 0.0).toFixed(2)));
     setGameZoom(Number((clip.game_zoom ?? 1.1).toFixed(2)));
+
+    setHookEnabled(clip.hook_enabled ?? true);
+    setHookText(clip.hook_text ?? clip.clip_title ?? "");
+    setHookStyle(clip.hook_style || "pill");
+    setHookY(Number((clip.hook_y ?? 0.14).toFixed(2)));
+    setHookScale(Number((clip.hook_scale ?? 1.0).toFixed(2)));
+    setCaptionEnabled(clip.caption_enabled ?? true);
+    setCaptionPreset(
+      clip.caption_preset || captionPresets[0]?.name || "TikTok Classic (Yellow Highlight)"
+    );
+    setCaptionY(Number((clip.caption_position_y ?? 0.78).toFixed(2)));
+    setCaptionScale(Number((clip.caption_scale ?? 1.0).toFixed(2)));
+
     setSourcePreviewLoaded(Boolean(clip.has_raw_workspace));
     setCancellingEdit(false);
     setError(null);
     setFrameSrc(
       `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/frame?v=${Date.now()}`
     );
-  }, [clip, open]);
+  }, [clip, open, captionPresets]);
 
   if (!clip) return null;
 
@@ -138,11 +184,23 @@ export function ClipEditorDialog({
     Math.abs(faceZoom - (clip.face_zoom ?? 2.4)) > 0.005 ||
     Math.abs(gameX - (clip.game_x ?? 0.0)) > 0.005 ||
     Math.abs(gameY - (clip.game_y ?? 0.0)) > 0.005 ||
-    Math.abs(gameZoom - (clip.game_zoom ?? 1.1)) > 0.005;
+    Math.abs(gameZoom - (clip.game_zoom ?? 1.1)) > 0.005 ||
+    hookEnabled !== (clip.hook_enabled ?? true) ||
+    hookText.trim() !== (clip.hook_text ?? clip.clip_title ?? "").trim() ||
+    hookStyle !== (clip.hook_style || "pill") ||
+    Math.abs(hookY - (clip.hook_y ?? 0.14)) > 0.005 ||
+    Math.abs(hookScale - (clip.hook_scale ?? 1.0)) > 0.005 ||
+    captionEnabled !== (clip.caption_enabled ?? true) ||
+    captionPreset !== (clip.caption_preset || captionPresets[0]?.name || "") ||
+    Math.abs(captionY - (clip.caption_position_y ?? 0.78)) > 0.005 ||
+    Math.abs(captionScale - (clip.caption_scale ?? 1.0)) > 0.005;
 
   const needsCompose = timingChanged || visualChanged;
-  const fastWorkspaceCompose = !timingChanged && visualChanged && clip.has_raw_workspace;
+  const instantSaveReady = !timingChanged && visualChanged && clip.has_raw_workspace;
   const isWideMode = layoutMode === "wide" || (layoutMode === "fill" && cropZoom < 0.995);
+
+  const activeCaptionStyle = resolveCaptionPreset(captionPresets, captionPreset);
+  const hookVisual = getHookBannerStyle(hookStyle, hookScale, 12);
 
   async function handleLoadFullSourceFrame() {
     if (!clip) return;
@@ -187,6 +245,16 @@ export function ClipEditorDialog({
     setGameZoom(1.1);
   }
 
+  function handleResetOverlays() {
+    setHookEnabled(true);
+    setHookStyle("pill");
+    setHookY(0.14);
+    setHookScale(1.0);
+    setCaptionEnabled(true);
+    setCaptionY(0.78);
+    setCaptionScale(1.0);
+  }
+
   function applyCornerPreset(corner: FaceCornerPreset) {
     setFaceX(FACE_CORNER_COORDS[corner].x);
     setFaceY(FACE_CORNER_COORDS[corner].y);
@@ -224,6 +292,15 @@ export function ClipEditorDialog({
         game_x: gameX,
         game_y: gameY,
         game_zoom: gameZoom,
+        hook_enabled: hookEnabled,
+        hook_text: hookText.trim(),
+        hook_style: hookStyle,
+        hook_y: hookY,
+        hook_scale: hookScale,
+        caption_enabled: captionEnabled,
+        caption_preset: captionPreset,
+        caption_position_y: captionY,
+        caption_scale: captionScale,
       });
       onOpenChange(false);
     } catch (err) {
@@ -241,6 +318,9 @@ export function ClipEditorDialog({
   const gamePosX = `${Math.round((0.5 + 0.5 * gameX) * 100)}%`;
   const gamePosY = `${Math.round((0.5 + 0.5 * gameY) * 100)}%`;
 
+  const sampleWords = ["THIS", "HOOK", "WORKS"];
+  const captionPreviewPx = Math.round(13.5 * captionScale * 10) / 10;
+
   return (
     <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
       <DialogContent className="max-w-4xl max-h-[92vh] overflow-y-auto p-6">
@@ -250,132 +330,167 @@ export function ClipEditorDialog({
             {clip.has_raw_workspace && (
               <Badge variant="secondary" className="text-[10.5px] font-medium">
                 <Zap className="h-3 w-3" />
-                Uncropped Workspace Ready
+                Instant Zero-Render Studio
               </Badge>
             )}
           </DialogTitle>
-          <DialogDescription className="text-xs">
-            Adjust title, description, trim duration, or compose 9:16 fill / split-screen layers without re-running AI.
+          <DialogDescription>
+            Edit top hook banner, caption style &amp; position, framing, or split-screen layers—saves instantly with zero re-render.
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-[248px_1fr] gap-6 pt-1">
-          {/* LEFT: Live 9:16 Interactive Layered Framing Preview */}
-          <div className="flex flex-col gap-3 items-center">
+        <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-[248px_1fr] gap-6 mt-2">
+          {/* LEFT: Live 9:16 / Split / Uncropped Preview Canvas with Live Hook & Captions */}
+          <div className="flex flex-col gap-2.5 items-center">
             <div
-              className={`w-full max-w-[240px] rounded-[20px] overflow-hidden relative bg-[#181715] border border-border shadow-[0_8px_22px_-8px_rgba(0,0,0,0.35)] ${
-                layoutMode === "uncropped" ? "aspect-video" : "aspect-[9/16]"
+              className={`relative w-full max-w-[248px] rounded-[22px] overflow-hidden bg-[#181715] border border-border shadow-[0_8px_24px_rgba(0,0,0,0.22)] ${
+                layoutMode === "uncropped" ? "aspect-video my-auto" : "aspect-[9/16]"
               }`}
             >
               {frameSrc && layoutMode === "split" ? (
                 <div className="h-full w-full flex flex-col">
-                  {/* Top Layer: Streamer Facecam */}
+                  {/* Top Streamer Facecam Pane */}
                   <div
-                    className="relative w-full overflow-hidden border-b border-white/25"
                     style={{ height: `${Math.round(splitRatio * 100)}%` }}
+                    className="relative w-full overflow-hidden border-b border-white/25"
                   >
                     <img
                       src={frameSrc}
                       alt="Facecam layer"
-                      className="h-full w-full object-cover transition-transform duration-150"
                       style={{
                         objectPosition: `${facePosX} ${facePosY}`,
-                        transform: `scale(${faceZoom})`,
+                        transform: `scale(${Math.min(3.5, Math.max(1.1, faceZoom))})`,
                         transformOrigin: `${facePosX} ${facePosY}`,
                       }}
+                      className="h-full w-full object-cover transition-transform duration-100"
                     />
-                    <span className="pointer-events-none absolute bottom-1.5 left-2 rounded-md bg-black/55 px-1.5 py-0.5 text-[9px] font-semibold text-white/90 uppercase tracking-wide">
-                      Facecam {Math.round(splitRatio * 100)}%
-                    </span>
                   </div>
-
-                  {/* Bottom Layer: Gameplay */}
-                  <div className="relative w-full flex-1 overflow-hidden">
+                  {/* Bottom Gameplay Pane */}
+                  <div
+                    style={{ height: `${Math.round((1 - splitRatio) * 100)}%` }}
+                    className="relative w-full overflow-hidden"
+                  >
                     <img
                       src={frameSrc}
                       alt="Gameplay layer"
-                      className="h-full w-full object-cover transition-transform duration-150"
                       style={{
                         objectPosition: `${gamePosX} ${gamePosY}`,
-                        transform: `scale(${gameZoom})`,
+                        transform: `scale(${Math.max(1.0, gameZoom)})`,
                         transformOrigin: `${gamePosX} ${gamePosY}`,
                       }}
+                      className="h-full w-full object-cover transition-transform duration-100"
                     />
-                    <span className="pointer-events-none absolute top-1.5 left-2 rounded-md bg-black/55 px-1.5 py-0.5 text-[9px] font-semibold text-white/90 uppercase tracking-wide">
-                      Gameplay {Math.round((1 - splitRatio) * 100)}%
-                    </span>
                   </div>
                 </div>
               ) : frameSrc && layoutMode === "uncropped" ? (
-                <img src={frameSrc} alt="Uncropped preview" className="h-full w-full object-cover" />
+                <img src={frameSrc} alt="Uncropped draft" className="h-full w-full object-contain" />
               ) : frameSrc && isWideMode ? (
                 <>
                   <img
                     src={frameSrc}
-                    alt=""
-                    className="absolute inset-0 h-full w-full object-cover scale-110 blur-xl brightness-90"
+                    alt="Blurred backdrop"
+                    className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl opacity-75"
                   />
-                  <div
-                    className="absolute inset-x-0 flex items-center justify-center"
-                    style={{
-                      top: `${Math.round((0.5 + 0.5 * cropY) * 34)}%`,
-                      bottom: `${Math.round((0.5 - 0.5 * cropY) * 34)}%`,
-                    }}
-                  >
+                  <div className="relative z-10 h-full w-full flex items-center justify-center">
                     <img
                       src={frameSrc}
-                      alt="Wide crop preview"
-                      className="w-full object-cover transition-all duration-150"
+                      alt="Wide foreground preview"
                       style={{
-                        height: `${Math.round(Math.min(cropZoom, 0.92) * 100)}%`,
+                        height: `${Math.round(Math.min(0.95, Math.max(0.55, cropZoom)) * 88)}%`,
                         objectPosition: `${objPosX} 50%`,
+                        transform: `translateY(${Math.round(cropY * 18)}%)`,
                       }}
+                      className="w-full object-cover shadow-[0_6px_20px_rgba(0,0,0,0.45)] transition-all duration-100"
                     />
                   </div>
                 </>
               ) : frameSrc ? (
                 <img
                   src={frameSrc}
-                  alt="Crop preview"
-                  className="h-full w-full object-cover transition-transform duration-150"
+                  alt="9:16 crop preview"
                   style={{
                     objectPosition: `${objPosX} ${objPosY}`,
-                    transform: `scale(${cropZoom})`,
+                    transform: `scale(${Math.max(1, cropZoom)})`,
                     transformOrigin: `${objPosX} ${objPosY}`,
                   }}
+                  className="h-full w-full object-cover transition-transform duration-100"
                 />
-              ) : null}
-
-              {layoutMode !== "uncropped" && (
-                <div className="pointer-events-none absolute inset-x-4 bottom-[20%] h-8 rounded-lg border border-dashed border-white/45 bg-black/25 flex items-center justify-center">
-                  <span className="text-[9.5px] font-semibold tracking-wide text-white/85 uppercase">
-                    Caption Safe Zone
-                  </span>
+              ) : (
+                <div className="h-full w-full flex items-center justify-center text-white/40 text-xs">
+                  Loading frame...
                 </div>
               )}
 
-              <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between">
-                <Badge variant="glass" className="text-[10px] tabular-nums">
+              {/* LIVE TOP HOOK BANNER PREVIEW */}
+              {layoutMode !== "uncropped" && hookEnabled && hookText.trim() && (
+                <div
+                  style={{ top: `${Math.round(hookY * 100)}%` }}
+                  className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
+                >
+                  <div className={`max-w-[94%] ${hookVisual.className}`} style={hookVisual.inlineStyle}>
+                    {hookText.trim()}
+                  </div>
+                </div>
+              )}
+
+              {/* LIVE WORD CAPTION STYLE & POSITION PREVIEW */}
+              {layoutMode !== "uncropped" && captionEnabled && (
+                <div
+                  style={{ top: `${Math.round(captionY * 100)}%` }}
+                  className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center transition-all duration-75"
+                >
+                  <div
+                    className="flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-1"
+                    style={{
+                      fontSize: `${captionPreviewPx}px`,
+                      textShadow:
+                        "0 2px 5px rgba(0,0,0,0.9), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
+                    }}
+                  >
+                    {sampleWords.map((w, idx) => {
+                      const label = activeCaptionStyle.uppercase ? w : w.charAt(0) + w.slice(1).toLowerCase();
+                      const isActive = activeCaptionStyle.active_word_highlight && idx === 1;
+                      return (
+                        <span
+                          key={w}
+                          style={{
+                            color: isActive
+                              ? activeCaptionStyle.highlight_color_hex
+                              : activeCaptionStyle.primary_color_hex,
+                            transform: isActive ? "scale(1.08)" : undefined,
+                          }}
+                        >
+                          {label}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Subtle bottom corner tag */}
+              <div className="pointer-events-none absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between z-20">
+                <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium text-white/90 tabular-nums">
                   {layoutMode === "split"
-                    ? "Split 9:16"
-                    : layoutMode === "wide"
-                      ? `Wide ${Math.round(Math.min(cropZoom, 0.92) * 100)}%`
-                      : layoutMode === "uncropped"
-                        ? "16:9 Draft"
-                        : `${Math.round(cropZoom * 100)}% Fill`}
-                </Badge>
-                <Badge variant="glass" className="text-[10px] tabular-nums">
-                  {durationLen.toFixed(0)}s
-                </Badge>
+                    ? `Split ${Math.round(splitRatio * 100)}/${Math.round((1 - splitRatio) * 100)}`
+                    : layoutMode === "uncropped"
+                      ? "16:9 Draft"
+                      : isWideMode
+                        ? `Wide ${Math.round(cropZoom * 100)}%`
+                        : `${cropZoom.toFixed(2)}x Fill`}
+                </span>
+                <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium text-white/90 tabular-nums">
+                  {Math.round(durationLen)}s
+                </span>
               </div>
             </div>
 
             {!sourcePreviewLoaded && (
               <Button
                 type="button"
-                variant="ghost"
+                variant="outline"
                 size="sm"
-                className="h-7 text-[11px] text-muted-foreground"
+                className="w-full max-w-[248px] h-8 text-[11px] rounded-xl"
                 onClick={handleLoadFullSourceFrame}
                 disabled={loadingSourceFrame || saving}
               >
@@ -384,131 +499,341 @@ export function ClipEditorDialog({
                 ) : (
                   <ImageIcon className="h-3 w-3" />
                 )}
-                Load 16:9 source frame
+                Load 16:9 Source Frame
               </Button>
             )}
           </div>
 
-          {/* RIGHT: Form Fields, Layout Tabs, Trim & Crop/Split Sliders */}
+          {/* RIGHT: Clean 3-Tab Studio Controls */}
           <div className="flex flex-col gap-4">
-            {/* Title & Description */}
-            <div className="grid grid-cols-1 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="edit-clip-title" className="text-xs">
-                  Clip Title
-                </Label>
-                <Input
-                  id="edit-clip-title"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Catchy short-form title"
-                  className="h-10 text-[13px]"
-                  disabled={saving}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="edit-clip-reason" className="text-xs">
-                  Description / Virality Hook
-                </Label>
-                <textarea
-                  id="edit-clip-reason"
-                  rows={2}
-                  value={reason}
-                  onChange={(e) => setReason(e.target.value)}
-                  placeholder="Why this moment hooks viewers..."
-                  disabled={saving}
-                  className="surface-well w-full rounded-xl px-3.5 py-2.5 text-[13px] text-foreground placeholder:text-muted-foreground/75 transition-all focus-visible:outline-none focus-visible:border-foreground/35 focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring/25 disabled:opacity-50 resize-none"
-                />
-              </div>
-            </div>
-
-            <Separator />
-
-            {/* 4-Way Layout Mode Switcher */}
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                  {layoutMode === "split" ? (
-                    <Layers className="h-3.5 w-3.5 opacity-70" />
-                  ) : (
-                    <Crop className="h-3.5 w-3.5 opacity-70" />
-                  )}
-                  Video Layout &amp; Framing
-                </div>
-                <button
-                  type="button"
-                  onClick={handleResetFraming}
-                  disabled={saving}
-                  className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  Reset
-                </button>
-              </div>
-
-              <div className="surface-tray rounded-xl p-1 grid grid-cols-4 gap-1">
-                {(
-                  [
-                    { id: "fill", label: "9:16 Fill" },
-                    { id: "split", label: "Split Screen" },
-                    { id: "wide", label: "Wide Blur" },
-                    { id: "uncropped", label: "16:9 Draft" },
-                  ] as const
-                ).map((tab) => (
+            {/* Tab Switcher */}
+            <div className="surface-tray rounded-xl p-1 grid grid-cols-3 gap-1">
+              {(
+                [
+                  { id: "overlays", label: "Hook & Captions", icon: Type },
+                  { id: "framing", label: "Framing & Split", icon: Crop },
+                  { id: "details", label: "Details & Trim", icon: Clock },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = activeTab === tab.id;
+                return (
                   <button
                     key={tab.id}
                     type="button"
-                    disabled={saving}
-                    onClick={() => {
-                      setLayoutMode(tab.id);
-                      if (tab.id === "wide" && cropZoom >= 0.99) setCropZoom(0.58);
-                      if (tab.id === "fill" && cropZoom < 1.0) setCropZoom(1.0);
-                    }}
-                    className={`rounded-lg py-1.5 text-[11px] transition-all cursor-pointer ${
-                      layoutMode === tab.id
-                        ? "bg-primary text-primary-foreground font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.2)]"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`rounded-lg py-1.5 px-2 text-xs font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      active
+                        ? "bg-primary text-primary-foreground shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
                         : "text-muted-foreground hover:text-foreground"
                     }`}
                   >
-                    {tab.label}
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{tab.label}</span>
                   </button>
-                ))}
-              </div>
+                );
+              })}
+            </div>
 
-              {/* Controls for SPLIT SCREEN (Facecam Top + Gameplay Bottom) */}
-              {layoutMode === "split" && (
-                <div className="surface-well rounded-2xl p-3.5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-foreground">
-                      Top Layer · Streamer Facecam
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {(Object.keys(FACE_CORNER_COORDS) as FaceCornerPreset[]).map((corner) => (
-                        <button
-                          key={corner}
-                          type="button"
-                          disabled={saving}
-                          onClick={() => applyCornerPreset(corner)}
-                          className="micro-pill rounded-md px-2 py-0.5 text-[10px] text-foreground/80 hover:text-foreground cursor-pointer"
-                        >
-                          {FACE_CORNER_COORDS[corner].label}
-                        </button>
-                      ))}
+            {/* TAB 1: HOOK BANNER & OVERALL CAPTION STUDIO */}
+            {activeTab === "overlays" && (
+              <div className="space-y-4">
+                {/* Top Hook Banner Section */}
+                <div className="surface-tray rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-foreground">Top Hook Banner</span>
+                      <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-semibold">
+                        PRO
+                      </Badge>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleResetOverlays}
+                        className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer mr-1"
+                        disabled={saving}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Reset
+                      </button>
+                      <Switch
+                        checked={hookEnabled}
+                        onCheckedChange={setHookEnabled}
+                        disabled={saving || layoutMode === "uncropped"}
+                        aria-label="Toggle top hook banner"
+                      />
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
+                  {hookEnabled && (
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <Label htmlFor="edit-hook-text" className="text-[11px]">
+                          Hook Text (AI-generated · edit freely)
+                        </Label>
+                        <Input
+                          id="edit-hook-text"
+                          value={hookText}
+                          onChange={(e) => setHookText(e.target.value)}
+                          maxLength={120}
+                          placeholder="e.g. Why doomscrolling is an addiction"
+                          className="h-9 text-xs"
+                          disabled={saving}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label className="text-[11px]">Banner Style</Label>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {HOOK_STYLE_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setHookStyle(opt.id)}
+                              disabled={saving}
+                              className={`rounded-xl py-1.5 px-2 text-[11px] font-medium transition-all cursor-pointer border ${
+                                hookStyle === opt.id
+                                  ? "bg-primary text-primary-foreground border-primary shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+                                  : "bg-card/75 text-muted-foreground border-border hover:text-foreground"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <Label>Hook Vertical Pos (Y)</Label>
+                            <span className="tabular-nums text-muted-foreground">
+                              {Math.round(hookY * 100)}%
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.07}
+                            max={0.42}
+                            step={0.01}
+                            value={[hookY]}
+                            onValueChange={(v) => setHookY(v[0])}
+                            disabled={saving}
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <Label>Hook Size</Label>
+                            <span className="tabular-nums text-muted-foreground">
+                              {hookScale.toFixed(2)}x
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.7}
+                            max={1.45}
+                            step={0.05}
+                            value={[hookScale]}
+                            onValueChange={(v) => setHookScale(v[0])}
+                            disabled={saving}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Overall Word Captions Style & Reposition Section */}
+                <div className="surface-tray rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-foreground">
+                        Word Captions Style &amp; Position
+                      </span>
+                    </div>
+                    <Switch
+                      checked={captionEnabled}
+                      onCheckedChange={setCaptionEnabled}
+                      disabled={saving || layoutMode === "uncropped"}
+                      aria-label="Toggle word captions"
+                    />
+                  </div>
+
+                  {captionEnabled && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {captionPresets.map((p) => {
+                          const selected = p.name === captionPreset;
+                          return (
+                            <button
+                              key={p.name}
+                              type="button"
+                              onClick={() => setCaptionPreset(p.name)}
+                              disabled={saving}
+                              className={`rounded-xl p-2.5 text-left border transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                                selected
+                                  ? "bg-primary text-primary-foreground border-primary shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+                                  : "bg-card/80 text-foreground border-border hover:bg-card"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="text-[11.5px] font-semibold truncate">{p.name}</p>
+                                <p
+                                  className={`text-[10px] truncate mt-0.5 ${
+                                    selected ? "text-primary-foreground/75" : "text-muted-foreground"
+                                  }`}
+                                >
+                                  {p.uppercase ? "UPPERCASE" : "Mixed case"} ·{" "}
+                                  {p.active_word_highlight ? "Active word pop" : "Clean static"}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span
+                                  className="h-3.5 w-3.5 rounded-full border border-black/25"
+                                  style={{ backgroundColor: p.primary_color_hex }}
+                                />
+                                <span
+                                  className="h-3.5 w-3.5 rounded-full border border-black/25"
+                                  style={{ backgroundColor: p.highlight_color_hex }}
+                                />
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <Label>Caption Vertical Pos (Y)</Label>
+                            <span className="tabular-nums text-muted-foreground">
+                              {Math.round(captionY * 100)}%
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.18}
+                            max={0.9}
+                            step={0.01}
+                            value={[captionY]}
+                            onValueChange={(v) => setCaptionY(v[0])}
+                            disabled={saving}
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <Label>Caption Size</Label>
+                            <span className="tabular-nums text-muted-foreground">
+                              {captionScale.toFixed(2)}x
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.7}
+                            max={1.45}
+                            step={0.05}
+                            value={[captionScale]}
+                            onValueChange={(v) => setCaptionScale(v[0])}
+                            disabled={saving}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: VIDEO LAYOUT, CROP & SPLIT-SCREEN FRAMING */}
+            {activeTab === "framing" && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    {layoutMode === "split" ? (
+                      <Layers className="h-3.5 w-3.5 opacity-70" />
+                    ) : (
+                      <Crop className="h-3.5 w-3.5 opacity-70" />
+                    )}
+                    Video Layout &amp; Framing
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleResetFraming}
+                    className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                    disabled={saving}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset
+                  </button>
+                </div>
+
+                {/* 4-Way Layout Mode Segmented Selector */}
+                <div className="surface-tray rounded-full p-1 grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      { id: "fill", label: "9:16 Fill" },
+                      { id: "split", label: "Split Screen" },
+                      { id: "wide", label: "Wide Blur" },
+                      { id: "uncropped", label: "16:9 Draft" },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setLayoutMode(item.id);
+                        if (item.id === "wide" && cropZoom >= 0.99) setCropZoom(0.58);
+                        if (item.id === "fill" && cropZoom < 1.0) setCropZoom(1.0);
+                      }}
+                      className={`rounded-full py-1.5 text-[11px] font-medium transition-all cursor-pointer ${
+                        layoutMode === item.id
+                          ? "bg-primary text-primary-foreground shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Controls for SPLIT SCREEN */}
+                {layoutMode === "split" && (
+                  <div className="space-y-3.5 surface-tray rounded-2xl p-3.5">
                     <div className="space-y-1.5">
-                      <div className="flex justify-between text-[11px]">
-                        <Label>Split Height (Top)</Label>
+                      <div className="flex items-center justify-between text-[11.5px]">
+                        <Label>Facecam Corner Preset</Label>
+                        <span className="text-[11px] text-muted-foreground">Top Pane</span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {(
+                          [
+                            ["top-left", "Top Left"],
+                            ["top-right", "Top Right"],
+                            ["bottom-left", "Bot Left"],
+                            ["bottom-right", "Bot Right"],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => applyCornerPreset(key)}
+                            disabled={saving}
+                            className="micro-pill rounded-lg py-1 text-[10.5px] text-foreground/80 hover:text-foreground cursor-pointer"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11.5px]">
+                        <Label>Top Facecam Height</Label>
                         <span className="tabular-nums text-muted-foreground">
-                          {Math.round(splitRatio * 100)}%
+                          {Math.round(splitRatio * 100)}% / {Math.round((1 - splitRatio) * 100)}%
                         </span>
                       </div>
                       <Slider
                         min={0.25}
-                        max={0.55}
+                        max={0.54}
                         step={0.01}
                         value={[splitRatio]}
                         onValueChange={(v) => setSplitRatio(v[0])}
@@ -516,231 +841,264 @@ export function ClipEditorDialog({
                       />
                     </div>
 
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between text-[11px]">
-                        <Label>Facecam Zoom</Label>
-                        <span className="tabular-nums text-muted-foreground">{faceZoom.toFixed(1)}x</span>
+                    <div className="grid grid-cols-3 gap-3">
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Face Zoom</Label>
+                          <span className="tabular-nums text-muted-foreground">{faceZoom.toFixed(1)}x</span>
+                        </div>
+                        <Slider
+                          min={1.2}
+                          max={4.0}
+                          step={0.1}
+                          value={[faceZoom]}
+                          onValueChange={(v) => setFaceZoom(v[0])}
+                          disabled={saving}
+                        />
                       </div>
-                      <Slider
-                        min={1.2}
-                        max={4.0}
-                        step={0.1}
-                        value={[faceZoom]}
-                        onValueChange={(v) => setFaceZoom(v[0])}
-                        disabled={saving}
-                      />
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Face X</Label>
+                          <span className="tabular-nums text-muted-foreground">{Math.round(faceX * 100)}%</span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.04}
+                          value={[faceX]}
+                          onValueChange={(v) => setFaceX(v[0])}
+                          disabled={saving}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Face Y</Label>
+                          <span className="tabular-nums text-muted-foreground">{Math.round(faceY * 100)}%</span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.04}
+                          value={[faceY]}
+                          onValueChange={(v) => setFaceY(v[0])}
+                          disabled={saving}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3 pt-1 border-t border-border">
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Game Zoom</Label>
+                          <span className="tabular-nums text-muted-foreground">{gameZoom.toFixed(2)}x</span>
+                        </div>
+                        <Slider
+                          min={1.0}
+                          max={2.2}
+                          step={0.05}
+                          value={[gameZoom]}
+                          onValueChange={(v) => setGameZoom(v[0])}
+                          disabled={saving}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Game X</Label>
+                          <span className="tabular-nums text-muted-foreground">{Math.round(gameX * 100)}%</span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.05}
+                          value={[gameX]}
+                          onValueChange={(v) => setGameX(v[0])}
+                          disabled={saving}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Game Y</Label>
+                          <span className="tabular-nums text-muted-foreground">{Math.round(gameY * 100)}%</span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.05}
+                          value={[gameY]}
+                          onValueChange={(v) => setGameY(v[0])}
+                          disabled={saving}
+                        />
+                      </div>
                     </div>
                   </div>
+                )}
 
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between text-[11px]">
-                        <Label>Facecam Pan X</Label>
-                        <span className="tabular-nums text-muted-foreground">{Math.round(faceX * 100)}%</span>
-                      </div>
-                      <Slider
-                        min={-1}
-                        max={1}
-                        step={0.04}
-                        value={[faceX]}
-                        onValueChange={(v) => setFaceX(v[0])}
-                        disabled={saving}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between text-[11px]">
-                        <Label>Facecam Pan Y</Label>
-                        <span className="tabular-nums text-muted-foreground">{Math.round(faceY * 100)}%</span>
-                      </div>
-                      <Slider
-                        min={-1}
-                        max={1}
-                        step={0.04}
-                        value={[faceY]}
-                        onValueChange={(v) => setFaceY(v[0])}
-                        disabled={saving}
-                      />
-                    </div>
-                  </div>
-
-                  <Separator />
-
-                  <span className="block text-[11px] font-semibold text-foreground">
-                    Bottom Layer · Gameplay
-                  </span>
-                  <div className="grid grid-cols-3 gap-3">
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between text-[11px]">
-                        <Label>Zoom</Label>
-                        <span className="tabular-nums text-muted-foreground">{gameZoom.toFixed(2)}x</span>
-                      </div>
-                      <Slider
-                        min={1.0}
-                        max={2.2}
-                        step={0.05}
-                        value={[gameZoom]}
-                        onValueChange={(v) => setGameZoom(v[0])}
-                        disabled={saving}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between text-[11px]">
-                        <Label>Pan X</Label>
-                        <span className="tabular-nums text-muted-foreground">{Math.round(gameX * 100)}%</span>
-                      </div>
-                      <Slider
-                        min={-1}
-                        max={1}
-                        step={0.05}
-                        value={[gameX]}
-                        onValueChange={(v) => setGameX(v[0])}
-                        disabled={saving}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between text-[11px]">
-                        <Label>Pan Y</Label>
-                        <span className="tabular-nums text-muted-foreground">{Math.round(gameY * 100)}%</span>
-                      </div>
-                      <Slider
-                        min={-1}
-                        max={1}
-                        step={0.05}
-                        value={[gameY]}
-                        onValueChange={(v) => setGameY(v[0])}
-                        disabled={saving}
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Controls for FILL or WIDE BLUR */}
-              {(layoutMode === "fill" || layoutMode === "wide") && (
-                <div className="space-y-3">
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <Label className="text-[11.5px]">Crop Tightness / Zoom</Label>
-                      <span className="tabular-nums font-medium text-foreground">
-                        {cropZoom.toFixed(2)}x
-                      </span>
-                    </div>
-                    <Slider
-                      min={layoutMode === "wide" ? 0.56 : 1.0}
-                      max={layoutMode === "wide" ? 0.92 : 2.0}
-                      step={0.02}
-                      value={[
-                        layoutMode === "wide" ? Math.min(cropZoom, 0.92) : Math.max(cropZoom, 1.0),
-                      ]}
-                      onValueChange={(v) => setCropZoom(v[0])}
-                      disabled={saving}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-4">
+                {/* Controls for FILL or WIDE BLUR */}
+                {(layoutMode === "fill" || layoutMode === "wide") && (
+                  <div className="space-y-3 surface-tray rounded-2xl p-4">
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between text-[11.5px]">
-                        <Label>Horizontal Pan (X)</Label>
-                        <span className="tabular-nums text-muted-foreground">{Math.round(cropX * 100)}%</span>
+                      <div className="flex items-center justify-between text-xs">
+                        <Label className="text-[11.5px]">Crop Tightness / Zoom</Label>
+                        <span className="tabular-nums font-medium text-foreground">
+                          {cropZoom.toFixed(2)}x
+                        </span>
                       </div>
                       <Slider
-                        min={-1}
-                        max={1}
-                        step={0.05}
-                        value={[cropX]}
-                        onValueChange={(v) => setCropX(v[0])}
+                        min={layoutMode === "wide" ? 0.56 : 1.0}
+                        max={layoutMode === "wide" ? 0.92 : 2.0}
+                        step={0.02}
+                        value={[
+                          layoutMode === "wide" ? Math.min(cropZoom, 0.92) : Math.max(cropZoom, 1.0),
+                        ]}
+                        onValueChange={(v) => setCropZoom(v[0])}
                         disabled={saving}
                       />
                     </div>
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-[11.5px]">
-                        <Label>Vertical Pan (Y)</Label>
-                        <span className="tabular-nums text-muted-foreground">{Math.round(cropY * 100)}%</span>
+
+                    <div className="grid grid-cols-2 gap-4">
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-[11.5px]">
+                          <Label>Horizontal Pan (X)</Label>
+                          <span className="tabular-nums text-muted-foreground">
+                            {Math.round(cropX * 100)}%
+                          </span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.05}
+                          value={[cropX]}
+                          onValueChange={(v) => setCropX(v[0])}
+                          disabled={saving}
+                        />
                       </div>
-                      <Slider
-                        min={-1}
-                        max={1}
-                        step={0.05}
-                        value={[cropY]}
-                        onValueChange={(v) => setCropY(v[0])}
-                        disabled={saving}
-                      />
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-[11.5px]">
+                          <Label>Vertical Pan (Y)</Label>
+                          <span className="tabular-nums text-muted-foreground">
+                            {Math.round(cropY * 100)}%
+                          </span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.05}
+                          value={[cropY]}
+                          onValueChange={(v) => setCropY(v[0])}
+                          disabled={saving}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                )}
 
-              {layoutMode === "uncropped" && (
-                <p className="text-xs text-muted-foreground">
-                  Exports the clipped segment at its native 16:9 ratio instantly (no vertical crop).
-                </p>
-              )}
-            </div>
-
-            <Separator />
-
-            {/* Duration / Trim Controls */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                  <Clock className="h-3.5 w-3.5 opacity-70" />
-                  Video Duration &amp; Trim
-                </div>
-                <span className="text-xs font-medium tabular-nums text-muted-foreground">
-                  {formatMmss(startSec)} – {formatMmss(endSec)} ({durationLen.toFixed(1)}s)
-                </span>
+                {layoutMode === "uncropped" && (
+                  <p className="text-xs text-muted-foreground surface-tray rounded-2xl p-4">
+                    Exports the clipped segment at its native 16:9 ratio instantly (no vertical crop or burned overlays).
+                  </p>
+                )}
               </div>
+            )}
 
-              <Slider
-                min={0}
-                max={maxTimeline}
-                step={0.5}
-                minStepsBetweenThumbs={4}
-                value={[startSec, Math.min(endSec, maxTimeline)]}
-                onValueChange={(vals) => {
-                  if (vals.length === 2) {
-                    setStartSec(vals[0]);
-                    setEndSec(vals[1]);
-                  }
-                }}
-                disabled={saving}
-              />
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <Label htmlFor="edit-start-sec" className="text-[11px]">
-                    Start (seconds)
+            {/* TAB 3: DETAILS & DURATION TRIM */}
+            {activeTab === "details" && (
+              <div className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-clip-title" className="text-xs font-medium">
+                    Clip Title
                   </Label>
                   <Input
-                    id="edit-start-sec"
-                    type="number"
-                    min={0}
-                    max={Math.max(0, endSec - 2)}
-                    step={0.5}
-                    value={startSec}
-                    onChange={(e) => setStartSec(Math.max(0, Number(e.target.value) || 0))}
-                    className="h-9 text-xs tabular-nums"
+                    id="edit-clip-title"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="Enter a catchy short-form title..."
+                    className="h-10 text-xs"
                     disabled={saving}
                   />
                 </div>
-                <div className="space-y-1">
-                  <Label htmlFor="edit-end-sec" className="text-[11px]">
-                    End (seconds)
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-clip-reason" className="text-xs font-medium">
+                    Description / Virality Hook
                   </Label>
-                  <Input
-                    id="edit-end-sec"
-                    type="number"
-                    min={startSec + 2}
+                  <textarea
+                    id="edit-clip-reason"
+                    rows={3}
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                    placeholder="Why viewers will watch until the end..."
+                    className="w-full rounded-xl border border-input bg-card/85 px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 focus-visible:border-ring/50 resize-none transition-all disabled:opacity-50"
+                    disabled={saving}
+                  />
+                </div>
+
+                <Separator />
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <Clock className="h-3.5 w-3.5 opacity-70" />
+                      Video Duration &amp; Trim
+                    </div>
+                    <span className="text-xs font-medium tabular-nums text-muted-foreground">
+                      {formatMmss(startSec)} – {formatMmss(endSec)} ({durationLen.toFixed(1)}s)
+                    </span>
+                  </div>
+
+                  <Slider
+                    min={0}
                     max={maxTimeline}
                     step={0.5}
-                    value={endSec}
-                    onChange={(e) => setEndSec(Math.max(startSec + 2, Number(e.target.value) || startSec + 2))}
-                    className="h-9 text-xs tabular-nums"
+                    minStepsBetweenThumbs={4}
+                    value={[startSec, Math.min(endSec, maxTimeline)]}
+                    onValueChange={(vals) => {
+                      if (vals.length === 2) {
+                        setStartSec(vals[0]);
+                        setEndSec(vals[1]);
+                      }
+                    }}
                     disabled={saving}
                   />
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="edit-start-sec" className="text-[11px]">
+                        Start (seconds)
+                      </Label>
+                      <Input
+                        id="edit-start-sec"
+                        type="number"
+                        min={0}
+                        max={Math.max(0, endSec - 2)}
+                        step={0.5}
+                        value={startSec}
+                        onChange={(e) => setStartSec(Math.max(0, Number(e.target.value) || 0))}
+                        className="h-9 text-xs tabular-nums"
+                        disabled={saving}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="edit-end-sec" className="text-[11px]">
+                        End (seconds)
+                      </Label>
+                      <Input
+                        id="edit-end-sec"
+                        type="number"
+                        min={startSec + 2}
+                        max={maxTimeline}
+                        step={0.5}
+                        value={endSec}
+                        onChange={(e) =>
+                          setEndSec(Math.max(startSec + 2, Number(e.target.value) || startSec + 2))
+                        }
+                        className="h-9 text-xs tabular-nums"
+                        disabled={saving}
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
             {error && (
               <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-start gap-2">
@@ -749,19 +1107,19 @@ export function ClipEditorDialog({
               </div>
             )}
 
-            <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+            <div className="pt-2 mt-auto border-t border-border flex flex-wrap items-center justify-between gap-3">
               <span className="text-[11.5px] text-muted-foreground">
-                {fastWorkspaceCompose
-                  ? "Instant save — updates live preview immediately (bakes MP4 on export)."
+                {instantSaveReady
+                  ? "Instant save — zero re-render; live preview updates immediately."
                   : timingChanged
                     ? "Duration changed — will re-cut & re-render this clip."
                     : needsCompose
-                      ? "Will apply framing & re-render this clip."
-                      : "Metadata only — saves immediately."}
+                      ? "Will apply changes & re-render this clip."
+                      : "Saves immediately."}
               </span>
 
               <div className="flex items-center gap-2 ml-auto">
-                {saving && !fastWorkspaceCompose ? (
+                {saving && !instantSaveReady ? (
                   <Button
                     type="button"
                     variant="destructive"
@@ -772,7 +1130,12 @@ export function ClipEditorDialog({
                     {cancellingEdit ? "Stopping..." : "Cancel Render"}
                   </Button>
                 ) : (
-                  <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => onOpenChange(false)}
+                    disabled={saving}
+                  >
                     Cancel
                   </Button>
                 )}
@@ -780,12 +1143,12 @@ export function ClipEditorDialog({
                   {saving ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      {fastWorkspaceCompose ? "Saving..." : needsCompose ? "Rendering..." : "Saving..."}
+                      {instantSaveReady ? "Saving..." : needsCompose ? "Rendering..." : "Saving..."}
                     </>
-                  ) : fastWorkspaceCompose ? (
+                  ) : instantSaveReady ? (
                     <>
                       <Zap className="h-3.5 w-3.5" />
-                      Save Framing
+                      Save Instantly
                     </>
                   ) : needsCompose ? (
                     <>

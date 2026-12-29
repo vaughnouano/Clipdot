@@ -41,6 +41,13 @@ class ViralClip(BaseModel):
         ...,
         description="Catchy, curiosity-driven short-form title suitable for TikTok, Reels, or YouTube Shorts.",
     )
+    hook_text: str = Field(
+        default="",
+        description=(
+            "Punchy 4-9 word scroll-stopping on-screen top hook banner displayed at the top of the video "
+            "(e.g., 'Why doomscrolling is an addiction'). Plain sentence case, no quotes or emojis."
+        ),
+    )
     start_seconds: float = Field(
         ...,
         ge=0.0,
@@ -195,7 +202,7 @@ Strict Editing Rules:
 3. Keep each clip between {effective_min} and {effective_max} seconds long (strictly within 0.0 to {duration_seconds:.1f} seconds).
 4. Clips must NOT overlap significantly with each other.
 5. Convert transcript [MM:SS] timestamps accurately into total seconds (`start_seconds`, `end_seconds`). For example, [02:15] = 135.0 seconds.
-6. Give each clip a catchy `clip_title`, an honest `virality_score` (1 to 10), and a 1-sentence `reason` explaining why viewers will watch until the end.
+6. Give each clip a catchy `clip_title`, a punchy 4-9 word on-screen top banner `hook_text` (e.g. "Why doomscrolling is an addiction" — plain sentence case, no quotes or emojis), an honest `virality_score` (1 to 10), and a 1-sentence `reason` explaining why viewers will watch until the end.
 
 Timestamped Transcript:
 {transcript_text}
@@ -296,9 +303,17 @@ def _sanitize_clips(
             continue
 
         seen_ranges.append((start, end))
+        cleaned_title = clip.clip_title.strip() or f"Viral Clip {len(valid) + 1}"
+        raw_hook = (clip.hook_text or "").strip().strip('"\'“”')
+        raw_hook = re.sub(r"\s+", " ", raw_hook).strip()
+        if not raw_hook:
+            # Auto-derive a punchy top hook banner cleanly from clip_title when omitted
+            derived = re.sub(r"^(?:clip\s*#?\d+[:\-\s]*|#\d+[:\-\s]*)", "", cleaned_title, flags=re.IGNORECASE).strip()
+            raw_hook = derived.rstrip(".") or cleaned_title
         valid.append(
             ViralClip(
-                clip_title=clip.clip_title.strip() or f"Viral Clip {len(valid) + 1}",
+                clip_title=cleaned_title,
+                hook_text=raw_hook[:110],
                 start_seconds=round(start, 2),
                 end_seconds=round(end, 2),
                 virality_score=max(1, min(10, int(clip.virality_score))),
@@ -554,7 +569,7 @@ def find_viral_clips_ollama(
     )
     prompt += (
         "\nReturn ONLY valid JSON matching the schema with top-level key `clips` "
-        "(an array of objects with clip_title, start_seconds, end_seconds, virality_score, reason)."
+        "(an array of objects with clip_title, hook_text, start_seconds, end_seconds, virality_score, reason)."
     )
 
     dynamic_ctx = _compute_dynamic_num_ctx(prompt)

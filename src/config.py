@@ -74,6 +74,14 @@ DEFAULT_MAX_DURATION: int = 60
 LAYOUT_MODES: tuple[str, ...] = ("fill", "split", "wide", "uncropped")
 DEFAULT_LAYOUT_MODE: str = "fill"
 
+# Top Hook Banner & Live Caption Studio defaults (Pro)
+HOOK_STYLES: tuple[str, ...] = ("pill", "dark", "highlight", "bold")
+DEFAULT_HOOK_STYLE: str = "pill"
+DEFAULT_HOOK_Y: float = 0.14
+DEFAULT_HOOK_SCALE: float = 1.0
+DEFAULT_CAPTION_POSITION_Y: float = 0.78
+DEFAULT_CAPTION_SCALE: float = 1.0
+
 
 # ---------------------------------------------------------------------------
 # AI Prompt Scenario Presets (Custom Prompts v1 — Pro Tier)

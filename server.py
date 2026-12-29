@@ -33,9 +33,14 @@ from src.config import (
     CAPTION_PRESETS,
     COOKIES_FILE,
     DEFAULT_AI_PROVIDER,
+    DEFAULT_CAPTION_POSITION_Y,
     DEFAULT_CAPTION_PRESET,
+    DEFAULT_CAPTION_SCALE,
     DEFAULT_CLIP_COUNT,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_HOOK_SCALE,
+    DEFAULT_HOOK_STYLE,
+    DEFAULT_HOOK_Y,
     DEFAULT_LAYOUT_MODE,
     DEFAULT_MAX_DURATION,
     DEFAULT_MIN_DURATION,
@@ -44,6 +49,7 @@ from src.config import (
     DEFAULT_WHISPER_MODEL,
     FFMPEG_INSTALL_HINT,
     GEMINI_MODELS,
+    HOOK_STYLES,
     LAYOUT_MODES,
     MAX_CLIP_COUNT,
     MAX_CUSTOM_PROMPT_LENGTH,
@@ -246,8 +252,11 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
     clip_idx = int(clip.get("index", 0))
     ws_dir = _clip_workspace_dir(OUTPUT_DIR / folder_name, clip_idx)
     ws_raw = ws_dir / "raw_clip.mp4"
+    ws_words = ws_dir / "words.json"
     has_raw_workspace = ws_raw.is_file()
+    has_words = ws_words.is_file()
     ws_mtime = int(ws_raw.stat().st_mtime) if has_raw_workspace else 0
+    default_hook_text = str(clip.get("hook_text") if clip.get("hook_text") is not None else clip.get("clip_title") or "")
     return {
         **clip,
         "layout_mode": str(clip.get("layout_mode") or DEFAULT_LAYOUT_MODE),
@@ -261,11 +270,25 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "game_x": float(clip.get("game_x", 0.0)),
         "game_y": float(clip.get("game_y", 0.0)),
         "game_zoom": float(clip.get("game_zoom", 1.1)),
+        "hook_enabled": bool(clip.get("hook_enabled", True)),
+        "hook_text": default_hook_text,
+        "hook_style": str(clip.get("hook_style") or DEFAULT_HOOK_STYLE),
+        "hook_y": float(clip.get("hook_y", DEFAULT_HOOK_Y)),
+        "hook_scale": float(clip.get("hook_scale", DEFAULT_HOOK_SCALE)),
+        "caption_enabled": bool(clip.get("caption_enabled", True)),
+        "caption_preset": str(clip.get("caption_preset") or DEFAULT_CAPTION_PRESET),
+        "caption_position_y": float(clip.get("caption_position_y", DEFAULT_CAPTION_POSITION_Y)),
+        "caption_scale": float(clip.get("caption_scale", DEFAULT_CAPTION_SCALE)),
         "has_raw_workspace": has_raw_workspace,
         "render_dirty": bool(clip.get("render_dirty", False)),
         "raw_video_url": (
             f"/api/clips/{quote(folder_name)}/{clip_idx}/raw?v={ws_mtime}"
             if has_raw_workspace
+            else None
+        ),
+        "words_url": (
+            f"/api/clips/{quote(folder_name)}/{clip_idx}/words?v={ws_mtime}"
+            if has_words
             else None
         ),
         "filename": filename,
@@ -393,7 +416,6 @@ class StartJobRequest(BaseModel):
     game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
-    bake_now: bool = False
     clip_count: int = Field(default=DEFAULT_CLIP_COUNT, ge=MIN_CLIP_COUNT, le=MAX_CLIP_COUNT)
     min_duration: int = Field(default=DEFAULT_MIN_DURATION, ge=10, le=120)
     max_duration: int = Field(default=DEFAULT_MAX_DURATION, ge=15, le=180)
@@ -420,6 +442,15 @@ class UpdateClipRequest(BaseModel):
     game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
+    hook_enabled: bool | None = None
+    hook_text: str | None = Field(default=None, max_length=140)
+    hook_style: Literal["pill", "dark", "highlight", "bold"] | None = None
+    hook_y: float | None = Field(default=None, ge=0.06, le=0.45)
+    hook_scale: float | None = Field(default=None, ge=0.65, le=1.55)
+    caption_enabled: bool | None = None
+    caption_preset: str | None = None
+    caption_position_y: float | None = Field(default=None, ge=0.15, le=0.92)
+    caption_scale: float | None = Field(default=None, ge=0.65, le=1.55)
     bake_now: bool = False
 
 
@@ -671,13 +702,25 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             )
             _save_workspace_words(ws_dir, words)
 
-            push_stage(5, f"Generating styled .ass captions for clip {idx}/{total}...")
+            push_stage(5, f"Generating styled .ass captions & top hook for clip {idx}/{total}...")
             ass_path: Path | None = None
-            if words:
+            clip_hook_text = (clip.hook_text or clip.clip_title or "").strip()
+            clip_hook_enabled = has_feature("pro_hook_and_caption_studio") and bool(clip_hook_text)
+            clip_dur = max(1.0, clip.end_seconds - clip.start_seconds)
+            if (words or clip_hook_enabled) and req.layout_mode != "uncropped":
                 ass_path = generate_ass_file(
                     words=words,
                     output_path=clip_dir / "captions.ass",
                     preset_name=req.caption_preset,
+                    caption_enabled=True,
+                    caption_position_y=DEFAULT_CAPTION_POSITION_Y,
+                    caption_scale=DEFAULT_CAPTION_SCALE,
+                    hook_enabled=clip_hook_enabled,
+                    hook_text=clip_hook_text,
+                    hook_style=DEFAULT_HOOK_STYLE,
+                    hook_y=DEFAULT_HOOK_Y,
+                    hook_scale=DEFAULT_HOOK_SCALE,
+                    clip_duration=clip_dur,
                 )
 
             render_label = (
@@ -707,6 +750,15 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
             raw_clip_meta = {
                 "index": idx,
                 "clip_title": clip.clip_title,
+                "hook_text": clip_hook_text,
+                "hook_enabled": clip_hook_enabled,
+                "hook_style": DEFAULT_HOOK_STYLE,
+                "hook_y": DEFAULT_HOOK_Y,
+                "hook_scale": DEFAULT_HOOK_SCALE,
+                "caption_enabled": True,
+                "caption_preset": req.caption_preset,
+                "caption_position_y": DEFAULT_CAPTION_POSITION_Y,
+                "caption_scale": DEFAULT_CAPTION_SCALE,
                 "start_seconds": clip.start_seconds,
                 "end_seconds": clip.end_seconds,
                 "virality_score": clip.virality_score,
@@ -726,6 +778,7 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
                 "game_x": req.game_x,
                 "game_y": req.game_y,
                 "game_zoom": req.game_zoom,
+                "render_dirty": False,
             }
             rendered_clips.append(raw_clip_meta)
             enriched = _enrich_clip_dict(raw_clip_meta, meta.video_slug)
@@ -849,6 +902,8 @@ def api_bootstrap() -> dict[str, Any]:
                 for p in CAPTION_PRESETS.values()
             ],
             "default_caption_preset": DEFAULT_CAPTION_PRESET,
+            "hook_styles": list(HOOK_STYLES),
+            "default_hook_style": DEFAULT_HOOK_STYLE,
             "prompt_presets": [
                 {
                     "id": p.id,
@@ -1194,6 +1249,22 @@ def api_serve_raw_workspace_clip(video_slug: str, clip_index: int) -> FileRespon
     return FileResponse(ws_raw, media_type="video/mp4")
 
 
+@app.get("/api/clips/{video_slug}/{clip_index}/words")
+def api_serve_clip_words(video_slug: str, clip_index: int) -> dict[str, Any]:
+    """Return saved Whisper word-level timestamps for live synced caption preview on ClipCard."""
+    folder = _resolve_output_folder(video_slug)
+    ws_dir = _clip_workspace_dir(folder, clip_index)
+    words = _load_workspace_words(ws_dir)
+    if words is None:
+        return {"words": []}
+    return {
+        "words": [
+            {"word": w.word, "start": round(w.start, 3), "end": round(w.end, 3)}
+            for w in words
+        ]
+    }
+
+
 @app.post("/api/clips/{video_slug}/{clip_index}/cancel-edit")
 def api_cancel_clip_edit(video_slug: str, clip_index: int) -> dict[str, Any]:
     """Cancel an in-flight clip re-render or export inside Edit Clip / Clip Card."""
@@ -1236,14 +1307,33 @@ def _bake_clip_from_workspace(
     edit_work_dir.mkdir(parents=True, exist_ok=True)
     temp_render: Path | None = None
     layout_mode = str(target.get("layout_mode") or DEFAULT_LAYOUT_MODE)
+    clip_caption_preset = str(target.get("caption_preset") or caption_preset)
+    clip_caption_enabled = bool(target.get("caption_enabled", True))
+    clip_caption_y = float(target.get("caption_position_y", DEFAULT_CAPTION_POSITION_Y))
+    clip_caption_scale = float(target.get("caption_scale", DEFAULT_CAPTION_SCALE))
+    clip_hook_enabled = bool(target.get("hook_enabled", True))
+    clip_hook_text = str(target.get("hook_text") if target.get("hook_text") is not None else target.get("clip_title") or "")
+    clip_hook_style = str(target.get("hook_style") or DEFAULT_HOOK_STYLE)
+    clip_hook_y = float(target.get("hook_y", DEFAULT_HOOK_Y))
+    clip_hook_scale = float(target.get("hook_scale", DEFAULT_HOOK_SCALE))
+    clip_dur = max(1.0, float(target.get("end_seconds", 30.0)) - float(target.get("start_seconds", 0.0)))
 
     try:
         ass_path: Path | None = None
-        if words and layout_mode != "uncropped":
+        if layout_mode != "uncropped" and ((clip_caption_enabled and words) or (clip_hook_enabled and clip_hook_text.strip())):
             ass_path = generate_ass_file(
                 words=words,
                 output_path=edit_work_dir / "captions.ass",
-                preset_name=caption_preset,
+                preset_name=clip_caption_preset,
+                caption_enabled=clip_caption_enabled,
+                caption_position_y=clip_caption_y,
+                caption_scale=clip_caption_scale,
+                hook_enabled=clip_hook_enabled,
+                hook_text=clip_hook_text,
+                hook_style=clip_hook_style,
+                hook_y=clip_hook_y,
+                hook_scale=clip_hook_scale,
+                clip_duration=clip_dur,
             )
 
         existing_file = Path(target.get("file_path", ""))
@@ -1364,6 +1454,25 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     old_gx = float(target.get("game_x", 0.0))
     old_gy = float(target.get("game_y", 0.0))
     old_gz = float(target.get("game_zoom", 1.1))
+    old_hook_enabled = bool(target.get("hook_enabled", True))
+    old_hook_text = str(target.get("hook_text") if target.get("hook_text") is not None else target.get("clip_title") or "")
+    old_hook_style = str(target.get("hook_style") or DEFAULT_HOOK_STYLE)
+    old_hook_y = float(target.get("hook_y", DEFAULT_HOOK_Y))
+    old_hook_scale = float(target.get("hook_scale", DEFAULT_HOOK_SCALE))
+    old_cap_enabled = bool(target.get("caption_enabled", True))
+    old_cap_preset = str(target.get("caption_preset") or data.get("caption_preset") or DEFAULT_CAPTION_PRESET)
+    old_cap_y = float(target.get("caption_position_y", DEFAULT_CAPTION_POSITION_Y))
+    old_cap_scale = float(target.get("caption_scale", DEFAULT_CAPTION_SCALE))
+
+    new_hook_enabled = old_hook_enabled if payload.hook_enabled is None else bool(payload.hook_enabled)
+    new_hook_text = old_hook_text if payload.hook_text is None else payload.hook_text.strip()
+    new_hook_style = old_hook_style if payload.hook_style is None else payload.hook_style
+    new_hook_y = old_hook_y if payload.hook_y is None else float(payload.hook_y)
+    new_hook_scale = old_hook_scale if payload.hook_scale is None else float(payload.hook_scale)
+    new_cap_enabled = old_cap_enabled if payload.caption_enabled is None else bool(payload.caption_enabled)
+    new_cap_preset = old_cap_preset if payload.caption_preset is None else payload.caption_preset
+    new_cap_y = old_cap_y if payload.caption_position_y is None else float(payload.caption_position_y)
+    new_cap_scale = old_cap_scale if payload.caption_scale is None else float(payload.caption_scale)
 
     timing_changed = abs(payload.start_seconds - old_start) > 0.1 or abs(payload.end_seconds - old_end) > 0.1
     visual_changed = (
@@ -1378,6 +1487,15 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or abs(payload.game_x - old_gx) > 0.005
         or abs(payload.game_y - old_gy) > 0.005
         or abs(payload.game_zoom - old_gz) > 0.005
+        or new_hook_enabled != old_hook_enabled
+        or new_hook_text != old_hook_text
+        or new_hook_style != old_hook_style
+        or abs(new_hook_y - old_hook_y) > 0.005
+        or abs(new_hook_scale - old_hook_scale) > 0.005
+        or new_cap_enabled != old_cap_enabled
+        or new_cap_preset != old_cap_preset
+        or abs(new_cap_y - old_cap_y) > 0.005
+        or abs(new_cap_scale - old_cap_scale) > 0.005
     )
 
     target["clip_title"] = payload.clip_title.strip()
@@ -1389,7 +1507,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     ws_dir = _clip_workspace_dir(folder, clip_index)
     ws_raw_clip = ws_dir / "raw_clip.mp4"
 
-    # INSTANT ZERO-RENDER PATH: framing/layout changed on a clip with saved raw workspace -> save metadata only!
+    # INSTANT ZERO-RENDER PATH: framing, hook banner, or caption changes on a clip with saved workspace -> save metadata only!
     if not timing_changed and visual_changed and not payload.bake_now and ws_raw_clip.is_file():
         target["layout_mode"] = payload.layout_mode
         target["crop_zoom"] = round(payload.crop_zoom, 3)
@@ -1402,6 +1520,15 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         target["game_x"] = round(payload.game_x, 3)
         target["game_y"] = round(payload.game_y, 3)
         target["game_zoom"] = round(payload.game_zoom, 3)
+        target["hook_enabled"] = new_hook_enabled
+        target["hook_text"] = new_hook_text
+        target["hook_style"] = new_hook_style
+        target["hook_y"] = round(new_hook_y, 3)
+        target["hook_scale"] = round(new_hook_scale, 3)
+        target["caption_enabled"] = new_cap_enabled
+        target["caption_preset"] = new_cap_preset
+        target["caption_position_y"] = round(new_cap_y, 3)
+        target["caption_scale"] = round(new_cap_scale, 3)
         target["render_dirty"] = True
         reused_workspace = True
         instant_saved = True
@@ -1478,11 +1605,23 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
                 _save_workspace_words(ws_dir, words)
 
             ass_path: Path | None = None
-            if words and payload.layout_mode != "uncropped":
+            clip_dur = max(1.0, clamped_end - clamped_start)
+            if payload.layout_mode != "uncropped" and (
+                (new_cap_enabled and words) or (new_hook_enabled and new_hook_text.strip())
+            ):
                 ass_path = generate_ass_file(
                     words=words,
                     output_path=edit_work_dir / "captions.ass",
-                    preset_name=caption_preset,
+                    preset_name=new_cap_preset,
+                    caption_enabled=new_cap_enabled,
+                    caption_position_y=new_cap_y,
+                    caption_scale=new_cap_scale,
+                    hook_enabled=new_hook_enabled,
+                    hook_text=new_hook_text,
+                    hook_style=new_hook_style,
+                    hook_y=new_hook_y,
+                    hook_scale=new_hook_scale,
+                    clip_duration=clip_dur,
                 )
 
             existing_file = Path(target.get("file_path", ""))
@@ -1525,6 +1664,15 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
             target["game_x"] = round(payload.game_x, 3)
             target["game_y"] = round(payload.game_y, 3)
             target["game_zoom"] = round(payload.game_zoom, 3)
+            target["hook_enabled"] = new_hook_enabled
+            target["hook_text"] = new_hook_text
+            target["hook_style"] = new_hook_style
+            target["hook_y"] = round(new_hook_y, 3)
+            target["hook_scale"] = round(new_hook_scale, 3)
+            target["caption_enabled"] = new_cap_enabled
+            target["caption_preset"] = new_cap_preset
+            target["caption_position_y"] = round(new_cap_y, 3)
+            target["caption_scale"] = round(new_cap_scale, 3)
             target["file_path"] = str(final_output)
             target["word_count"] = len(words)
             target["encoder_used"] = encoder_used
