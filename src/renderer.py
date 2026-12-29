@@ -753,6 +753,9 @@ class TimelineSegmentSpec:
     trim_end: float | None = None
     fit_mode: str = "cover"  # "cover" | "contain" (for inserted clips)
     muted: bool = False
+    crop_zoom: float = 1.0
+    crop_x: float = 0.0
+    crop_y: float = 0.0
     transition_type: str = "none"  # transition leaving this segment into the next segment
     transition_duration: float = 0.4
 
@@ -945,19 +948,31 @@ def render_stitched_clip(
                     f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
         else:
-            # Inserted Before / After clip normalized cleanly to 1080x1920 30fps
-            if (seg.fit_mode or "cover").lower() == "contain":
+            # Inserted Before / After / Full Video clip with per-segment zoom (0.15x-2.20x) & X/Y pan
+            ins_zoom = max(0.15, min(2.2, float(seg.crop_zoom)))
+            ins_x = 0.5 + 0.5 * max(-1.0, min(1.0, float(seg.crop_x)))
+            ins_y = 0.5 + 0.5 * max(-1.0, min(1.0, float(seg.crop_y)))
+            use_ins_blur = (seg.fit_mode or "cover").lower() == "contain" or ins_zoom < 0.995
+            if use_ins_blur:
+                eff_z = FULL_16_9_FIT_ZOOM if ins_zoom >= 0.995 else ins_zoom
+                fg_crop = _build_wide_fg_crop(eff_z, ins_x)
+                overlay_y = f"max(0,min(H-h,(H-h)*{ins_y:.4f}))"
                 filter_parts.append(
                     f"[{idx}:v]split=2[ibg{idx}][ifg{idx}];"
                     f"[ibg{idx}]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
                     f"gblur=sigma=5,scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08[ibgo{idx}];"
-                    f"[ifg{idx}]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[ifgo{idx}];"
-                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[ifg{idx}]{fg_crop}[ifgo{idx}];"
+                    f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
             else:
+                crop_w = f"min(iw,ih*9/16)/{ins_zoom:.4f}"
+                crop_h = f"min(ih,iw*16/9)/{ins_zoom:.4f}"
                 filter_parts.append(
-                    f"[{idx}:v]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
+                    f"[{idx}:v]crop='{crop_w}':'{crop_h}':"
+                    f"'max(0,min(iw-out_w,(iw-out_w)*{ins_x:.4f}))':"
+                    f"'max(0,min(ih-out_h,(ih-out_h)*{ins_y:.4f}))',"
+                    f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,"
+                    f"fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )
 
         if not seg.muted and has_audio_stream(seg_abs):
@@ -1002,7 +1017,8 @@ def render_stitched_clip(
                 d = min(t_dur, acc_dur * 0.45, next_dur * 0.45)
                 offset = max(0.0, acc_dur - d)
                 filter_parts.append(
-                    f"[{cur_v}][{next_v}]xfade=transition={t_type}:duration={d:.3f}:offset={offset:.3f}[{out_v_step}]"
+                    f"[{cur_v}][{next_v}]xfade=transition={t_type}:duration={d:.3f}:offset={offset:.3f},"
+                    f"fps=30,format=yuv420p,setsar=1,settb=1/30[{out_v_step}]"
                 )
                 filter_parts.append(
                     f"[{cur_a}][{next_a}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{out_a_step}]"
@@ -1010,7 +1026,10 @@ def render_stitched_clip(
                 acc_dur = max(0.1, acc_dur + next_dur - d)
             else:
                 filter_parts.append(
-                    f"[{cur_v}][{cur_a}][{next_v}][{next_a}]concat=n=2:v=1:a=1[{out_v_step}][{out_a_step}]"
+                    f"[{cur_v}][{cur_a}][{next_v}][{next_a}]concat=n=2:v=1:a=1[{out_v_step}raw][{out_a_step}]"
+                )
+                filter_parts.append(
+                    f"[{out_v_step}raw]fps=30,format=yuv420p,setsar=1,settb=1/30[{out_v_step}]"
                 )
                 acc_dur += next_dur
 
@@ -1042,13 +1061,24 @@ def render_stitched_clip(
         out_a_label = f"[{final_a}]"
 
     filter_complex = ";".join(filter_parts)
+    use_script_file = len(filter_complex) >= 18000
+    fc_script_path: Path | None = None
+    if use_script_file:
+        script_dir = work_dir or output_path.parent
+        fc_script_path = script_dir / f".fc_{output_path.stem}_{int(time.time() * 1000)}.txt"
+        fc_script_path.write_text(filter_complex, encoding="utf-8")
+
     hw = detect_hardware()
     try_nvenc = hw.nvenc_available if use_nvenc is None else use_nvenc
 
     def _build_cmd(encoder: str) -> list[str]:
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
         cmd.extend(input_args)
-        cmd.extend(["-filter_complex", filter_complex, "-map", out_v_label, "-map", out_a_label])
+        if fc_script_path is not None:
+            cmd.extend(["-/filter_complex", str(fc_script_path)])
+        else:
+            cmd.extend(["-filter_complex", filter_complex])
+        cmd.extend(["-map", out_v_label, "-map", out_a_label])
         if encoder == "h264_nvenc":
             cmd.extend(
                 ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]
@@ -1058,21 +1088,25 @@ def render_stitched_clip(
         cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(output_path)])
         return cmd
 
-    if try_nvenc:
+    try:
+        if try_nvenc:
+            try:
+                _run_ffmpeg(_build_cmd("h264_nvenc"), cwd=work_dir, cancel_event=cancel_event)
+                logger.info("Rendered %d-segment stitched clip with h264_nvenc: %s", n_segs, output_path.name)
+                return output_path, "h264_nvenc"
+            except JobCancelledError:
+                output_path.unlink(missing_ok=True)
+                raise
+            except RuntimeError as exc:
+                logger.warning("NVENC stitched render failed (%s); falling back to libx264.", exc)
+
         try:
-            _run_ffmpeg(_build_cmd("h264_nvenc"), cwd=work_dir, cancel_event=cancel_event)
-            logger.info("Rendered %d-segment stitched clip with h264_nvenc: %s", n_segs, output_path.name)
-            return output_path, "h264_nvenc"
+            _run_ffmpeg(_build_cmd("libx264"), cwd=work_dir, cancel_event=cancel_event)
         except JobCancelledError:
             output_path.unlink(missing_ok=True)
             raise
-        except RuntimeError as exc:
-            logger.warning("NVENC stitched render failed (%s); falling back to libx264.", exc)
-
-    try:
-        _run_ffmpeg(_build_cmd("libx264"), cwd=work_dir, cancel_event=cancel_event)
-    except JobCancelledError:
-        output_path.unlink(missing_ok=True)
-        raise
-    logger.info("Rendered %d-segment stitched clip with libx264: %s", n_segs, output_path.name)
-    return output_path, "libx264"
+        logger.info("Rendered %d-segment stitched clip with libx264: %s", n_segs, output_path.name)
+        return output_path, "libx264"
+    finally:
+        if fc_script_path is not None:
+            fc_script_path.unlink(missing_ok=True)

@@ -1730,6 +1730,9 @@ def test_fastapi_full_source_video_range_insert_instant_and_export(
                     "trim_start": 3.5,
                     "trim_end": 5.5,
                     "fit_mode": "contain",
+                    "crop_zoom": 0.25,
+                    "crop_x": 0.15,
+                    "crop_y": -0.1,
                     "muted": False,
                 },
             ],
@@ -1740,6 +1743,7 @@ def test_fastapi_full_source_video_range_insert_instant_and_export(
     assert pbody["instant_saved"] is True
     assert pbody["rerendered"] is False
     assert pbody["clip"]["inserted_clip_count"] == 1
+    assert abs(pbody["clip"]["timeline_segments"][1]["crop_zoom"] - 0.25) < 0.01
     assert 4.8 <= pbody["clip"]["total_timeline_duration"] <= 5.2
 
     # 4. Export MP4 stitches Main (3s) + Full Source [3.5s->5.5s] (2s) -> ~5s 1080x1920 MP4!
@@ -2320,6 +2324,68 @@ def test_external_music_upload_instant_save_and_unrestricted_wide_zoom_export(
         json={"timestamp_seconds": 1.0, "text_enabled": False, "layout_mode": "wide", "crop_zoom": 0.22},
     )
     assert thumb_resp.status_code == 200, thumb_resp.text
+
+
+def test_render_stitched_mixed_hard_cut_then_xfade_timebase_regression(tmp_path: Path) -> None:
+    """Regression test: mixing hard cuts (concat=n=2, which outputs 1/1000000 timebase) followed by
+    an xfade transition (requiring 1/30 timebase) followed by another hard cut must render cleanly."""
+    import subprocess
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    src_mp4 = tmp_path / "src_6s.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_mp4),
+        ],
+        check=True,
+    )
+
+    out_mp4 = tmp_path / "mixed_4cut.mp4"
+    specs = [
+        renderer.TimelineSegmentSpec(path=src_mp4, kind="main", trim_start=0.0, trim_end=1.5, transition_type="none"),
+        renderer.TimelineSegmentSpec(
+            path=src_mp4, kind="inserted", trim_start=1.5, trim_end=3.0, fit_mode="contain", crop_zoom=0.4, transition_type="none"
+        ),
+        renderer.TimelineSegmentSpec(
+            path=src_mp4, kind="inserted", trim_start=3.0, trim_end=4.5, fit_mode="contain", crop_zoom=0.4, transition_type="fade", transition_duration=0.3
+        ),
+        renderer.TimelineSegmentSpec(path=src_mp4, kind="main", trim_start=4.5, trim_end=6.0, transition_type="none"),
+    ]
+    rendered, _enc = renderer.render_stitched_clip(
+        segments=specs,
+        output_path=out_mp4,
+        layout_mode="wide",
+        crop_zoom=0.4,
+    )
+    assert rendered.is_file()
+    info = renderer.probe_video(rendered)
+    assert info.width == 1080 and info.height == 1920
+    # 1.5 + 1.5 + 1.5 + 1.5 - 0.3 fade = 5.7s
+    assert 5.3 <= info.duration <= 6.1
+
 
 
 

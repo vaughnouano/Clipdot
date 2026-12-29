@@ -112,6 +112,9 @@ export interface TimelineSegment {
   trim_end: number;
   fit_mode: "cover" | "contain";
   muted: boolean;
+  crop_zoom?: number;
+  crop_x?: number;
+  crop_y?: number;
   transition_type?: TransitionType;
   transition_duration?: number;
   media_url?: string;

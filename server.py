@@ -442,6 +442,9 @@ def _enrich_timeline_segments(
                 "trim_end": round(t_end, 2),
                 "fit_mode": "contain" if str(raw_seg.get("fit_mode")) == "contain" else "cover",
                 "muted": bool(raw_seg.get("muted", False)),
+                "crop_zoom": round(max(0.15, min(2.2, float(raw_seg.get("crop_zoom", 0.32 if str(raw_seg.get("fit_mode")) == "contain" else 1.0)))), 3),
+                "crop_x": round(max(-1.0, min(1.0, float(raw_seg.get("crop_x", 0.0)))), 3),
+                "crop_y": round(max(-1.0, min(1.0, float(raw_seg.get("crop_y", 0.0)))), 3),
                 "transition_type": t_type,
                 "transition_duration": t_dur,
                 "media_url": media_url,
@@ -751,6 +754,9 @@ class TimelineSegmentPayload(BaseModel):
     trim_end: float | None = Field(default=None, ge=0.1)
     fit_mode: Literal["cover", "contain"] = "cover"
     muted: bool = False
+    crop_zoom: float = Field(default=1.0, ge=0.15, le=2.2)
+    crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     transition_type: Literal[
         "none", "fade", "fadeblack", "fadewhite", "slideleft", "slideright", "wipeleft", "smoothleft"
     ] = "none"
@@ -2159,14 +2165,18 @@ def _bake_clip_from_workspace(
                     dur = max(0.2, float(seg.get("duration", 3.0)))
                     ts = max(0.0, min(dur - 0.1, float(seg.get("trim_start", 0.0))))
                     te = dur if seg.get("trim_end") is None else max(ts + 0.1, min(dur, float(seg.get("trim_end"))))
+                    ins_fit = "contain" if str(seg.get("fit_mode")) == "contain" else "cover"
                     resolved_specs.append(
                         TimelineSegmentSpec(
                             path=att_path,
                             kind="inserted",
                             trim_start=ts,
                             trim_end=te,
-                            fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
+                            fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
+                            crop_x=float(seg.get("crop_x", 0.0)),
+                            crop_y=float(seg.get("crop_y", 0.0)),
                             transition_type=t_type,
                             transition_duration=t_dur,
                         )
@@ -2179,14 +2189,18 @@ def _bake_clip_from_workspace(
                     dur = max(0.2, float(seg.get("duration", 3.0)))
                     ts = max(0.0, min(dur - 0.1, float(seg.get("trim_start", 0.0))))
                     te = dur if seg.get("trim_end") is None else max(ts + 0.1, min(dur, float(seg.get("trim_end"))))
+                    ins_fit = "contain" if str(seg.get("fit_mode")) == "contain" else "cover"
                     resolved_specs.append(
                         TimelineSegmentSpec(
                             path=lib_path,
                             kind="inserted",
                             trim_start=ts,
                             trim_end=te,
-                            fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
+                            fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
+                            crop_x=float(seg.get("crop_x", 0.0)),
+                            crop_y=float(seg.get("crop_y", 0.0)),
                             transition_type=t_type,
                             transition_duration=t_dur,
                         )
@@ -2204,14 +2218,18 @@ def _bake_clip_from_workspace(
                     src_dur = max(0.2, float(seg.get("duration") or probe_video(src_path).duration or 10.0))
                     ts = max(0.0, min(src_dur - 0.1, float(seg.get("trim_start", 0.0))))
                     te = src_dur if seg.get("trim_end") is None else max(ts + 0.1, min(src_dur, float(seg.get("trim_end"))))
+                    ins_fit = "contain" if str(seg.get("fit_mode")) == "contain" else "cover"
                     resolved_specs.append(
                         TimelineSegmentSpec(
                             path=src_path,
                             kind="inserted",
                             trim_start=ts,
                             trim_end=te,
-                            fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
+                            fit_mode=ins_fit,
                             muted=bool(seg.get("muted", False)),
+                            crop_zoom=float(seg.get("crop_zoom", 0.32 if ins_fit == "contain" else 1.0)),
+                            crop_x=float(seg.get("crop_x", 0.0)),
+                            crop_y=float(seg.get("crop_y", 0.0)),
                             transition_type=t_type,
                             transition_duration=t_dur,
                         )
@@ -2475,6 +2493,9 @@ def api_export_clip(video_slug: str, clip_index: int) -> dict[str, Any]:
         }
     except JobCancelledError as exc:
         raise HTTPException(status_code=499, detail="Clip export cancelled.") from exc
+    except RuntimeError as exc:
+        logger.exception("Clip export failed for %s #%d", video_slug, clip_index)
+        raise HTTPException(status_code=500, detail=f"Export render failed: {exc}") from exc
     finally:
         _EDIT_CANCEL_EVENTS.pop(edit_key, None)
 

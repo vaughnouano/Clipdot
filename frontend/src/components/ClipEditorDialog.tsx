@@ -122,6 +122,9 @@ export interface ClipEditPayload {
     trim_end: number;
     fit_mode: "cover" | "contain";
     muted: boolean;
+    crop_zoom: number;
+    crop_x: number;
+    crop_y: number;
     transition_type: TransitionType;
     transition_duration: number;
   }[];
@@ -238,6 +241,9 @@ function serializeSegmentsForCompare(segs: TimelineSegment[]) {
     trim_end: Number((s.trim_end ?? s.duration).toFixed(2)),
     fit_mode: s.fit_mode || "cover",
     muted: Boolean(s.muted),
+    crop_zoom: Number((s.crop_zoom ?? (s.fit_mode === "contain" ? 0.32 : 1.0)).toFixed(3)),
+    crop_x: Number((s.crop_x ?? 0).toFixed(3)),
+    crop_y: Number((s.crop_y ?? 0).toFixed(3)),
     transition_type: (s.transition_type || "none") as TransitionType,
     transition_duration: Number((s.transition_duration ?? 0.4).toFixed(2)),
   }));
@@ -952,21 +958,29 @@ export function ClipEditorDialog({
       transition_type: newSeg.transition_type || "none",
       transition_duration: newSeg.transition_duration ?? 0.4,
     };
-    setSegments((prev) => {
-      const next = [...prev];
-      const anchorIdx = next.findIndex((s) => s.id === selectedSegId);
-      const fallbackMainIdx = next.findIndex((s) => s.kind === "main");
-      const baseIdx = anchorIdx >= 0 ? anchorIdx : fallbackMainIdx >= 0 ? fallbackMainIdx : 0;
-      if (position === "before") {
-        next.splice(baseIdx, 0, segWithTrans);
-      } else {
-        next.splice(baseIdx + 1, 0, segWithTrans);
-      }
-      return next;
-    });
+    const next = [...segments];
+    const anchorIdx = next.findIndex((s) => s.id === selectedSegId);
+    const fallbackMainIdx = next.findIndex((s) => s.kind === "main");
+    const baseIdx = anchorIdx >= 0 ? anchorIdx : fallbackMainIdx >= 0 ? fallbackMainIdx : 0;
+    if (position === "before") {
+      next.splice(baseIdx, 0, segWithTrans);
+    } else {
+      next.splice(baseIdx + 1, 0, segWithTrans);
+    }
+    setSegments(next);
     setSelectedSegId(segWithTrans.id);
     setSelectedTransitionSegId(null);
+    setSelectedHookId(null);
+    setSelectedCaptionId(null);
+    setSelectedAudioId(null);
     setIsPlaying(false);
+
+    // Jump playhead directly onto the newly inserted clip so Zoom & Pan edits preview live immediately!
+    const nextComputed = computeTimelineSpans(next);
+    const insertedSpan = nextComputed.spans.find((sp) => sp.segment.id === segWithTrans.id);
+    if (insertedSpan) {
+      seekToPlayhead(insertedSpan.timelineStart + 0.02, nextComputed.spans);
+    }
   }
 
   const canSplitAtPlayhead = Boolean(
@@ -985,7 +999,7 @@ export function ClipEditorDialog({
     if (splitPoint <= trimS + 0.2 || splitPoint >= trimE - 0.2) return;
 
     const rightId = `${seg.kind}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-    const baseLabel = seg.label.replace(/\s*\(Pt \d+\)$/i, "").trim();
+    const baseLabel = seg.label.replace(/(\s*\((Pt \d+|Cut)\))+$/i, "").trim();
 
     const leftHalf: TimelineSegment = {
       ...seg,
@@ -1124,8 +1138,11 @@ export function ClipEditorDialog({
       duration: Number(dur.toFixed(2)),
       trim_start: inS,
       trim_end: outS,
-      fit_mode: "cover",
+      fit_mode: isWideMode || cropZoom < 0.995 ? "contain" : "cover",
       muted: false,
+      crop_zoom: Number(cropZoom.toFixed(2)),
+      crop_x: Number(cropX.toFixed(2)),
+      crop_y: Number(cropY.toFixed(2)),
       media_url: sourceUrl,
       thumb_url: `/api/jobs/${encodeURIComponent(clip.video_slug)}/source-frame?t=${inS.toFixed(1)}&thumb_w=180`,
     };
@@ -1143,12 +1160,33 @@ export function ClipEditorDialog({
       duration: dur,
       trim_start: 0,
       trim_end: dur,
-      fit_mode: "cover",
+      fit_mode: isWideMode || cropZoom < 0.995 ? "contain" : "cover",
       muted: false,
+      crop_zoom: Number(cropZoom.toFixed(2)),
+      crop_x: Number(cropX.toFixed(2)),
+      crop_y: Number(cropY.toFixed(2)),
       media_url: libClip.raw_video_url || libClip.media_url,
       thumb_url: `/api/clips/${encodeURIComponent(libClip.video_slug)}/${libClip.index}/frame?t=1.0&thumb_w=180`,
     };
     insertSegmentAt(seg, position);
+  }
+
+  function applyFramingToAllClips(z: number, x: number, y: number) {
+    const clampedZ = Number(Math.max(0.15, Math.min(2.2, z)).toFixed(2));
+    const clampedX = Number(Math.max(-1, Math.min(1, x)).toFixed(2));
+    const clampedY = Number(Math.max(-1, Math.min(1, y)).toFixed(2));
+    const nextFit: "cover" | "contain" = clampedZ < 0.995 ? "contain" : "cover";
+    setCropZoom(clampedZ);
+    setCropX(clampedX);
+    setCropY(clampedY);
+    setLayoutMode(clampedZ < 0.995 ? "wide" : "fill");
+    setSegments((prev) =>
+      prev.map((s) =>
+        s.kind === "main"
+          ? s
+          : { ...s, fit_mode: nextFit, crop_zoom: clampedZ, crop_x: clampedX, crop_y: clampedY }
+      )
+    );
   }
 
   function updateSelectedSegment(patch: Partial<TimelineSegment>) {
@@ -2036,7 +2074,7 @@ export function ClipEditorDialog({
     <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
       <DialogContent
         hideClose
-        className="w-[96vw] max-w-[1380px] h-[91vh] max-h-[91vh] p-0 gap-0 flex flex-col overflow-hidden rounded-[22px]"
+        className="inset-0 left-0 top-0 translate-x-0 translate-y-0 w-screen max-w-none h-screen max-h-none p-0 gap-0 flex flex-col overflow-hidden rounded-none border-0"
       >
         <DialogTitle className="sr-only">
           Clipdot Studio — Edit Clip #{String(clip.index).padStart(2, "0")}
@@ -2856,10 +2894,23 @@ export function ClipEditorDialog({
                     }`}
                   />
                 )
-              ) : (
-                /* LIVE PLAYABLE INSERTED BEFORE / AFTER CLIP MONITOR */
-                activeSpan?.segment.fit_mode === "contain" ? (
-                  <div className="relative h-full w-full">
+              ) : (() => {
+                /* LIVE PLAYABLE INSERTED / FULL-VIDEO CLIP MONITOR (supports 0.15x–2.20x zoom & X/Y pan!) */
+                const insSeg = activeSpan?.segment;
+                const insZoom = insSeg?.crop_zoom ?? (insSeg?.fit_mode === "contain" ? 0.32 : 1.0);
+                const insX = insSeg?.crop_x ?? 0;
+                const insY = insSeg?.crop_y ?? 0;
+                const insUseBlur = insSeg?.fit_mode === "contain" || insZoom < 0.995;
+                const insWideStyle = getWidePreviewStyle(
+                  insZoom >= 0.995 ? 0.32 : insZoom,
+                  insX,
+                  insY
+                );
+                const insObjPosX = `${Math.round((0.5 + 0.5 * insX) * 100)}%`;
+                const insObjPosY = `${Math.round((0.5 + 0.5 * insY) * 100)}%`;
+
+                return insUseBlur ? (
+                  <div className="relative h-full w-full overflow-hidden">
                     <video
                       key={`aux_ins_${activeMediaUrl}`}
                       ref={auxVideoRef}
@@ -2873,7 +2924,7 @@ export function ClipEditorDialog({
                       key={`ins_contain_${activeSegId}_${activeMediaUrl}`}
                       ref={mainVideoRef}
                       src={activeMediaUrl}
-                      muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                      muted={monitorMuted || Boolean(insSeg?.muted)}
                       playsInline
                       preload="auto"
                       onClick={togglePlayPause}
@@ -2887,7 +2938,8 @@ export function ClipEditorDialog({
                           auxVideoRef.current?.play().catch(() => {});
                         }
                       }}
-                      className="relative z-10 h-full w-full object-contain cursor-pointer"
+                      style={insWideStyle}
+                      className="z-10 shadow-[0_8px_24px_rgba(0,0,0,0.45)] cursor-pointer"
                     />
                   </div>
                 ) : (
@@ -2895,7 +2947,7 @@ export function ClipEditorDialog({
                     key={`ins_cover_${activeSegId}_${activeMediaUrl}`}
                     ref={mainVideoRef}
                     src={activeMediaUrl}
-                    muted={monitorMuted || Boolean(activeSpan?.segment.muted)}
+                    muted={monitorMuted || Boolean(insSeg?.muted)}
                     playsInline
                     preload="auto"
                     onClick={togglePlayPause}
@@ -2905,10 +2957,15 @@ export function ClipEditorDialog({
                       }
                       if (isPlaying) mainVideoRef.current?.play().catch(() => {});
                     }}
+                    style={{
+                      objectPosition: `${insObjPosX} ${insObjPosY}`,
+                      transform: `scale(${Math.max(1, insZoom)})`,
+                      transformOrigin: `${insObjPosX} ${insObjPosY}`,
+                    }}
                     className="h-full w-full object-cover cursor-pointer"
                   />
-                )
-              )}
+                );
+              })()}
 
               {/* LIVE TIMED HOOK BANNERS OVERLAY (visible on ANY clip & directly draggable up/down!) */}
               {activeTab !== "thumbnail" &&
@@ -3750,7 +3807,22 @@ export function ClipEditorDialog({
                       <button
                         key={opt.id}
                         type="button"
-                        onClick={() => updateSelectedSegment({ fit_mode: opt.id })}
+                        onClick={() => {
+                          const curZ =
+                            selectedSegment.crop_zoom ??
+                            (selectedSegment.fit_mode === "contain" ? 0.32 : 1.0);
+                          updateSelectedSegment({
+                            fit_mode: opt.id,
+                            crop_zoom:
+                              opt.id === "contain"
+                                ? curZ >= 0.995
+                                  ? 0.32
+                                  : curZ
+                                : curZ < 0.995
+                                  ? 1.0
+                                  : curZ,
+                          });
+                        }}
                         className={`rounded-lg py-1.5 text-[11px] font-medium cursor-pointer transition-all ${
                           selectedSegment.fit_mode === opt.id
                             ? "bg-primary text-primary-foreground shadow-[0_1px_2px_rgba(0,0,0,0.2)]"
@@ -3762,6 +3834,107 @@ export function ClipEditorDialog({
                     ))}
                   </div>
                 </div>
+
+                {/* Per-Clip Unrestricted Zoom (0.15x–2.20x) & Pan Controls */}
+                {(() => {
+                  const segZoom =
+                    selectedSegment.crop_zoom ??
+                    (selectedSegment.fit_mode === "contain" ? 0.32 : 1.0);
+                  const segX = selectedSegment.crop_x ?? 0;
+                  const segY = selectedSegment.crop_y ?? 0;
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-3">
+                      <div className="space-y-2">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Zoom / Crop Tightness</Label>
+                          <span className="tabular-nums font-medium">{segZoom.toFixed(2)}x</span>
+                        </div>
+                        <Slider
+                          min={0.15}
+                          max={2.2}
+                          step={0.01}
+                          value={[segZoom]}
+                          onValueChange={(v) => {
+                            const nextZ = Number(v[0].toFixed(2));
+                            updateSelectedSegment({
+                              crop_zoom: nextZ,
+                              fit_mode: nextZ < 0.995 ? "contain" : "cover",
+                            });
+                          }}
+                        />
+                        <div className="grid grid-cols-4 gap-1 pt-0.5">
+                          {(
+                            [
+                              { z: 0.22, label: "0.22x Card" },
+                              { z: 0.32, label: "Full 16:9" },
+                              { z: 0.56, label: "0.56x" },
+                              { z: 1.0, label: "1.0x Fill" },
+                            ] as const
+                          ).map((preset) => {
+                            const active = Math.abs(segZoom - preset.z) < 0.015;
+                            return (
+                              <button
+                                key={preset.z}
+                                type="button"
+                                onClick={() =>
+                                  updateSelectedSegment({
+                                    crop_zoom: preset.z,
+                                    fit_mode: preset.z < 0.995 ? "contain" : "cover",
+                                  })
+                                }
+                                className={`rounded-lg py-1 px-1 text-[9.5px] font-medium border transition-all cursor-pointer ${
+                                  active
+                                    ? "bg-primary text-primary-foreground border-primary"
+                                    : "bg-card/80 text-muted-foreground border-border hover:text-foreground"
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Horizontal Pan (X)</Label>
+                          <span className="tabular-nums text-muted-foreground">{Math.round(segX * 100)}%</span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.05}
+                          value={[segX]}
+                          onValueChange={(v) => updateSelectedSegment({ crop_x: Number(v[0].toFixed(2)) })}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px]">
+                          <Label>Vertical Pan (Y)</Label>
+                          <span className="tabular-nums text-muted-foreground">{Math.round(segY * 100)}%</span>
+                        </div>
+                        <Slider
+                          min={-1}
+                          max={1}
+                          step={0.05}
+                          value={[segY]}
+                          onValueChange={(v) => updateSelectedSegment({ crop_y: Number(v[0].toFixed(2)) })}
+                        />
+                      </div>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="w-full h-7 text-[10.5px] rounded-xl"
+                        onClick={() => applyFramingToAllClips(segZoom, segX, segY)}
+                      >
+                        Apply Zoom &amp; Pan to All Clips
+                      </Button>
+                    </div>
+                  );
+                })()}
 
                 {/* Trim In / Out for Inserted Clip */}
                 <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
@@ -4351,6 +4524,17 @@ export function ClipEditorDialog({
                             </div>
                             <Slider min={-1} max={1} step={0.05} value={[cropY]} onValueChange={(v) => setCropY(v[0])} />
                           </div>
+                          {insertedCount > 0 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="w-full h-7 text-[10.5px] rounded-xl"
+                              onClick={() => applyFramingToAllClips(cropZoom, cropX, cropY)}
+                            >
+                              Apply Zoom &amp; Pan to All Clips
+                            </Button>
+                          )}
                         </div>
                       )}
                     </div>
