@@ -227,6 +227,31 @@ def _clip_attachments_dir(folder: Path, clip_index: int) -> Path:
     return _clip_workspace_dir(folder, clip_index) / "attachments"
 
 
+def _resolve_cached_source_video(video_slug: str) -> Path | None:
+    """Look up the full original source video locally without triggering a network download."""
+    try:
+        folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    except HTTPException:
+        return None
+
+    source_type = str(data.get("source_type") or "youtube")
+    video_url = str(data.get("video_url") or "")
+    if source_type == "local_file" and video_url:
+        local_p = Path(video_url)
+        if local_p.is_file() and local_p.stat().st_size > 0:
+            return local_p
+
+    cache_dir = TEMP_DIR / "_source_cache" / folder.name
+    if cache_dir.is_dir():
+        cached_mp4 = cache_dir / "source_video.mp4"
+        if cached_mp4.is_file() and cached_mp4.stat().st_size > 0:
+            return cached_mp4
+        for candidate in sorted(cache_dir.glob("source_video.*"), key=lambda p: p.stat().st_size, reverse=True):
+            if not candidate.name.endswith(".part") and candidate.stat().st_size > 0:
+                return candidate
+    return None
+
+
 def _resolve_library_clip_path(source_video_slug: str, source_clip_index: int) -> Path | None:
     try:
         src_folder = _resolve_output_folder(source_video_slug)
@@ -336,6 +361,10 @@ def _enrich_timeline_segments(
             else:
                 media_url = f"/api/media/{quote(src_slug)}/{quote(src_path.name)}"
             thumb_url = f"/api/clips/{quote(src_slug)}/{src_idx}/frame?t=1.0&thumb_w=180"
+        elif kind == "source_range":
+            src_slug = str(raw_seg.get("source_video_slug") or folder_name)
+            media_url = f"/api/jobs/{quote(src_slug)}/source-video"
+            thumb_url = f"/api/jobs/{quote(src_slug)}/source-frame?t={round(t_start, 1)}&thumb_w=180"
         else:
             continue
 
@@ -631,7 +660,7 @@ class StartJobRequest(BaseModel):
 
 class TimelineSegmentPayload(BaseModel):
     id: str = Field(..., min_length=1, max_length=64)
-    kind: Literal["main", "attachment", "library_clip"] = "main"
+    kind: Literal["main", "attachment", "library_clip", "source_range"] = "main"
     label: str = Field(default="Clip", max_length=160)
     source_filename: str | None = None
     source_video_slug: str | None = None
@@ -895,20 +924,27 @@ def _run_pipeline_worker(job: PipelineJob, req: StartJobRequest, api_key: str) -
         else:
             push_log(f"Selected {len(clips)} viral highlight clips in {s2_elapsed:.1f}s ({active_model_label}).")
 
-        # Stage 3: Source Video Acquisition
+        # Stage 3: Source Video Acquisition (stored in _source_cache so Full Video Editor needs zero re-download)
         if req.source_type == "local_file" and req.local_file_path:
             source_video = Path(req.local_file_path).resolve()
             push_stage(3, "Using local source video...", f"Stage 3: Reading local source {source_video.name}")
         else:
-            push_stage(3, "Downloading source video (up to 1080p MP4)...", "Stage 3: Downloading H.264/AAC source video...")
-            source_video = download_source_video(
-                url=meta.webpage_url,
-                job_dir=job_dir,
-                cookies_path=cookies_path,
-                progress_callback=push_log,
-                cancel_event=cancel_ev,
-            )
-            push_log(f"Downloaded source video: {source_video.name}")
+            source_cache_dir = TEMP_DIR / "_source_cache" / meta.video_slug
+            source_cache_dir.mkdir(parents=True, exist_ok=True)
+            existing_cached = _resolve_cached_source_video(meta.video_slug)
+            if existing_cached and existing_cached.is_file():
+                source_video = existing_cached
+                push_stage(3, "Using cached source video...", f"Stage 3: Reusing cached {source_video.name}")
+            else:
+                push_stage(3, "Downloading source video (up to 1080p MP4)...", "Stage 3: Downloading H.264/AAC source video...")
+                source_video = download_source_video(
+                    url=meta.webpage_url,
+                    job_dir=source_cache_dir,
+                    cookies_path=cookies_path,
+                    progress_callback=push_log,
+                    cancel_event=cancel_ev,
+                )
+                push_log(f"Downloaded source video: {source_video.name}")
 
         output_folder = OUTPUT_DIR / meta.video_slug
         output_folder.mkdir(parents=True, exist_ok=True)
@@ -1727,6 +1763,87 @@ async def api_upload_timeline_attachment(
     }
 
 
+@app.get("/api/jobs/{video_slug}/source-status")
+def api_source_video_status(video_slug: str) -> dict[str, Any]:
+    """Check whether the full original source video is ready locally for instant range clipping."""
+    _folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    cached = _resolve_cached_source_video(video_slug)
+    duration = float(data.get("video_duration") or 0.0)
+    if cached and cached.is_file():
+        if duration <= 0:
+            try:
+                duration = probe_video(cached).duration
+            except Exception:
+                pass
+        return {
+            "available": True,
+            "duration": round(duration, 2),
+            "source_url": f"/api/jobs/{quote(video_slug)}/source-video",
+            "video_title": str(data.get("video_title") or video_slug),
+        }
+    return {
+        "available": False,
+        "duration": round(duration, 2),
+        "source_url": None,
+        "video_title": str(data.get("video_title") or video_slug),
+        "can_download": bool(data.get("video_url")),
+    }
+
+
+@app.post("/api/jobs/{video_slug}/source-video/prepare")
+def api_prepare_source_video(video_slug: str) -> dict[str, Any]:
+    """Cache the full original source video once so any range can be inserted with ZERO re-rendering."""
+    if not has_feature("pro_timeline_stitch_editor"):
+        raise HTTPException(status_code=403, detail="Full Video Timeline Clipping requires Clipdot Pro.")
+
+    _folder, manifest_path, data = _load_manifest_or_404(video_slug)
+    cached = _resolve_cached_source_video(video_slug)
+    if cached is None:
+        video_url = str(data.get("video_url") or "")
+        cached = _ensure_source_video_cached(video_slug, video_url)
+
+    info = probe_video(cached)
+    duration = float(info.duration or data.get("video_duration") or 0.0)
+    if duration > 0 and abs(duration - float(data.get("video_duration") or 0.0)) > 0.5:
+        data["video_duration"] = round(duration, 2)
+        manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "available": True,
+        "duration": round(duration, 2),
+        "source_url": f"/api/jobs/{quote(video_slug)}/source-video",
+        "video_title": str(data.get("video_title") or video_slug),
+    }
+
+
+@app.get("/api/jobs/{video_slug}/source-video")
+def api_serve_source_video(video_slug: str) -> FileResponse:
+    """Stream the full original source MP4 with native HTTP Range seeking for instant preview."""
+    cached = _resolve_cached_source_video(video_slug)
+    if cached is None or not cached.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Full source video is not cached yet. Click 'Load Full Video' first.",
+        )
+    return FileResponse(cached, media_type="video/mp4")
+
+
+@app.get("/api/jobs/{video_slug}/source-frame")
+def api_serve_source_frame(video_slug: str, t: float = 0.0, thumb_w: int = 180) -> FileResponse:
+    """Return a cached JPEG frame at timestamp `t` of the full source video for timeline blocks."""
+    cached = _resolve_cached_source_video(video_slug)
+    if cached is None or not cached.is_file():
+        raise HTTPException(status_code=404, detail="Full source video is not cached yet.")
+    preview_dir = TEMP_DIR / "_previews" / video_slug
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    ts = max(0.0, float(t))
+    ts_slug = f"{int(round(ts * 10)):05d}"
+    jpg_path = preview_dir / f"source_{ts_slug}_w{int(thumb_w)}.jpg"
+    if not jpg_path.is_file() or jpg_path.stat().st_size == 0:
+        extract_preview_frame(cached, ts, jpg_path, scale_width=thumb_w)
+    return FileResponse(jpg_path, media_type="image/jpeg")
+
+
 @app.get("/api/clips/{video_slug}/{clip_index}/attachments/{filename}")
 def api_serve_timeline_attachment(video_slug: str, clip_index: int, filename: str) -> FileResponse:
     """Stream an uploaded timeline attachment video (or its JPEG thumbnail) safely."""
@@ -1849,6 +1966,31 @@ def _bake_clip_from_workspace(
                     resolved_specs.append(
                         TimelineSegmentSpec(
                             path=lib_path,
+                            kind="inserted",
+                            trim_start=ts,
+                            trim_end=te,
+                            fit_mode="contain" if str(seg.get("fit_mode")) == "contain" else "cover",
+                            muted=bool(seg.get("muted", False)),
+                        )
+                    )
+            elif kind == "source_range":
+                src_slug = str(seg.get("source_video_slug") or video_slug)
+                src_path = _resolve_cached_source_video(src_slug)
+                if src_path is None:
+                    try:
+                        _sf, _smp, sdata = _load_manifest_or_404(src_slug)
+                        src_path = _ensure_source_video_cached(src_slug, str(sdata.get("video_url") or ""))
+                    except Exception:
+                        src_path = None
+                if src_path and src_path.is_file():
+                    src_dur = max(0.2, float(seg.get("duration") or probe_video(src_path).duration or 10.0))
+                    ts = max(0.0, min(src_dur - 0.1, float(seg.get("trim_start", 0.0))))
+                    te = src_dur if seg.get("trim_end") is None else max(ts + 0.1, min(src_dur, float(seg.get("trim_end"))))
+                    if not seen_main:
+                        main_offset += max(0.1, te - ts)
+                    resolved_specs.append(
+                        TimelineSegmentSpec(
+                            path=src_path,
                             kind="inserted",
                             trim_start=ts,
                             trim_end=te,

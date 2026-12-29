@@ -88,7 +88,7 @@ export interface ClipEditPayload {
   caption_scale: number;
   timeline_segments: {
     id: string;
-    kind: "main" | "attachment" | "library_clip";
+    kind: "main" | "attachment" | "library_clip" | "source_range";
     label: string;
     source_filename?: string | null;
     source_video_slug?: string | null;
@@ -188,7 +188,17 @@ export function ClipEditorDialog({
   onGenerateThumbnail,
 }: ClipEditorDialogProps) {
   const [activeTab, setActiveTab] = useState<EditorTab>(initialTab);
-  const [leftBinTab, setLeftBinTab] = useState<"insert" | "library">("insert");
+  const [leftBinTab, setLeftBinTab] = useState<"source" | "insert" | "library">("source");
+
+  // Full Original Source Video clipper state (Zero-Render Range Insert)
+  const [sourceAvailable, setSourceAvailable] = useState(false);
+  const [sourceLoading, setSourceLoading] = useState(false);
+  const [sourceUrl, setSourceUrl] = useState<string | null>(null);
+  const [sourceDuration, setSourceDuration] = useState(0);
+  const [sourceRangeIn, setSourceRangeIn] = useState(0);
+  const [sourceRangeOut, setSourceRangeOut] = useState(10);
+  const [sourceRangeLabel, setSourceRangeLabel] = useState("");
+  const sourcePickerVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const [title, setTitle] = useState("");
   const [reason, setReason] = useState("");
@@ -258,7 +268,7 @@ export function ClipEditorDialog({
   useEffect(() => {
     if (!clip || !open) return;
     setActiveTab(initialTab);
-    setLeftBinTab("insert");
+    setLeftBinTab("source");
     setTitle(clip.clip_title);
     setReason(clip.reason);
     setStartSec(clip.start_seconds);
@@ -328,6 +338,29 @@ export function ClipEditorDialog({
     setCancellingEdit(false);
     setError(null);
   }, [clip, open, initialTab, captionPresets]);
+
+  // Check if full original source video is already cached locally for instant range clipping
+  useEffect(() => {
+    if (!clip || !open) return;
+    let cancelled = false;
+    setSourceLoading(false);
+    fetch(`/api/jobs/${encodeURIComponent(clip.video_slug)}/source-status`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        const dur = Math.max(1, Number(data.duration || videoDuration || clip.end_seconds || 60));
+        setSourceAvailable(Boolean(data.available));
+        setSourceUrl(data.source_url || null);
+        setSourceDuration(dur);
+        setSourceRangeIn(0);
+        setSourceRangeOut(Number(Math.min(dur, 12).toFixed(1)));
+        setSourceRangeLabel("");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [clip, open, videoDuration]);
 
   // Load Whisper words for live CapCut caption track + live video overlay
   useEffect(() => {
@@ -668,6 +701,60 @@ export function ClipEditorDialog({
     }
   }
 
+  async function handlePrepareFullSource() {
+    if (!clip) return;
+    setSourceLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/jobs/${encodeURIComponent(clip.video_slug)}/source-video/prepare`,
+        { method: "POST" }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Could not load full video (${res.status})`);
+      }
+      const data = await res.json();
+      const dur = Math.max(1, Number(data.duration || videoDuration || 60));
+      setSourceAvailable(true);
+      setSourceUrl(data.source_url);
+      setSourceDuration(dur);
+      setSourceRangeIn(0);
+      setSourceRangeOut(Number(Math.min(dur, 15).toFixed(1)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load full source video.");
+    } finally {
+      setSourceLoading(false);
+    }
+  }
+
+  function handleInsertSourceRange(position: "before" | "after") {
+    if (!clip || !sourceUrl) return;
+    const dur = Math.max(1, sourceDuration || videoDuration || 60);
+    const inS = Math.max(0, Math.min(dur - 0.5, Number(sourceRangeIn.toFixed(2))));
+    const outS = Math.max(inS + 0.5, Math.min(dur, Number(sourceRangeOut.toFixed(2))));
+    const customLbl = sourceRangeLabel.trim();
+    const defaultLbl =
+      inS <= 0.2 && outS >= dur - 0.5
+        ? "Full Source Video"
+        : `Full Video (${formatMmss(inS)}–${formatMmss(outS)})`;
+
+    const seg: TimelineSegment = {
+      id: `src_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      kind: "source_range",
+      label: customLbl || defaultLbl,
+      source_video_slug: clip.video_slug,
+      duration: Number(dur.toFixed(2)),
+      trim_start: inS,
+      trim_end: outS,
+      fit_mode: "cover",
+      muted: false,
+      media_url: sourceUrl,
+      thumb_url: `/api/jobs/${encodeURIComponent(clip.video_slug)}/source-frame?t=${inS.toFixed(1)}&thumb_w=180`,
+    };
+    insertSegmentAt(seg, position);
+  }
+
   function handleInsertLibraryClip(libClip: RenderedClip, position: "before" | "after") {
     const dur = Math.max(0.5, Number((libClip.end_seconds - libClip.start_seconds).toFixed(2)));
     const seg: TimelineSegment = {
@@ -678,7 +765,7 @@ export function ClipEditorDialog({
       source_clip_index: libClip.index,
       duration: dur,
       trim_start: 0,
-      trim_end: Math.min(dur, 8),
+      trim_end: dur,
       fit_mode: "cover",
       muted: false,
       media_url: libClip.raw_video_url || libClip.media_url,
@@ -1005,39 +1092,291 @@ export function ClipEditorDialog({
             2. UPPER 3-PANE CAPCUT WORKSPACE (Media Bin | Live Monitor | Inspector)
            ============================================================ */}
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[264px_1fr_340px] overflow-hidden">
-          {/* LEFT PANE: Media & Insert Clip Bin */}
+          {/* LEFT PANE: Media, Full Video Clipper & Insert Bin */}
           <aside className="hidden lg:flex flex-col border-r border-border bg-card/55 min-h-0 overflow-hidden">
-            <div className="p-3 border-b border-border shrink-0">
-              <div className="surface-tray rounded-xl p-1 grid grid-cols-2 gap-1">
+            <div className="p-2.5 border-b border-border shrink-0">
+              <div className="surface-tray rounded-xl p-1 grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => setLeftBinTab("source")}
+                  className={`rounded-lg py-1.5 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 cursor-pointer transition-all ${
+                    leftBinTab === "source"
+                      ? "bg-primary text-primary-foreground shadow-[0_1px_2px_rgba(0,0,0,0.2)]"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  <Film className="h-3 w-3 shrink-0" />
+                  <span>Full Vid</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setLeftBinTab("insert")}
-                  className={`rounded-lg py-1.5 text-[11.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                  className={`rounded-lg py-1.5 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 cursor-pointer transition-all ${
                     leftBinTab === "insert"
                       ? "bg-primary text-primary-foreground shadow-[0_1px_2px_rgba(0,0,0,0.2)]"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  <Upload className="h-3.5 w-3.5" />
-                  Insert Clip
+                  <Upload className="h-3 w-3 shrink-0" />
+                  <span>Upload</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setLeftBinTab("library")}
-                  className={`rounded-lg py-1.5 text-[11.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                  className={`rounded-lg py-1.5 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 cursor-pointer transition-all ${
                     leftBinTab === "library"
                       ? "bg-primary text-primary-foreground shadow-[0_1px_2px_rgba(0,0,0,0.2)]"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  Library ({libraryClips.length})
+                  <FolderPlus className="h-3 w-3 shrink-0" />
+                  <span>Library</span>
                 </button>
               </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
-              {leftBinTab === "insert" ? (
+              {leftBinTab === "source" ? (
+                /* FULL ORIGINAL VIDEO CLIPPER TAB (ZERO RE-RENDER!) */
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
+                      Clip From Full Video
+                    </span>
+                    <Badge variant="outline" className="text-[9.5px] px-1.5 py-0 font-semibold">
+                      PRO
+                    </Badge>
+                  </div>
+
+                  {!sourceAvailable || !sourceUrl ? (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2.5 text-center">
+                      <div className="h-9 w-9 mx-auto rounded-xl bg-card border border-border flex items-center justify-center">
+                        <Film className="h-4 w-4 text-foreground/75" />
+                      </div>
+                      <div className="space-y-1">
+                        <p className="text-xs font-semibold text-foreground">
+                          Load Original Full Video
+                        </p>
+                        <p className="text-[10.5px] text-muted-foreground leading-relaxed">
+                          Cache the full source video once to scrub and insert any moment before or after this clip with zero re-rendering.
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="w-full h-8 text-xs rounded-xl"
+                        onClick={handlePrepareFullSource}
+                        disabled={sourceLoading || saving}
+                      >
+                        {sourceLoading ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Loading Full Video...
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-3.5 w-3.5" />
+                            Load Full Video
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {/* Playable Full Video Mini Scrubbing Player */}
+                      <div className="rounded-xl overflow-hidden bg-[#181715] border border-border aspect-video">
+                        <video
+                          ref={sourcePickerVideoRef}
+                          src={sourceUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          onLoadedMetadata={(e) => {
+                            const d = e.currentTarget.duration;
+                            if (d && Number.isFinite(d) && d > 1) {
+                              setSourceDuration(Number(d.toFixed(2)));
+                            }
+                          }}
+                          className="h-full w-full object-contain"
+                        />
+                      </div>
+
+                      {/* Quick Set In / Set Out / Full Video Buttons */}
+                      <div className="grid grid-cols-3 gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-1.5 text-[10px] rounded-lg"
+                          onClick={() => {
+                            const t = sourcePickerVideoRef.current?.currentTime ?? 0;
+                            const clamped = Math.max(0, Math.min(sourceDuration - 0.5, Number(t.toFixed(1))));
+                            setSourceRangeIn(clamped);
+                            if (sourceRangeOut <= clamped + 0.5) {
+                              setSourceRangeOut(Number(Math.min(sourceDuration, clamped + 10).toFixed(1)));
+                            }
+                          }}
+                        >
+                          Set In
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-1.5 text-[10px] rounded-lg"
+                          onClick={() => {
+                            const t = sourcePickerVideoRef.current?.currentTime ?? sourceDuration;
+                            const clamped = Math.max(sourceRangeIn + 0.5, Math.min(sourceDuration, Number(t.toFixed(1))));
+                            setSourceRangeOut(clamped);
+                          }}
+                        >
+                          Set Out
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          className="h-7 px-1.5 text-[10px] rounded-lg"
+                          onClick={() => {
+                            setSourceRangeIn(0);
+                            setSourceRangeOut(Number(sourceDuration.toFixed(1)));
+                          }}
+                          title="Select the entire full source video"
+                        >
+                          Full ({formatMmss(sourceDuration)})
+                        </Button>
+                      </div>
+
+                      {/* Range Scrubber + Numeric In/Out */}
+                      <div className="surface-tray rounded-xl p-2.5 space-y-2">
+                        <div className="flex items-center justify-between text-[10.5px]">
+                          <span className="font-medium text-foreground">Selected Part</span>
+                          <span className="font-mono tabular-nums text-muted-foreground">
+                            {formatMmss(sourceRangeIn)}–{formatMmss(sourceRangeOut)} ({Math.max(0, sourceRangeOut - sourceRangeIn).toFixed(1)}s)
+                          </span>
+                        </div>
+                        <Slider
+                          min={0}
+                          max={Math.max(1, Number(sourceDuration.toFixed(1)))}
+                          step={0.5}
+                          minStepsBetweenThumbs={1}
+                          value={[sourceRangeIn, Math.min(sourceRangeOut, sourceDuration)]}
+                          onValueChange={(vals) => {
+                            if (vals.length === 2) {
+                              setSourceRangeIn(vals[0]);
+                              setSourceRangeOut(vals[1]);
+                            }
+                          }}
+                        />
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={Math.max(0, sourceRangeOut - 0.5)}
+                            step={0.5}
+                            value={sourceRangeIn}
+                            onChange={(e) => setSourceRangeIn(Math.max(0, Number(e.target.value) || 0))}
+                            className="h-7 text-[10.5px] tabular-nums px-2"
+                            aria-label="Full video start seconds"
+                          />
+                          <Input
+                            type="number"
+                            min={sourceRangeIn + 0.5}
+                            max={sourceDuration}
+                            step={0.5}
+                            value={sourceRangeOut}
+                            onChange={(e) =>
+                              setSourceRangeOut(
+                                Math.max(sourceRangeIn + 0.5, Math.min(sourceDuration, Number(e.target.value) || sourceRangeIn + 1))
+                              )
+                            }
+                            className="h-7 text-[10.5px] tabular-nums px-2"
+                            aria-label="Full video end seconds"
+                          />
+                        </div>
+                      </div>
+
+                      <Input
+                        value={sourceRangeLabel}
+                        onChange={(e) => setSourceRangeLabel(e.target.value)}
+                        placeholder="Optional label (e.g. Exhaust Rev)"
+                        className="h-8 text-[11px]"
+                      />
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          className="h-8 text-[11px] rounded-xl"
+                          onClick={() => handleInsertSourceRange("before")}
+                          disabled={saving}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Before
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          className="h-8 text-[11px] rounded-xl"
+                          onClick={() => handleInsertSourceRange("after")}
+                          disabled={saving}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          After
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  <Separator />
+
+                  {/* Current Timeline Sequence Order */}
+                  <div className="space-y-1.5">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
+                      Clip Sequence ({segments.length})
+                    </span>
+                    {spans.map((sp) => {
+                      const isSel = sp.segment.id === selectedSegId;
+                      return (
+                        <div
+                          key={sp.segment.id}
+                          onClick={() => {
+                            setSelectedSegId(sp.segment.id);
+                            seekToPlayhead(sp.timelineStart + 0.02);
+                          }}
+                          className={`rounded-xl p-2 border transition-all cursor-pointer flex items-center gap-2 ${
+                            isSel
+                              ? "bg-primary/10 border-primary/50"
+                              : "bg-card/75 border-border hover:bg-card"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1">
+                              <span
+                                className={`text-[9px] font-semibold uppercase px-1.5 rounded ${
+                                  sp.role === "main"
+                                    ? "bg-primary text-primary-foreground"
+                                    : "bg-secondary text-foreground/80"
+                                }`}
+                              >
+                                {sp.role}
+                              </span>
+                              <span className="text-[10px] text-muted-foreground tabular-nums ml-auto">
+                                {sp.effectiveDuration.toFixed(1)}s
+                              </span>
+                            </div>
+                            <p className="text-[11px] font-medium text-foreground truncate mt-0.5">
+                              {sp.segment.label}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : leftBinTab === "insert" ? (
                 <>
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
@@ -1715,9 +2054,41 @@ export function ClipEditorDialog({
                       }
                     }}
                   />
-                  <div className="flex justify-between text-[10.5px] font-mono text-muted-foreground tabular-nums">
-                    <span>In: {(selectedSegment.trim_start ?? 0).toFixed(1)}s</span>
-                    <span>Out: {(selectedSegment.trim_end ?? selectedSegment.duration).toFixed(1)}s</span>
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">In (seconds)</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={Math.max(0, (selectedSegment.trim_end ?? selectedSegment.duration) - 0.2)}
+                        step={0.5}
+                        value={Number((selectedSegment.trim_start ?? 0).toFixed(1))}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          const maxIn = Math.max(0, (selectedSegment.trim_end ?? selectedSegment.duration) - 0.2);
+                          updateSelectedSegment({ trim_start: Number(Math.min(v, maxIn).toFixed(2)) });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[10px]">Out (seconds)</Label>
+                      <Input
+                        type="number"
+                        min={(selectedSegment.trim_start ?? 0) + 0.2}
+                        max={selectedSegment.duration}
+                        step={0.5}
+                        value={Number((selectedSegment.trim_end ?? selectedSegment.duration).toFixed(1))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) || selectedSegment.duration;
+                          const minOut = (selectedSegment.trim_start ?? 0) + 0.2;
+                          updateSelectedSegment({
+                            trim_end: Number(Math.max(minOut, Math.min(selectedSegment.duration, v)).toFixed(2)),
+                          });
+                        }}
+                        className="h-7 text-[11px] tabular-nums"
+                      />
+                    </div>
                   </div>
                 </div>
 

@@ -58,7 +58,7 @@ export interface WordCue {
 
 export interface TimelineSegment {
   id: string;
-  kind: "main" | "attachment" | "library_clip";
+  kind: "main" | "attachment" | "library_clip" | "source_range";
   label: string;
   source_filename?: string | null;
   source_video_slug?: string | null;

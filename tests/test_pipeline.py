@@ -1596,6 +1596,162 @@ def test_fastapi_timeline_insert_before_after_instant_save_and_stitched_export(
     assert free_up.status_code == 403
 
 
+def test_fastapi_full_source_video_range_insert_instant_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify clipping any range from the full original source video saves instantly (zero re-render) and bakes on export."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "full_src_demo_555"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    src_cache = fake_temp / "_source_cache" / "full_src_demo_555"
+    ws_dir.mkdir(parents=True)
+    src_cache.mkdir(parents=True)
+
+    full_source_mp4 = src_cache / "source_video.mp4"
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_main.mp4"
+
+    # Create a 6s full source video with audio
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(full_source_mp4),
+        ],
+        check=True,
+    )
+    # Main 3s raw clip
+    renderer.cut_raw_clip(full_source_mp4, raw_clip, 0.0, 3.0)
+    out_mp4.write_bytes(raw_clip.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Exhaust", "start": 0.2, "end": 0.9}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Full Source Ferrari Test",
+        "video_url": "https://www.youtube.com/watch?v=555",
+        "video_duration": 6.0,
+        "caption_preset": config.DEFAULT_CAPTION_PRESET,
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Main Clip",
+                "hook_text": "Ferrari Cold Start",
+                "start_seconds": 0.0,
+                "end_seconds": 3.0,
+                "virality_score": 9,
+                "reason": "Awesome sound.",
+                "file_path": str(out_mp4),
+                "word_count": 1,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Source status reports cached full video ready immediately
+    st = client.get("/api/jobs/full_src_demo_555/source-status")
+    assert st.status_code == 200
+    assert st.json()["available"] is True
+    assert st.json()["source_url"] == "/api/jobs/full_src_demo_555/source-video"
+
+    # 2. Source video & source frame stream cleanly
+    v_resp = client.get("/api/jobs/full_src_demo_555/source-video")
+    assert v_resp.status_code == 200
+    assert v_resp.headers["content-type"].startswith("video/mp4")
+
+    f_resp = client.get("/api/jobs/full_src_demo_555/source-frame?t=3.5&thumb_w=180")
+    assert f_resp.status_code == 200
+    assert f_resp.headers["content-type"].startswith("image/jpeg")
+
+    # 3. Insert [3.5s -> 5.5s] from full source video AFTER Main Clip -> INSTANT ZERO-RENDER SAVE!
+    patch_resp = client.patch(
+        "/api/clips/full_src_demo_555/1",
+        json={
+            "clip_title": "Main Clip",
+            "reason": "Awesome sound.",
+            "start_seconds": 0.0,
+            "end_seconds": 3.0,
+            "layout_mode": "fill",
+            "timeline_segments": [
+                {
+                    "id": "main",
+                    "kind": "main",
+                    "label": "Main Clip",
+                    "duration": 3.0,
+                    "trim_start": 0.0,
+                    "trim_end": 3.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                },
+                {
+                    "id": "src_outro_1",
+                    "kind": "source_range",
+                    "label": "Cold Start Outro",
+                    "source_video_slug": "full_src_demo_555",
+                    "duration": 6.0,
+                    "trim_start": 3.5,
+                    "trim_end": 5.5,
+                    "fit_mode": "contain",
+                    "muted": False,
+                },
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert pbody["clip"]["inserted_clip_count"] == 1
+    assert 4.8 <= pbody["clip"]["total_timeline_duration"] <= 5.2
+
+    # 4. Export MP4 stitches Main (3s) + Full Source [3.5s->5.5s] (2s) -> ~5s 1080x1920 MP4!
+    exp_resp = client.post("/api/clips/full_src_demo_555/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    stitched = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert stitched.width == 1080 and stitched.height == 1920
+    assert 4.5 <= stitched.duration <= 5.5
+
+
+
 
 
 
