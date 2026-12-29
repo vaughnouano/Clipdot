@@ -206,11 +206,22 @@ def _sanitize_clips(
     clips: list[ViralClip],
     video_duration: float,
     clip_count: int,
-    max_duration: int,
+    min_duration: int = DEFAULT_MIN_DURATION,
+    max_duration: int = DEFAULT_MAX_DURATION,
+    transcript_segments: list[TranscriptSegment] | None = None,
 ) -> list[ViralClip]:
-    """Clamp timestamps to valid video bounds and drop degenerate or duplicate clips."""
+    """
+    Clamp timestamps to valid video bounds, strictly enforce [min_duration, max_duration]
+    (snapping expanded/trimmed edges onto clean transcript boundaries when available),
+    and drop degenerate or duplicate clips.
+    """
     valid: list[ViralClip] = []
     seen_ranges: list[tuple[float, float]] = []
+
+    eff_max = float(max_duration)
+    if video_duration > 0:
+        eff_max = min(eff_max, video_duration)
+    eff_min = min(float(min_duration), eff_max)
 
     for clip in clips:
         start = max(0.0, float(clip.start_seconds))
@@ -224,17 +235,61 @@ def _sanitize_clips(
         if end <= start + 3.0:
             continue
 
-        # Cap runaway clip length softly if Gemini overshot drastically
-        hard_max = max(float(max_duration) * 1.5, 90.0)
-        if end - start > hard_max:
-            end = start + float(max_duration)
+        # 1. Strictly enforce minimum duration (fixes small LLMs picking single 15-20s blocks)
+        if end - start < eff_min:
+            min_target_end = start + eff_min
+            max_target_end = start + eff_max
+            if video_duration > 0:
+                max_target_end = min(max_target_end, video_duration)
 
-        # Skip near-identical overlapping selections (>75% overlap with an already kept clip)
+            snapped_end: float | None = None
+            if transcript_segments:
+                candidates = [
+                    s.end_seconds
+                    for s in transcript_segments
+                    if min_target_end <= s.end_seconds <= max_target_end
+                ]
+                if candidates:
+                    snapped_end = min(candidates)
+
+            if snapped_end is not None:
+                end = snapped_end
+            else:
+                end = min_target_end
+                if video_duration > 0 and end > video_duration:
+                    end = video_duration
+                    start = max(0.0, end - eff_min)
+
+        # 2. Strictly enforce maximum duration (never allow runaway clips past max_duration)
+        if end - start > eff_max:
+            min_target_end = start + eff_min
+            max_target_end = start + eff_max
+            if video_duration > 0:
+                max_target_end = min(max_target_end, video_duration)
+
+            snapped_end = None
+            if transcript_segments:
+                candidates = [
+                    s.end_seconds
+                    for s in transcript_segments
+                    if min_target_end <= s.end_seconds <= max_target_end
+                ]
+                if candidates:
+                    snapped_end = max(candidates)
+
+            end = snapped_end if snapped_end is not None else max_target_end
+
+        if video_duration > 0:
+            end = min(end, video_duration)
+        if end <= start + 3.0:
+            continue
+
+        # Skip near-identical overlapping selections (>65% overlap with an already kept clip)
         is_duplicate = False
         for prev_start, prev_end in seen_ranges:
             overlap = max(0.0, min(end, prev_end) - max(start, prev_start))
             shorter = min(end - start, prev_end - prev_start)
-            if shorter > 0 and (overlap / shorter) > 0.75:
+            if shorter > 0 and (overlap / shorter) > 0.65:
                 is_duplicate = True
                 break
         if is_duplicate:
@@ -280,6 +335,7 @@ def find_viral_clips(
     max_duration: int = DEFAULT_MAX_DURATION,
     prompt_preset: str = DEFAULT_PROMPT_PRESET,
     custom_prompt: str = "",
+    transcript_segments: list[TranscriptSegment] | None = None,
     max_retries: int = 2,
     base_backoff_seconds: float = 4.0,
     fallback_models: tuple[str, ...] | None = None,
@@ -358,7 +414,9 @@ def find_viral_clips(
                     clips=parsed.clips,
                     video_duration=duration_seconds,
                     clip_count=clip_count,
+                    min_duration=min_duration,
                     max_duration=max_duration,
+                    transcript_segments=transcript_segments,
                 )
                 if not sanitized:
                     raise RuntimeError("Gemini returned clips with invalid timestamps outside video duration.")
@@ -466,6 +524,7 @@ def find_viral_clips_ollama(
     max_duration: int = DEFAULT_MAX_DURATION,
     prompt_preset: str = DEFAULT_PROMPT_PRESET,
     custom_prompt: str = "",
+    transcript_segments: list[TranscriptSegment] | None = None,
     status_callback: Callable[[str], None] | None = None,
     usage_callback: Callable[[GeminiUsageMetadata], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -594,7 +653,9 @@ def find_viral_clips_ollama(
         clips=parsed.clips,
         video_duration=duration_seconds,
         clip_count=clip_count,
+        min_duration=min_duration,
         max_duration=max_duration,
+        transcript_segments=transcript_segments,
     )
     if not sanitized:
         raise RuntimeError(
@@ -847,5 +908,7 @@ def find_viral_clips_offline(
         clips=selected,
         video_duration=total_dur,
         clip_count=clip_count,
+        min_duration=min_duration,
         max_duration=max_duration,
+        transcript_segments=transcript_segments,
     )

@@ -1038,6 +1038,46 @@ def test_entitlements_gate_pro_custom_prompts_on_free_tier(monkeypatch: pytest.M
     assert "Pro" in resp.json()["detail"]
 
 
+def test_sanitize_clips_strictly_enforces_min_and_max_duration() -> None:
+    """Small LLMs often return 16s single-block clips or 75s runaways; Python must enforce [min, max]."""
+    segments = [
+        downloader.TranscriptSegment(0.0, 20.0, "Intro block."),
+        downloader.TranscriptSegment(20.0, 32.0, "Second block completes the thought."),
+        downloader.TranscriptSegment(100.0, 116.0, "Short block."),
+        downloader.TranscriptSegment(116.0, 129.0, "Follow-up payoff block."),
+        downloader.TranscriptSegment(200.0, 234.0, "Longer section."),
+        downloader.TranscriptSegment(234.0, 280.0, "Too long continuation."),
+    ]
+    raw_clips = [
+        viral_finder.ViralClip(
+            clip_title="Too Short 1", start_seconds=0.0, end_seconds=16.0, virality_score=9, reason="Short clip."
+        ),
+        viral_finder.ViralClip(
+            clip_title="Too Short 2", start_seconds=100.0, end_seconds=116.0, virality_score=8, reason="Another 16s clip."
+        ),
+        viral_finder.ViralClip(
+            clip_title="Too Long", start_seconds=200.0, end_seconds=275.0, virality_score=7, reason="Overshot 40s max."
+        ),
+    ]
+    sanitized = viral_finder._sanitize_clips(
+        clips=raw_clips,
+        video_duration=300.0,
+        clip_count=3,
+        min_duration=25,
+        max_duration=40,
+        transcript_segments=segments,
+    )
+    assert len(sanitized) == 3
+    for c in sanitized:
+        dur = c.end_seconds - c.start_seconds
+        assert 25.0 <= dur <= 40.0, f"{c.clip_title} had duration {dur}s outside [25, 40]"
+    # Verify speech boundary snapping worked cleanly
+    assert sanitized[0].end_seconds == 32.0
+    assert sanitized[1].end_seconds == 129.0
+    assert sanitized[2].end_seconds == 234.0
+
+
+
 
 
 
