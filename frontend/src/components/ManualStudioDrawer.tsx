@@ -260,11 +260,9 @@ export function ManualStudioDrawer({
             onClick={() => !disabled && onOpenChange(true)}
             aria-label="Open Manual Studio"
             title="Manual Studio — edit local videos directly"
-            className="relative h-14 w-14 rounded-full bg-card/95 backdrop-blur-md border border-border/90 text-foreground flex items-center justify-center cursor-pointer transition-all duration-200 ease-out shadow-[0_8px_22px_-4px_rgba(0,0,0,0.24),0_2px_6px_-1px_rgba(0,0,0,0.14),inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[0_10px_26px_-4px_rgba(0,0,0,0.72),0_2px_8px_-1px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.12)] hover:-translate-y-0.5 hover:border-foreground/35 active:translate-y-0 active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
+            className="shift-knob-3d h-14 w-14 rounded-full text-foreground flex items-center justify-center cursor-pointer transition-all duration-200 ease-out disabled:opacity-40 disabled:pointer-events-none"
           >
-            {/* Subtle concentric machined shift-knob inner ring */}
-            <span className="pointer-events-none absolute inset-1.5 rounded-full border border-dashed border-foreground/15 group-hover:border-foreground/30 transition-colors" />
-            <ShiftKnobIcon className="h-7 w-7 transition-transform duration-200 group-hover:scale-105" />
+            <ShiftKnobIcon className="relative z-10 h-7 w-7 transition-transform duration-200 group-hover:scale-105 drop-shadow-[0_1px_1px_rgba(255,255,255,0.55)] dark:drop-shadow-[0_1.5px_2px_rgba(0,0,0,0.85)]" />
           </button>
         </div>
       )}
