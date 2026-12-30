@@ -2,11 +2,14 @@ import type { CSSProperties } from "react";
 import type {
   AudioTrackItem,
   CaptionPresetInfo,
+  CaptionStyleOverride,
   CaptionTrackItem,
   HookStyle,
   HookTrackItem,
+  OverlayKeyframe,
   ShapeKeyframe,
   ShapeTrackItem,
+  TextCase,
   TimelineSegment,
   WordCue,
 } from "@/types";
@@ -315,11 +318,17 @@ export function realignCaptionsForSegmentChange(
       };
     });
 
+    const nextKeyframes = c.keyframes?.map((kf) => ({
+      ...kf,
+      t: Number(Math.max(clampedS, Math.min(clampedE, kf.t + delta)).toFixed(3)),
+    }));
+
     out.push({
       ...c,
       start_seconds: clampedS,
       end_seconds: clampedE,
       words: nextWords,
+      keyframes: nextKeyframes,
       segment_id: targetSegId,
     });
   }
@@ -508,6 +517,171 @@ export function upsertShapeKeyframe(item: ShapeTrackItem, kf: ShapeKeyframe): Sh
     height: cleanKf.height,
     keyframes: next,
   };
+}
+
+/**
+ * Interpolate a Hook Banner or Caption Block's `(x, y, scale)` at `timelineTime`
+ * matching `src/tracker.py::interpolate_overlay_at_time` 1:1.
+ */
+export function interpolateOverlayAtTime(
+  startSeconds: number,
+  endSeconds: number,
+  defaultX: number,
+  defaultY: number,
+  defaultScale: number,
+  keyframes: OverlayKeyframe[] | undefined,
+  timelineTime: number
+): { x: number; y: number; scale: number } | null {
+  if (timelineTime < startSeconds - 0.02 || timelineTime > endSeconds + 0.12) {
+    return null;
+  }
+  const kfs = keyframes;
+  if (!kfs || kfs.length === 0) {
+    return { x: defaultX, y: defaultY, scale: defaultScale };
+  }
+  if (kfs.length === 1 || timelineTime <= kfs[0].t) {
+    const k = kfs[0];
+    return { x: k.x, y: k.y, scale: k.scale };
+  }
+  const last = kfs[kfs.length - 1];
+  if (timelineTime >= last.t) {
+    return { x: last.x, y: last.y, scale: last.scale };
+  }
+  let lo = 0;
+  let hi = kfs.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (kfs[mid].t <= timelineTime) lo = mid;
+    else hi = mid;
+  }
+  const a = kfs[lo];
+  const b = kfs[hi];
+  const u = Math.max(0, Math.min(1, (timelineTime - a.t) / Math.max(1e-6, b.t - a.t)));
+  return {
+    x: a.x + (b.x - a.x) * u,
+    y: a.y + (b.y - a.y) * u,
+    scale: a.scale + (b.scale - a.scale) * u,
+  };
+}
+
+export function upsertOverlayKeyframe(
+  keyframes: OverlayKeyframe[] | undefined,
+  kf: OverlayKeyframe
+): OverlayKeyframe[] {
+  const cleanKf: OverlayKeyframe = {
+    t: Number(Math.max(0, kf.t).toFixed(3)),
+    x: Number(Math.max(0.04, Math.min(0.96, kf.x)).toFixed(4)),
+    y: Number(Math.max(0.04, Math.min(0.96, kf.y)).toFixed(4)),
+    scale: Number(Math.max(0.5, Math.min(2.0, kf.scale)).toFixed(3)),
+  };
+  const next = (keyframes || []).filter((k) => Math.abs(k.t - cleanKf.t) > 0.06);
+  next.push(cleanKf);
+  next.sort((a, b) => a.t - b.t);
+  return next;
+}
+
+export interface ResolvedCaptionStyle {
+  font_name: string;
+  primary_color_hex: string;
+  highlight_color_hex: string;
+  outline_color_hex: string;
+  shadow_color_hex: string;
+  outline_width: number;
+  shadow_depth: number;
+  bold: boolean;
+  italic: boolean;
+  text_case: TextCase;
+  active_word_highlight: boolean;
+  box_enabled: boolean;
+  box_color_hex: string;
+  box_opacity: number;
+  box_radius: number;
+  letter_spacing: number;
+  position_x: number;
+}
+
+export function resolveEffectiveCaptionStyle(
+  preset: CaptionPresetInfo,
+  override?: CaptionStyleOverride | null
+): ResolvedCaptionStyle {
+  const ov = override || {};
+  const fallbackCase: TextCase = preset.text_case ?? (preset.uppercase ? "upper" : "normal");
+  return {
+    font_name: ov.font_name ?? preset.font_name ?? "Arial Black",
+    primary_color_hex: ov.primary_color_hex ?? preset.primary_color_hex ?? "#FFFFFF",
+    highlight_color_hex: ov.highlight_color_hex ?? preset.highlight_color_hex ?? "#FFFF00",
+    outline_color_hex: ov.outline_color_hex ?? preset.outline_color_hex ?? "#000000",
+    shadow_color_hex: ov.shadow_color_hex ?? preset.shadow_color_hex ?? "#000000",
+    outline_width: ov.outline_width ?? preset.outline_width ?? 7,
+    shadow_depth: ov.shadow_depth ?? preset.shadow_depth ?? 3,
+    bold: ov.bold ?? preset.bold ?? true,
+    italic: ov.italic ?? preset.italic ?? false,
+    text_case: ov.text_case ?? fallbackCase,
+    active_word_highlight: ov.active_word_highlight ?? preset.active_word_highlight ?? true,
+    box_enabled: ov.box_enabled ?? preset.box_enabled ?? false,
+    box_color_hex: ov.box_color_hex ?? preset.box_color_hex ?? "#111111",
+    box_opacity: ov.box_opacity ?? preset.box_opacity ?? 0.8,
+    box_radius: ov.box_radius ?? preset.box_radius ?? 18,
+    letter_spacing: ov.letter_spacing ?? preset.letter_spacing ?? 0,
+    position_x: ov.position_x ?? 0.5,
+  };
+}
+
+export function captionFontFamilyCss(fontName: string): string {
+  const fn = (fontName || "Arial Black").toLowerCase();
+  if (fn.includes("impact")) return 'Impact, "Arial Black", sans-serif';
+  if (fn.includes("georgia") || fn.includes("serif")) return 'Georgia, "Times New Roman", serif';
+  if (fn.includes("consolas") || fn.includes("mono") || fn.includes("jetbrains")) {
+    return '"JetBrains Mono", Consolas, monospace';
+  }
+  if (fn.includes("trebuchet")) return '"Trebuchet MS", Inter, sans-serif';
+  if (fn.includes("montserrat")) return '"Montserrat ExtraBold", "Arial Black", Inter, sans-serif';
+  if (fn.includes("arial black")) return '"Arial Black", Inter, sans-serif';
+  return 'Arial, Inter, sans-serif';
+}
+
+export function applyCaptionTextCase(text: string, textCase: TextCase): string {
+  if (textCase === "upper") return text.toUpperCase();
+  if (textCase === "lower") return text.toLowerCase();
+  return text;
+}
+
+export function hexToRgbaCss(hex: string, opacity: number): string {
+  const raw = (hex || "#111111").replace("#", "").trim();
+  const norm = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw.padEnd(6, "0");
+  const r = parseInt(norm.slice(0, 2), 16) || 0;
+  const g = parseInt(norm.slice(2, 4), 16) || 0;
+  const b = parseInt(norm.slice(4, 6), 16) || 0;
+  const a = Math.max(0, Math.min(1, opacity));
+  return `rgba(${r}, ${g}, ${b}, ${a.toFixed(2)})`;
+}
+
+export function buildCaptionTextShadowCss(
+  outlineWidth: number,
+  outlineColor: string,
+  shadowDepth: number,
+  shadowColor: string
+): string {
+  const parts: string[] = [];
+  const ow = Math.max(0, Math.min(3.5, outlineWidth * 0.25));
+  if (ow >= 0.25) {
+    const o = ow.toFixed(2);
+    parts.push(
+      `-${o}px -${o}px 0 ${outlineColor}`,
+      `${o}px -${o}px 0 ${outlineColor}`,
+      `-${o}px ${o}px 0 ${outlineColor}`,
+      `${o}px ${o}px 0 ${outlineColor}`,
+      `0 -${o}px 0 ${outlineColor}`,
+      `0 ${o}px 0 ${outlineColor}`,
+      `-${o}px 0 0 ${outlineColor}`,
+      `${o}px 0 0 ${outlineColor}`
+    );
+  }
+  const sd = Math.max(0, Math.min(10, shadowDepth * 0.9));
+  if (sd >= 0.2) {
+    parts.push(`0 ${sd.toFixed(1)}px ${(sd * 2.1).toFixed(1)}px ${hexToRgbaCss(shadowColor, 0.85)}`);
+  }
+  return parts.length > 0 ? parts.join(", ") : "none";
 }
 
 export const HOOK_STYLE_OPTIONS: { id: HookStyle; label: string; previewClass: string }[] = [

@@ -18,13 +18,19 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  applyCaptionTextCase,
   buildAutoCaptionItemsFromWords,
+  buildCaptionTextShadowCss,
+  captionFontFamilyCss,
   computeTimelineSpans,
   findActiveCaptionItem,
   findActiveHookItems,
   getHookBannerStyle,
   getWidePreviewStyle,
+  hexToRgbaCss,
+  interpolateOverlayAtTime,
   resolveCaptionPreset,
+  resolveEffectiveCaptionStyle,
 } from "@/lib/overlays";
 import type {
   CaptionPresetInfo,
@@ -263,8 +269,6 @@ export function ClipCard({
     [isLivePreview, clip.caption_enabled, effectiveCaptionItems, timelinePlayTime]
   );
 
-  const activeCaptionStyle = resolveCaptionPreset(captionPresets, clip.caption_preset);
-
   const hasCustomCrop =
     mode !== "fill" ||
     Math.abs((clip.crop_zoom ?? 1) - 1) > 0.01 ||
@@ -288,6 +292,13 @@ export function ClipCard({
   const gamePosY = `${Math.round((0.5 + 0.5 * (clip.game_y ?? 0)) * 100)}%`;
   const splitPct = Math.round((clip.split_ratio ?? 0.36) * 100);
   const cardWideStyle = getWidePreviewStyle(clip.crop_zoom ?? 0.58, clip.crop_x ?? 0, clip.crop_y ?? 0);
+  const cardBgMode = clip.bg_mode === "color" ? "color" : "blur";
+  const cardBgColor = clip.bg_color || "#000000";
+  const cardBgBlur = clip.bg_blur ?? 20;
+  const cardEffectiveCaptionStyle = resolveEffectiveCaptionStyle(
+    resolveCaptionPreset(captionPresets, clip.caption_preset),
+    clip.caption_style
+  );
   const cardAudioItems = useMemo(() => clip.audio_items || [], [clip.audio_items]);
 
   // Synchronize external music <audio> elements during live ClipCard playback
@@ -442,16 +453,28 @@ export function ClipCard({
             const insPosX = `${Math.round((0.5 + 0.5 * insX) * 100)}%`;
             const insPosY = `${Math.round((0.5 + 0.5 * insY) * 100)}%`;
             return insUseBlur ? (
-              <div className="relative h-full w-full overflow-hidden bg-[#181715]">
-                <video
-                  key={`aux_card_ins_${currentSeg.id}_${currentSrc}`}
-                  ref={auxVideoRef}
-                  src={currentSrc}
-                  muted
-                  playsInline
-                  preload="metadata"
-                  className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl brightness-75 pointer-events-none"
-                />
+              <div
+                className="relative h-full w-full overflow-hidden bg-[#181715]"
+                style={cardBgMode === "color" ? { backgroundColor: cardBgColor } : undefined}
+              >
+                {cardBgMode === "blur" && (
+                  <video
+                    key={`aux_card_ins_${currentSeg.id}_${currentSrc}`}
+                    ref={auxVideoRef}
+                    src={currentSrc}
+                    muted
+                    playsInline
+                    preload="metadata"
+                    style={{
+                      filter:
+                        cardBgBlur >= 0.5
+                          ? `blur(${cardBgBlur}px) brightness(0.84)`
+                          : "brightness(0.92)",
+                      transform: cardBgBlur >= 0.5 ? "scale(1.18)" : "scale(1)",
+                    }}
+                    className="absolute inset-0 h-full w-full object-cover pointer-events-none"
+                  />
+                )}
                 <video
                   key={`card_ins_${currentSeg.id}_${currentSrc}`}
                   ref={mainVideoRef}
@@ -540,16 +563,28 @@ export function ClipCard({
               </div>
             </div>
           ) : mode === "wide" ? (
-            <div className="relative h-full w-full overflow-hidden bg-[#181715]">
-              <video
-                key={`aux_card_wide_${currentSrc}`}
-                ref={auxVideoRef}
-                src={currentSrc}
-                muted
-                playsInline
-                preload="metadata"
-                className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl brightness-75 pointer-events-none"
-              />
+            <div
+              className="relative h-full w-full overflow-hidden bg-[#181715]"
+              style={cardBgMode === "color" ? { backgroundColor: cardBgColor } : undefined}
+            >
+              {cardBgMode === "blur" && (
+                <video
+                  key={`aux_card_wide_${currentSrc}`}
+                  ref={auxVideoRef}
+                  src={currentSrc}
+                  muted
+                  playsInline
+                  preload="metadata"
+                  style={{
+                    filter:
+                      cardBgBlur >= 0.5
+                        ? `blur(${cardBgBlur}px) brightness(0.84)`
+                        : "brightness(0.92)",
+                    transform: cardBgBlur >= 0.5 ? "scale(1.18)" : "scale(1)",
+                  }}
+                  className="absolute inset-0 h-full w-full object-cover pointer-events-none"
+                />
+              )}
               <video
                 key={`card_wide_${currentSrc}`}
                 ref={mainVideoRef}
@@ -634,59 +669,110 @@ export function ClipCard({
             ) : null
           )}
 
-        {/* LIVE TIMED HOOK BANNERS OVERLAY (instant zero-render preview across ALL stitched clips) */}
+        {/* LIVE TIMED & KEYFRAMED HOOK BANNERS OVERLAY */}
         {isLivePreview &&
           !isUncropped &&
           activeCardHooks.map((hItem) => {
-            const hv = getHookBannerStyle(hItem.style, hItem.scale, 12.5);
+            const pos = interpolateOverlayAtTime(
+              hItem.start_seconds,
+              hItem.end_seconds,
+              hItem.x ?? 0.5,
+              hItem.y,
+              hItem.scale,
+              hItem.keyframes,
+              timelinePlayTime
+            ) ?? { x: hItem.x ?? 0.5, y: hItem.y, scale: hItem.scale };
+            const hv = getHookBannerStyle(hItem.style, pos.scale, 12.5);
             return (
               <div
                 key={hItem.id}
-                style={{ top: `${Math.round(hItem.y * 100)}%` }}
-                className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
+                style={{
+                  left: `${(pos.x * 100).toFixed(2)}%`,
+                  top: `${(pos.y * 100).toFixed(2)}%`,
+                }}
+                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 max-w-[92%] z-20 flex justify-center"
               >
-                <div className={`max-w-[92%] ${hv.className}`} style={hv.inlineStyle}>
+                <div className={hv.className} style={hv.inlineStyle}>
                   {hItem.text.trim()}
                 </div>
               </div>
             );
           })}
 
-        {/* LIVE WORD-BY-WORD SYNCED CAPTIONS OVERLAY (instant zero-render preview across ALL clips) */}
-        {isLivePreview && !isUncropped && clip.caption_enabled && activeCaption && (
-          <div
-            style={{ top: `${Math.round((activeCaption.item.y ?? clip.caption_position_y ?? 0.78) * 100)}%` }}
-            className="pointer-events-none absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center"
-          >
+        {/* LIVE WORD-BY-WORD KEYFRAMED & RICHLY STYLED CAPTIONS OVERLAY */}
+        {isLivePreview && !isUncropped && clip.caption_enabled && activeCaption && (() => {
+          const capPos = interpolateOverlayAtTime(
+            activeCaption.item.start_seconds,
+            activeCaption.item.end_seconds,
+            activeCaption.item.x ?? cardEffectiveCaptionStyle.position_x,
+            activeCaption.item.y ?? clip.caption_position_y ?? 0.78,
+            activeCaption.item.scale ?? clip.caption_scale ?? 1.0,
+            activeCaption.item.keyframes,
+            timelinePlayTime
+          ) ?? {
+            x: activeCaption.item.x ?? cardEffectiveCaptionStyle.position_x,
+            y: activeCaption.item.y ?? clip.caption_position_y ?? 0.78,
+            scale: activeCaption.item.scale ?? clip.caption_scale ?? 1.0,
+          };
+          return (
             <div
-              className="flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-1"
               style={{
-                fontSize: `${Math.round(14.5 * (activeCaption.item.scale ?? clip.caption_scale ?? 1.0) * 10) / 10}px`,
-                textShadow:
-                  "0 2px 6px rgba(0,0,0,0.92), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
+                left: `${(capPos.x * 100).toFixed(2)}%`,
+                top: `${(capPos.y * 100).toFixed(2)}%`,
               }}
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 max-w-[92%] z-20 flex justify-center"
             >
-              {activeCaption.words.map((w, wi) => {
-                const text = activeCaptionStyle.uppercase ? w.word.toUpperCase() : w.word;
-                const isWordActive =
-                  activeCaptionStyle.active_word_highlight && wi === activeCaption.activeWordIndex;
-                return (
-                  <span
-                    key={`${w.start}_${wi}`}
-                    style={{
-                      color: isWordActive
-                        ? activeCaptionStyle.highlight_color_hex
-                        : activeCaptionStyle.primary_color_hex,
-                      transform: isWordActive ? "scale(1.07)" : undefined,
-                    }}
-                  >
-                    {text}
-                  </span>
-                );
-              })}
+              <div
+                className="flex flex-wrap items-center justify-center gap-x-1 gap-y-0.5 text-center leading-tight"
+                style={{
+                  fontFamily: captionFontFamilyCss(cardEffectiveCaptionStyle.font_name),
+                  fontSize: `${Math.round(14.5 * capPos.scale * 10) / 10}px`,
+                  fontWeight: cardEffectiveCaptionStyle.bold ? 900 : 500,
+                  fontStyle: cardEffectiveCaptionStyle.italic ? "italic" : "normal",
+                  letterSpacing: `${(cardEffectiveCaptionStyle.letter_spacing * 0.45).toFixed(2)}px`,
+                  backgroundColor:
+                    cardEffectiveCaptionStyle.box_enabled && cardEffectiveCaptionStyle.box_opacity > 0.01
+                      ? hexToRgbaCss(
+                          cardEffectiveCaptionStyle.box_color_hex,
+                          cardEffectiveCaptionStyle.box_opacity
+                        )
+                      : undefined,
+                  borderRadius: cardEffectiveCaptionStyle.box_enabled
+                    ? `${Math.round(cardEffectiveCaptionStyle.box_radius * 0.45)}px`
+                    : "8px",
+                  padding: cardEffectiveCaptionStyle.box_enabled ? "3px 8px" : "2px 4px",
+                  textShadow: buildCaptionTextShadowCss(
+                    cardEffectiveCaptionStyle.outline_width,
+                    cardEffectiveCaptionStyle.outline_color_hex,
+                    cardEffectiveCaptionStyle.shadow_depth,
+                    cardEffectiveCaptionStyle.shadow_color_hex
+                  ),
+                }}
+              >
+                {activeCaption.words.map((w, wi) => {
+                  const text = applyCaptionTextCase(w.word, cardEffectiveCaptionStyle.text_case);
+                  const isWordActive =
+                    cardEffectiveCaptionStyle.active_word_highlight &&
+                    wi === activeCaption.activeWordIndex;
+                  return (
+                    <span
+                      key={`${w.start}_${wi}`}
+                      style={{
+                        color: isWordActive
+                          ? cardEffectiveCaptionStyle.highlight_color_hex
+                          : cardEffectiveCaptionStyle.primary_color_hex,
+                        transform: isWordActive ? "scale(1.07)" : undefined,
+                        display: "inline-block",
+                      }}
+                    >
+                      {text}
+                    </span>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Floating frosted glass pills over top edge */}
         <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 z-20">

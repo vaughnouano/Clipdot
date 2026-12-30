@@ -296,6 +296,64 @@ def _pane_crop_expr(target_w: int, target_h: int, zoom: float, pan_x: float, pan
     )
 
 
+def _normalize_ffmpeg_hex(hex_color: str) -> str:
+    """Convert `#RRGGBB` into FFmpeg `0xRRGGBB` color literal."""
+    raw = (hex_color or "#000000").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6 or any(ch not in "0123456789abcdefABCDEF" for ch in raw):
+        raw = "000000"
+    return f"0x{raw.upper()}"
+
+
+def _build_bg_backdrop_chain(
+    bg_mode: str = "blur",
+    bg_color: str = "#000000",
+    bg_blur: float = 20.0,
+    for_inserted: bool = False,
+) -> str:
+    """
+    Build the 1080x1920 vertical canvas background chain for zoomed-out / wide clips.
+
+    - `bg_mode == "color"`: solid color canvas matching exact source PTS & frame count.
+    - `bg_mode == "blur"`: blurred background video with adjustable blur strength (`0..40`).
+    """
+    if (bg_mode or "blur").strip().lower() == "color":
+        ff_hex = _normalize_ffmpeg_hex(bg_color)
+        return (
+            f"scale=16:28:flags=fast_bilinear,"
+            f"drawbox=x=0:y=0:w=iw:h=ih:color={ff_hex}@1.0:t=fill,"
+            f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=neighbor,setsar=1"
+        )
+
+    blur_px = max(0.0, min(40.0, float(bg_blur)))
+    if blur_px < 0.5:
+        if for_inserted:
+            return (
+                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=increase,"
+                f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},eq=brightness=-0.04,setsar=1"
+            )
+        return (
+            f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
+            f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.04,setsar=1"
+        )
+
+    sigma = max(0.5, min(16.0, blur_px * 0.28))
+    if for_inserted:
+        return (
+            f"scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
+            f"gblur=sigma={sigma:.2f},scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,"
+            f"eq=brightness=-0.06,setsar=1"
+        )
+    return (
+        f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
+        f"scale=180:320:flags=fast_bilinear,"
+        f"gblur=sigma={sigma:.2f},"
+        f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,"
+        f"eq=brightness=-0.06,setsar=1"
+    )
+
+
 def render_vertical_clip(
     raw_clip_path: Path,
     output_path: Path,
@@ -305,6 +363,9 @@ def render_vertical_clip(
     crop_zoom: float = 1.0,
     crop_x: float = 0.0,
     crop_y: float = 0.0,
+    bg_mode: str = "blur",
+    bg_color: str = "#000000",
+    bg_blur: float = 20.0,
     split_ratio: float = 0.36,
     face_x: float = 0.78,
     face_y: float = -0.75,
@@ -416,13 +477,7 @@ def render_vertical_clip(
             vf_filter = ",".join(vf_parts)
         else:
             fg_crop = _build_wide_fg_crop(zoom, x_factor)
-            bg_chain = (
-                f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
-                f"scale=180:320:flags=fast_bilinear,"
-                f"gblur=sigma=5,"
-                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,"
-                f"eq=brightness=-0.08"
-            )
+            bg_chain = _build_bg_backdrop_chain(bg_mode, bg_color, bg_blur, for_inserted=False)
             overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
             post_chain = f",setsar=1,{inline_ass}" if inline_ass else ",setsar=1"
             filter_complex = (
@@ -624,6 +679,9 @@ def render_clip_thumbnail(
     crop_zoom: float = 1.0,
     crop_x: float = 0.0,
     crop_y: float = 0.0,
+    bg_mode: str = "blur",
+    bg_color: str = "#000000",
+    bg_blur: float = 20.0,
     split_ratio: float = 0.36,
     face_x: float = 0.78,
     face_y: float = -0.75,
@@ -702,13 +760,7 @@ def render_clip_thumbnail(
             vf_filter = ",".join(vf_parts)
         else:
             fg_crop = _build_wide_fg_crop(zoom, x_factor)
-            bg_chain = (
-                f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
-                f"scale=180:320:flags=fast_bilinear,"
-                f"gblur=sigma=5,"
-                f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,"
-                f"eq=brightness=-0.08"
-            )
+            bg_chain = _build_bg_backdrop_chain(bg_mode, bg_color, bg_blur, for_inserted=False)
             overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
             filter_complex = (
                 f"[0:v]split=2[bgsrc][fgsrc];"
@@ -876,6 +928,9 @@ def render_stitched_clip(
     crop_zoom: float = 1.0,
     crop_x: float = 0.0,
     crop_y: float = 0.0,
+    bg_mode: str = "blur",
+    bg_color: str = "#000000",
+    bg_blur: float = 20.0,
     split_ratio: float = 0.36,
     face_x: float = 0.78,
     face_y: float = -0.75,
@@ -968,11 +1023,7 @@ def render_stitched_clip(
                 x_factor = 0.5 + 0.5 * pan_x
                 y_factor = 0.5 + 0.5 * pan_y
                 fg_crop = _build_wide_fg_crop(zoom, x_factor)
-                bg_chain = (
-                    f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',"
-                    f"scale=180:320:flags=fast_bilinear,gblur=sigma=5,"
-                    f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08"
-                )
+                bg_chain = _build_bg_backdrop_chain(bg_mode, bg_color, bg_blur, for_inserted=False)
                 overlay_y = f"max(0,min(H-h,(H-h)*{y_factor:.4f}))"
                 filter_parts.append(
                     f"[{inp_i}:v]split=2[mbg{idx}][mfg{idx}];"
@@ -1002,11 +1053,11 @@ def render_stitched_clip(
             if use_ins_blur:
                 eff_z = FULL_16_9_FIT_ZOOM if ins_zoom >= 0.995 else ins_zoom
                 fg_crop = _build_wide_fg_crop(eff_z, ins_x)
+                ins_bg_chain = _build_bg_backdrop_chain(bg_mode, bg_color, bg_blur, for_inserted=True)
                 overlay_y = f"max(0,min(H-h,(H-h)*{ins_y:.4f}))"
                 filter_parts.append(
                     f"[{inp_i}:v]split=2[ibg{idx}][ifg{idx}];"
-                    f"[ibg{idx}]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
-                    f"gblur=sigma=5,scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.08[ibgo{idx}];"
+                    f"[ibg{idx}]{ins_bg_chain}[ibgo{idx}];"
                     f"[ifg{idx}]{fg_crop}[ifgo{idx}];"
                     f"[ibgo{idx}][ifgo{idx}]overlay=(W-w)/2:'{overlay_y}',fps=30,format=yuv420p,setsar=1,settb=1/30,setpts=PTS-STARTPTS[{v_out}]"
                 )

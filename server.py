@@ -30,9 +30,13 @@ from src.config import (
     AI_PROVIDERS,
     BASE_DIR,
     BUNDLE_DIR,
+    CAPTION_FONT_OPTIONS,
     CAPTION_PRESETS,
     COOKIES_FILE,
     DEFAULT_AI_PROVIDER,
+    DEFAULT_BG_BLUR,
+    DEFAULT_BG_COLOR,
+    DEFAULT_BG_MODE,
     DEFAULT_CAPTION_POSITION_Y,
     DEFAULT_CAPTION_PRESET,
     DEFAULT_CAPTION_SCALE,
@@ -95,11 +99,18 @@ from src.subtitles import (
     TimedCaptionBlock,
     TimedHookBanner,
     generate_ass_file,
+    group_words_into_chunks,
     remap_words_for_timeline,
 )
 from src.tracker import (
+    CaptionOverlaySpec,
+    CaptionRenderStyle,
+    CaptionWordCueSpec,
+    HookOverlaySpec,
+    OverlayKeyframe,
     ShapeKeyframe,
     ShapeTrackSpec,
+    render_overlays_video,
     render_shapes_overlay_video,
     track_region_in_video,
 )
@@ -578,6 +589,9 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "crop_zoom": float(clip.get("crop_zoom", 1.0)),
         "crop_x": float(clip.get("crop_x", 0.0)),
         "crop_y": float(clip.get("crop_y", 0.0)),
+        "bg_mode": str(clip.get("bg_mode") or DEFAULT_BG_MODE),
+        "bg_color": str(clip.get("bg_color") or DEFAULT_BG_COLOR),
+        "bg_blur": float(clip.get("bg_blur", DEFAULT_BG_BLUR)),
         "split_ratio": float(clip.get("split_ratio", 0.36)),
         "face_x": float(clip.get("face_x", 0.78)),
         "face_y": float(clip.get("face_y", -0.75)),
@@ -594,6 +608,7 @@ def _enrich_clip_dict(clip: dict[str, Any], folder_name: str) -> dict[str, Any]:
         "caption_preset": str(clip.get("caption_preset") or DEFAULT_CAPTION_PRESET),
         "caption_position_y": float(clip.get("caption_position_y", DEFAULT_CAPTION_POSITION_Y)),
         "caption_scale": float(clip.get("caption_scale", DEFAULT_CAPTION_SCALE)),
+        "caption_style": clip.get("caption_style"),
         "thumbnail_url": (
             f"/api/thumbnail/{quote(folder_name)}/{quote(thumb_name)}?v={thumb_mtime}"
             if thumb_name
@@ -815,14 +830,43 @@ class TimelineSegmentPayload(BaseModel):
     gap_before: float = Field(default=0.0, ge=0.0, le=300.0)
 
 
+class OverlayKeyframePayload(BaseModel):
+    t: float = Field(..., ge=0.0)
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    scale: float = Field(default=1.0, ge=0.5, le=2.0)
+
+
+class CaptionStyleOverridePayload(BaseModel):
+    font_name: str | None = Field(default=None, max_length=64)
+    primary_color_hex: str | None = Field(default=None, max_length=16)
+    highlight_color_hex: str | None = Field(default=None, max_length=16)
+    outline_color_hex: str | None = Field(default=None, max_length=16)
+    shadow_color_hex: str | None = Field(default=None, max_length=16)
+    outline_width: float | None = Field(default=None, ge=0.0, le=14.0)
+    shadow_depth: float | None = Field(default=None, ge=0.0, le=10.0)
+    bold: bool | None = None
+    italic: bool | None = None
+    text_case: Literal["upper", "normal", "lower"] | None = None
+    active_word_highlight: bool | None = None
+    box_enabled: bool | None = None
+    box_color_hex: str | None = Field(default=None, max_length=16)
+    box_opacity: float | None = Field(default=None, ge=0.0, le=1.0)
+    box_radius: int | None = Field(default=None, ge=0, le=48)
+    letter_spacing: float | None = Field(default=None, ge=-2.0, le=10.0)
+    position_x: float | None = Field(default=None, ge=0.08, le=0.92)
+
+
 class HookTrackItemPayload(BaseModel):
     id: str = Field(..., min_length=1, max_length=64)
     text: str = Field(default="", max_length=160)
     start_seconds: float = Field(default=0.0, ge=0.0)
     end_seconds: float = Field(default=4.0, gt=0.0)
     style: Literal["pill", "dark", "highlight", "bold"] = DEFAULT_HOOK_STYLE
+    x: float = Field(default=0.5, ge=0.05, le=0.95)
     y: float = Field(default=DEFAULT_HOOK_Y, ge=0.06, le=0.88)
     scale: float = Field(default=DEFAULT_HOOK_SCALE, ge=0.65, le=1.55)
+    keyframes: list[OverlayKeyframePayload] = Field(default_factory=list)
 
 
 class WordCuePayload(BaseModel):
@@ -837,9 +881,11 @@ class CaptionTrackItemPayload(BaseModel):
     start_seconds: float = Field(default=0.0, ge=0.0)
     end_seconds: float = Field(default=2.0, gt=0.0)
     words: list[WordCuePayload] | None = None
-    y: float | None = Field(default=None, ge=0.12, le=0.92)
+    x: float | None = Field(default=None, ge=0.05, le=0.95)
+    y: float | None = Field(default=None, ge=0.08, le=0.92)
     scale: float | None = Field(default=None, ge=0.65, le=1.55)
     segment_id: str | None = Field(default=None, max_length=64)
+    keyframes: list[OverlayKeyframePayload] = Field(default_factory=list)
 
 
 class AudioTrackItemPayload(BaseModel):
@@ -904,6 +950,9 @@ class TrackShapeRequest(BaseModel):
     crop_zoom: float = Field(default=1.0, ge=0.15, le=2.2)
     crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    bg_mode: Literal["blur", "color"] | None = None
+    bg_color: str | None = Field(default=None, max_length=16)
+    bg_blur: float | None = Field(default=None, ge=0.0, le=40.0)
     split_ratio: float = Field(default=0.36, ge=0.24, le=0.56)
     face_x: float = Field(default=0.78, ge=-1.0, le=1.0)
     face_y: float = Field(default=-0.75, ge=-1.0, le=1.0)
@@ -911,6 +960,9 @@ class TrackShapeRequest(BaseModel):
     game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
+    track_mode: Literal["object", "head"] = "object"
+    auto_detect_head: bool = False
+    anchor_offset: Literal["center", "above", "below", "keep"] = "center"
 
 
 class TranscribeSegmentRequest(BaseModel):
@@ -934,6 +986,9 @@ class UpdateClipRequest(BaseModel):
     crop_zoom: float = Field(default=1.0, ge=0.15, le=2.2)
     crop_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     crop_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    bg_mode: Literal["blur", "color"] | None = None
+    bg_color: str | None = Field(default=None, max_length=16)
+    bg_blur: float | None = Field(default=None, ge=0.0, le=40.0)
     split_ratio: float = Field(default=0.36, ge=0.24, le=0.56)
     face_x: float = Field(default=0.78, ge=-1.0, le=1.0)
     face_y: float = Field(default=-0.75, ge=-1.0, le=1.0)
@@ -948,8 +1003,10 @@ class UpdateClipRequest(BaseModel):
     hook_scale: float | None = Field(default=None, ge=0.65, le=1.55)
     caption_enabled: bool | None = None
     caption_preset: str | None = None
-    caption_position_y: float | None = Field(default=None, ge=0.12, le=0.92)
+    caption_position_y: float | None = Field(default=None, ge=0.08, le=0.92)
     caption_scale: float | None = Field(default=None, ge=0.65, le=1.55)
+    caption_style: CaptionStyleOverridePayload | None = None
+    clear_caption_style: bool = False
     timeline_segments: list[TimelineSegmentPayload] | None = None
     hook_items: list[HookTrackItemPayload] | None = None
     caption_items: list[CaptionTrackItemPayload] | None = None
@@ -971,6 +1028,9 @@ class GenerateThumbnailRequest(BaseModel):
     crop_zoom: float | None = Field(default=None, ge=0.15, le=2.2)
     crop_x: float | None = Field(default=None, ge=-1.0, le=1.0)
     crop_y: float | None = Field(default=None, ge=-1.0, le=1.0)
+    bg_mode: Literal["blur", "color"] | None = None
+    bg_color: str | None = Field(default=None, max_length=16)
+    bg_blur: float | None = Field(default=None, ge=0.0, le=40.0)
     split_ratio: float | None = Field(default=None, ge=0.24, le=0.56)
     face_x: float | None = Field(default=None, ge=-1.0, le=1.0)
     face_y: float | None = Field(default=None, ge=-1.0, le=1.0)
@@ -1427,13 +1487,27 @@ def api_bootstrap() -> dict[str, Any]:
                 {
                     "name": p.name,
                     "description": p.description,
+                    "font_name": p.font_name,
                     "primary_color_hex": p.primary_color_hex,
                     "highlight_color_hex": p.highlight_color_hex,
+                    "outline_color_hex": p.outline_color_hex,
+                    "shadow_color_hex": p.shadow_color_hex,
+                    "outline_width": p.outline_width,
+                    "shadow_depth": p.shadow_depth,
                     "uppercase": p.uppercase,
                     "active_word_highlight": p.active_word_highlight,
+                    "bold": p.bold,
+                    "italic": p.italic,
+                    "box_enabled": p.box_enabled,
+                    "box_color_hex": p.box_color_hex,
+                    "box_opacity": p.box_opacity,
+                    "box_radius": p.box_radius,
+                    "letter_spacing": p.letter_spacing,
+                    "text_case": p.text_case,
                 }
                 for p in CAPTION_PRESETS.values()
             ],
+            "caption_fonts": list(CAPTION_FONT_OPTIONS),
             "default_caption_preset": DEFAULT_CAPTION_PRESET,
             "hook_styles": list(HOOK_STYLES),
             "default_hook_style": DEFAULT_HOOK_STYLE,
@@ -2125,6 +2199,9 @@ def api_generate_clip_thumbnail(
     crop_zoom = payload.crop_zoom if payload.crop_zoom is not None else float(target.get("crop_zoom", 1.0))
     crop_x = payload.crop_x if payload.crop_x is not None else float(target.get("crop_x", 0.0))
     crop_y = payload.crop_y if payload.crop_y is not None else float(target.get("crop_y", 0.0))
+    bg_mode = payload.bg_mode or str(target.get("bg_mode") or DEFAULT_BG_MODE)
+    bg_color = payload.bg_color or str(target.get("bg_color") or DEFAULT_BG_COLOR)
+    bg_blur = payload.bg_blur if payload.bg_blur is not None else float(target.get("bg_blur", DEFAULT_BG_BLUR))
     split_ratio = payload.split_ratio if payload.split_ratio is not None else float(target.get("split_ratio", 0.36))
     face_x = payload.face_x if payload.face_x is not None else float(target.get("face_x", 0.78))
     face_y = payload.face_y if payload.face_y is not None else float(target.get("face_y", -0.75))
@@ -2167,6 +2244,9 @@ def api_generate_clip_thumbnail(
             crop_zoom=crop_zoom,
             crop_x=crop_x,
             crop_y=crop_y,
+            bg_mode=bg_mode,
+            bg_color=bg_color,
+            bg_blur=bg_blur,
             split_ratio=split_ratio,
             face_x=face_x,
             face_y=face_y,
@@ -2764,9 +2844,39 @@ def _bake_clip_from_workspace(
         or (parsed_hook_items is None and clip_hook_enabled and bool(clip_hook_text.strip()))
     )
 
+    # Determine whether Hooks/Captions need rich RGBA overlay rendering (keyframes, 2D X positioning, or custom pill/font styling)
+    base_preset_obj = CAPTION_PRESETS.get(clip_caption_preset) or CAPTION_PRESETS[DEFAULT_CAPTION_PRESET]
+    raw_cap_style = target.get("caption_style") if isinstance(target.get("caption_style"), dict) else None
+    has_custom_cap_style = bool(
+        raw_cap_style
+        or base_preset_obj.box_enabled
+        or base_preset_obj.italic
+        or abs(base_preset_obj.letter_spacing) > 0.05
+    )
+    has_keyframed_hooks = isinstance(raw_hook_items, list) and any(
+        isinstance(h, dict)
+        and (
+            bool(h.get("keyframes"))
+            or abs(float(h.get("x", 0.5)) - 0.5) > 0.005
+        )
+        for h in raw_hook_items
+    )
+    has_keyframed_caps = isinstance(raw_caption_items, list) and any(
+        isinstance(c, dict)
+        and (
+            bool(c.get("keyframes"))
+            or (c.get("x") is not None and abs(float(c.get("x", 0.5)) - 0.5) > 0.005)
+        )
+        for c in raw_caption_items
+    )
+    use_rgba_text_overlay = (layout_mode != "uncropped" or use_stitched) and (
+        (has_any_captions and (has_custom_cap_style or has_keyframed_caps))
+        or (has_any_hooks and has_keyframed_hooks)
+    )
+
     try:
         ass_path: Path | None = None
-        if (layout_mode != "uncropped" or use_stitched) and (has_any_captions or has_any_hooks):
+        if not use_rgba_text_overlay and (layout_mode != "uncropped" or use_stitched) and (has_any_captions or has_any_hooks):
             ass_path = generate_ass_file(
                 words=effective_words,
                 output_path=edit_work_dir / "captions.ass",
@@ -2821,11 +2931,11 @@ def _bake_clip_from_workspace(
                     )
                 )
 
-        # Render optional keyframed shapes into a lightweight RGBA overlay video
+        # Render Shapes + optional keyframed/richly-styled Hook Banners & Captions in ONE cached RGBA overlay pass
         shape_overlay_path: Path | None = None
+        shape_specs: list[ShapeTrackSpec] = []
         raw_shapes = target.get("shape_items")
         if isinstance(raw_shapes, list) and raw_shapes and (layout_mode != "uncropped" or use_stitched):
-            shape_specs: list[ShapeTrackSpec] = []
             for s_item in raw_shapes:
                 if not isinstance(s_item, dict):
                     continue
@@ -2865,14 +2975,162 @@ def _bake_clip_from_workspace(
                         keyframes=parsed_kfs,
                     )
                 )
-            if shape_specs:
-                total_shape_dur = acc_dur if (use_stitched and resolved_specs) else clip_dur
-                shape_overlay_path = render_shapes_overlay_video(
-                    shapes=shape_specs,
-                    total_duration=max(0.5, total_shape_dur),
-                    output_mov=edit_work_dir / "shapes_overlay.mov",
-                    cancel_event=cancel_ev,
-                )
+
+        hook_overlay_specs: list[HookOverlaySpec] = []
+        cap_overlay_specs: list[CaptionOverlaySpec] = []
+        resolved_cap_style: CaptionRenderStyle | None = None
+        total_overlay_dur = acc_dur if (use_stitched and resolved_specs) else clip_dur
+
+        if use_rgba_text_overlay:
+            cs = raw_cap_style or {}
+            default_cap_x = float(cs.get("position_x") if cs.get("position_x") is not None else 0.5)
+            resolved_cap_style = CaptionRenderStyle(
+                font_name=str(cs.get("font_name") or base_preset_obj.font_name),
+                font_size=base_preset_obj.font_size,
+                primary_color_hex=str(cs.get("primary_color_hex") or base_preset_obj.primary_color_hex),
+                highlight_color_hex=str(cs.get("highlight_color_hex") or base_preset_obj.highlight_color_hex),
+                outline_color_hex=str(cs.get("outline_color_hex") or base_preset_obj.outline_color_hex),
+                shadow_color_hex=str(cs.get("shadow_color_hex") or base_preset_obj.shadow_color_hex),
+                outline_width=float(cs["outline_width"]) if cs.get("outline_width") is not None else base_preset_obj.outline_width,
+                shadow_depth=float(cs["shadow_depth"]) if cs.get("shadow_depth") is not None else base_preset_obj.shadow_depth,
+                bold=bool(cs["bold"]) if cs.get("bold") is not None else base_preset_obj.bold,
+                italic=bool(cs["italic"]) if cs.get("italic") is not None else base_preset_obj.italic,
+                text_case=str(cs.get("text_case") or base_preset_obj.text_case),
+                active_word_highlight=(
+                    bool(cs["active_word_highlight"])
+                    if cs.get("active_word_highlight") is not None
+                    else base_preset_obj.active_word_highlight
+                ),
+                box_enabled=bool(cs["box_enabled"]) if cs.get("box_enabled") is not None else base_preset_obj.box_enabled,
+                box_color_hex=str(cs.get("box_color_hex") or base_preset_obj.box_color_hex),
+                box_opacity=float(cs["box_opacity"]) if cs.get("box_opacity") is not None else base_preset_obj.box_opacity,
+                box_radius=int(cs["box_radius"]) if cs.get("box_radius") is not None else base_preset_obj.box_radius,
+                letter_spacing=float(cs["letter_spacing"]) if cs.get("letter_spacing") is not None else base_preset_obj.letter_spacing,
+            )
+
+            # Build Hook overlay specs
+            if isinstance(raw_hook_items, list):
+                for h in raw_hook_items:
+                    if not isinstance(h, dict) or not str(h.get("text") or "").strip():
+                        continue
+                    hkfs = tuple(
+                        sorted(
+                            (
+                                OverlayKeyframe(
+                                    t=max(0.0, float(k.get("t", 0.0))),
+                                    x=max(0.04, min(0.96, float(k.get("x", 0.5)))),
+                                    y=max(0.04, min(0.96, float(k.get("y", DEFAULT_HOOK_Y)))),
+                                    scale=max(0.5, min(2.0, float(k.get("scale", h.get("scale", DEFAULT_HOOK_SCALE))))),
+                                )
+                                for k in (h.get("keyframes") or [])
+                                if isinstance(k, dict)
+                            ),
+                            key=lambda kf: kf.t,
+                        )
+                    )
+                    hook_overlay_specs.append(
+                        HookOverlaySpec(
+                            text=str(h.get("text") or "").strip(),
+                            start_seconds=max(0.0, float(h.get("start_seconds", 0.0))),
+                            end_seconds=max(0.1, float(h.get("end_seconds", 4.0))),
+                            style=str(h.get("style") or DEFAULT_HOOK_STYLE),
+                            x=max(0.05, min(0.95, float(h.get("x", 0.5)))),
+                            y=max(0.06, min(0.88, float(h.get("y", DEFAULT_HOOK_Y)))),
+                            scale=max(0.65, min(1.55, float(h.get("scale", DEFAULT_HOOK_SCALE)))),
+                            keyframes=hkfs,
+                        )
+                    )
+            elif clip_hook_enabled and clip_hook_text.strip():
+                spans_use = hook_spans if (use_stitched and hook_spans) else [(0.0, total_overlay_dur)]
+                for hs, he in spans_use:
+                    hook_overlay_specs.append(
+                        HookOverlaySpec(
+                            text=clip_hook_text.strip(),
+                            start_seconds=hs,
+                            end_seconds=he,
+                            style=clip_hook_style,
+                            x=0.5,
+                            y=clip_hook_y,
+                            scale=clip_hook_scale,
+                        )
+                    )
+
+            # Build Caption overlay specs
+            if clip_caption_enabled:
+                if isinstance(raw_caption_items, list):
+                    for c in raw_caption_items:
+                        if not isinstance(c, dict) or not str(c.get("text") or "").strip():
+                            continue
+                        ckfs = tuple(
+                            sorted(
+                                (
+                                    OverlayKeyframe(
+                                        t=max(0.0, float(k.get("t", 0.0))),
+                                        x=max(0.04, min(0.96, float(k.get("x", default_cap_x)))),
+                                        y=max(0.04, min(0.96, float(k.get("y", clip_caption_y)))),
+                                        scale=max(0.5, min(2.0, float(k.get("scale", c.get("scale") or clip_caption_scale)))),
+                                    )
+                                    for k in (c.get("keyframes") or [])
+                                    if isinstance(k, dict)
+                                ),
+                                key=lambda kf: kf.t,
+                            )
+                        )
+                        cw_raw = c.get("words")
+                        cw_specs = tuple(
+                            CaptionWordCueSpec(
+                                word=str(w.get("word") or ""),
+                                start=float(w.get("start", 0.0)),
+                                end=float(w.get("end", 0.2)),
+                            )
+                            for w in (cw_raw or [])
+                            if isinstance(w, dict) and str(w.get("word") or "").strip()
+                        )
+                        cap_overlay_specs.append(
+                            CaptionOverlaySpec(
+                                text=str(c.get("text") or "").strip(),
+                                start_seconds=max(0.0, float(c.get("start_seconds", 0.0))),
+                                end_seconds=max(0.1, float(c.get("end_seconds", 2.0))),
+                                words=cw_specs,
+                                x=max(0.05, min(0.95, float(c["x"]))) if c.get("x") is not None else default_cap_x,
+                                y=max(0.08, min(0.92, float(c["y"]))) if c.get("y") is not None else clip_caption_y,
+                                scale=max(0.65, min(1.55, float(c["scale"]))) if c.get("scale") is not None else clip_caption_scale,
+                                keyframes=ckfs,
+                            )
+                        )
+                elif effective_words:
+                    chunks = group_words_into_chunks(
+                        effective_words,
+                        max_words=base_preset_obj.max_words_per_chunk,
+                        max_chars=base_preset_obj.max_chars_per_chunk,
+                    )
+                    for ch in chunks:
+                        cap_overlay_specs.append(
+                            CaptionOverlaySpec(
+                                text=" ".join(w.word for w in ch.words),
+                                start_seconds=ch.start,
+                                end_seconds=ch.end,
+                                words=tuple(CaptionWordCueSpec(w.word, w.start, w.end) for w in ch.words),
+                                x=default_cap_x,
+                                y=clip_caption_y,
+                                scale=clip_caption_scale,
+                            )
+                        )
+
+        if shape_specs or hook_overlay_specs or cap_overlay_specs:
+            shape_overlay_path = render_overlays_video(
+                shapes=shape_specs,
+                hooks=hook_overlay_specs,
+                captions=cap_overlay_specs,
+                caption_style=resolved_cap_style,
+                total_duration=max(0.5, total_overlay_dur),
+                output_mov=edit_work_dir / "overlays.mov",
+                cancel_event=cancel_ev,
+            )
+
+        bg_mode_val = str(target.get("bg_mode") or DEFAULT_BG_MODE)
+        bg_color_val = str(target.get("bg_color") or DEFAULT_BG_COLOR)
+        bg_blur_val = float(target.get("bg_blur", DEFAULT_BG_BLUR))
 
         if use_stitched:
             _rendered_path, encoder_used = render_stitched_clip(
@@ -2883,6 +3141,9 @@ def _bake_clip_from_workspace(
                 crop_zoom=float(target.get("crop_zoom", 1.0)),
                 crop_x=float(target.get("crop_x", 0.0)),
                 crop_y=float(target.get("crop_y", 0.0)),
+                bg_mode=bg_mode_val,
+                bg_color=bg_color_val,
+                bg_blur=bg_blur_val,
                 split_ratio=float(target.get("split_ratio", 0.36)),
                 face_x=float(target.get("face_x", 0.78)),
                 face_y=float(target.get("face_y", -0.75)),
@@ -2903,6 +3164,9 @@ def _bake_clip_from_workspace(
                 crop_zoom=float(target.get("crop_zoom", 1.0)),
                 crop_x=float(target.get("crop_x", 0.0)),
                 crop_y=float(target.get("crop_y", 0.0)),
+                bg_mode=bg_mode_val,
+                bg_color=bg_color_val,
+                bg_blur=bg_blur_val,
                 split_ratio=float(target.get("split_ratio", 0.36)),
                 face_x=float(target.get("face_x", 0.78)),
                 face_y=float(target.get("face_y", -0.75)),
@@ -3010,6 +3274,9 @@ def api_track_shape_region(
             game_x=payload.game_x,
             game_y=payload.game_y,
             game_zoom=payload.game_zoom,
+            track_mode=payload.track_mode,
+            auto_detect_head=payload.auto_detect_head,
+            anchor_offset=payload.anchor_offset,
         )
     except Exception as exc:
         logger.exception("Object tracking failed for %s #%d", video_slug, clip_index)
@@ -3023,6 +3290,16 @@ def api_track_shape_region(
         "sampled_frames": res.sampled_frames,
         "confidence": res.confidence,
         "elapsed_ms": res.elapsed_ms,
+        "detected_box": (
+            {
+                "x": res.detected_box[0],
+                "y": res.detected_box[1],
+                "width": res.detected_box[2],
+                "height": res.detected_box[3],
+            }
+            if res.detected_box is not None
+            else None
+        ),
     }
 
 
@@ -3225,6 +3502,9 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     old_zoom = float(target.get("crop_zoom", 1.0))
     old_x = float(target.get("crop_x", 0.0))
     old_y = float(target.get("crop_y", 0.0))
+    old_bg_mode = str(target.get("bg_mode") or DEFAULT_BG_MODE)
+    old_bg_color = str(target.get("bg_color") or DEFAULT_BG_COLOR)
+    old_bg_blur = float(target.get("bg_blur", DEFAULT_BG_BLUR))
     old_ratio = float(target.get("split_ratio", 0.36))
     old_fx = float(target.get("face_x", 0.78))
     old_fy = float(target.get("face_y", -0.75))
@@ -3251,6 +3531,19 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     new_cap_preset = old_cap_preset if payload.caption_preset is None else payload.caption_preset
     new_cap_y = old_cap_y if payload.caption_position_y is None else float(payload.caption_position_y)
     new_cap_scale = old_cap_scale if payload.caption_scale is None else float(payload.caption_scale)
+    new_bg_mode = old_bg_mode if payload.bg_mode is None else payload.bg_mode
+    new_bg_color = old_bg_color if payload.bg_color is None else payload.bg_color.strip()
+    new_bg_blur = old_bg_blur if payload.bg_blur is None else float(payload.bg_blur)
+    old_cap_style = target.get("caption_style")
+    if payload.clear_caption_style:
+        new_cap_style_dict = None
+        cap_style_changed = old_cap_style is not None
+    elif payload.caption_style is not None:
+        new_cap_style_dict = payload.caption_style.model_dump(exclude_none=True) or None
+        cap_style_changed = new_cap_style_dict != old_cap_style
+    else:
+        new_cap_style_dict = old_cap_style
+        cap_style_changed = False
     old_timeline = target.get("timeline_segments") or []
     new_timeline_dicts = (
         [seg.model_dump() for seg in payload.timeline_segments]
@@ -3300,6 +3593,9 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or abs(payload.crop_zoom - old_zoom) > 0.005
         or abs(payload.crop_x - old_x) > 0.005
         or abs(payload.crop_y - old_y) > 0.005
+        or new_bg_mode != old_bg_mode
+        or new_bg_color.lower() != old_bg_color.lower()
+        or abs(new_bg_blur - old_bg_blur) > 0.2
         or abs(payload.split_ratio - old_ratio) > 0.005
         or abs(payload.face_x - old_fx) > 0.005
         or abs(payload.face_y - old_fy) > 0.005
@@ -3316,6 +3612,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         or new_cap_preset != old_cap_preset
         or abs(new_cap_y - old_cap_y) > 0.005
         or abs(new_cap_scale - old_cap_scale) > 0.005
+        or cap_style_changed
         or timeline_changed
         or hook_items_changed
         or caption_items_changed
@@ -3351,6 +3648,9 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         target["crop_zoom"] = round(payload.crop_zoom, 3)
         target["crop_x"] = round(payload.crop_x, 3)
         target["crop_y"] = round(payload.crop_y, 3)
+        target["bg_mode"] = new_bg_mode
+        target["bg_color"] = new_bg_color
+        target["bg_blur"] = round(new_bg_blur, 1)
         target["split_ratio"] = round(payload.split_ratio, 3)
         target["face_x"] = round(payload.face_x, 3)
         target["face_y"] = round(payload.face_y, 3)
@@ -3367,6 +3667,13 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
         target["caption_preset"] = new_cap_preset
         target["caption_position_y"] = round(new_cap_y, 3)
         target["caption_scale"] = round(new_cap_scale, 3)
+        if payload.clear_caption_style:
+            target.pop("caption_style", None)
+        elif payload.caption_style is not None:
+            if new_cap_style_dict:
+                target["caption_style"] = new_cap_style_dict
+            else:
+                target.pop("caption_style", None)
         if payload.timeline_segments is not None:
             target["timeline_segments"] = new_timeline_dicts
         if payload.hook_items is not None:
@@ -3490,6 +3797,9 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
                 crop_zoom=payload.crop_zoom,
                 crop_x=payload.crop_x,
                 crop_y=payload.crop_y,
+                bg_mode=new_bg_mode,
+                bg_color=new_bg_color,
+                bg_blur=new_bg_blur,
                 split_ratio=payload.split_ratio,
                 face_x=payload.face_x,
                 face_y=payload.face_y,
@@ -3510,6 +3820,9 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
             target["crop_zoom"] = round(payload.crop_zoom, 3)
             target["crop_x"] = round(payload.crop_x, 3)
             target["crop_y"] = round(payload.crop_y, 3)
+            target["bg_mode"] = new_bg_mode
+            target["bg_color"] = new_bg_color
+            target["bg_blur"] = round(new_bg_blur, 1)
             target["split_ratio"] = round(payload.split_ratio, 3)
             target["face_x"] = round(payload.face_x, 3)
             target["face_y"] = round(payload.face_y, 3)

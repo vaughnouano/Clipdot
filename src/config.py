@@ -73,6 +73,10 @@ DEFAULT_MAX_DURATION: int = 60
 # Video layout modes (9:16 fill, streamer+gameplay split screen, wide blur, uncropped 16:9 draft)
 LAYOUT_MODES: tuple[str, ...] = ("fill", "split", "wide", "uncropped")
 DEFAULT_LAYOUT_MODE: str = "fill"
+BG_MODES: tuple[str, ...] = ("blur", "color")
+DEFAULT_BG_MODE: str = "blur"
+DEFAULT_BG_COLOR: str = "#000000"
+DEFAULT_BG_BLUR: float = 20.0
 
 # Top Hook Banner & Live Caption Studio defaults (Pro)
 HOOK_STYLES: tuple[str, ...] = ("pill", "dark", "highlight", "bold")
@@ -81,6 +85,15 @@ DEFAULT_HOOK_Y: float = 0.14
 DEFAULT_HOOK_SCALE: float = 1.0
 DEFAULT_CAPTION_POSITION_Y: float = 0.78
 DEFAULT_CAPTION_SCALE: float = 1.0
+CAPTION_FONT_OPTIONS: tuple[str, ...] = (
+    "Arial Black",
+    "Impact",
+    "Montserrat ExtraBold",
+    "Arial",
+    "Georgia",
+    "Trebuchet MS",
+    "Consolas",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +290,7 @@ FFMPEG_INSTALL_HINT: str = (
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class CaptionStylePreset:
-    """Visual styling parameters for TikTok/Reels-style .ass captions."""
+    """Visual styling parameters for TikTok/Reels-style captions."""
 
     name: str
     description: str
@@ -295,6 +308,14 @@ class CaptionStylePreset:
     max_words_per_chunk: int = 3
     max_chars_per_chunk: int = 22
     active_word_highlight: bool = True
+    bold: bool = True
+    italic: bool = False
+    box_enabled: bool = False
+    box_color_hex: str = "#111111"
+    box_opacity: float = 0.0
+    box_radius: int = 18
+    letter_spacing: float = 0.0
+    text_case: str = "upper"  # "upper" | "normal" | "lower"
 
 
 def detect_preferred_font() -> str:
@@ -389,6 +410,98 @@ CAPTION_PRESETS: dict[str, CaptionStylePreset] = {
         max_words_per_chunk=4,
         max_chars_per_chunk=24,
         active_word_highlight=False,
+        text_case="normal",
+    ),
+    "Hormozi Box (Amber Pill)": CaptionStylePreset(
+        name="Hormozi Box (Amber Pill)",
+        description="High-retention dark pill backdrop with bold amber/gold active-word pop.",
+        font_name="Impact",
+        font_size=76,
+        primary_color_hex="#FFFFFF",
+        highlight_color_hex="#FBBF24",
+        outline_color_hex="#000000",
+        shadow_color_hex="#000000",
+        outline_width=4.0,
+        shadow_depth=2.0,
+        margin_v=430,
+        margin_lr=110,
+        uppercase=True,
+        max_words_per_chunk=3,
+        max_chars_per_chunk=22,
+        active_word_highlight=True,
+        box_enabled=True,
+        box_color_hex="#121110",
+        box_opacity=0.82,
+        box_radius=24,
+        letter_spacing=1.0,
+        text_case="upper",
+    ),
+    "Neon Pink Glow": CaptionStylePreset(
+        name="Neon Pink Glow",
+        description="Electric magenta/pink highlight with bold punchy contrast for music & edits.",
+        font_name=DEFAULT_FONT_NAME,
+        font_size=76,
+        primary_color_hex="#FFF5FA",
+        highlight_color_hex="#FF2E93",
+        outline_color_hex="#1A0510",
+        shadow_color_hex="#FF2E93",
+        outline_width=6.0,
+        shadow_depth=4.0,
+        margin_v=430,
+        margin_lr=110,
+        uppercase=True,
+        max_words_per_chunk=3,
+        max_chars_per_chunk=22,
+        active_word_highlight=True,
+        letter_spacing=1.0,
+        text_case="upper",
+    ),
+    "Cinematic Serif": CaptionStylePreset(
+        name="Cinematic Serif",
+        description="Editorial warm cream serif subtitles with soft film shadow and natural case.",
+        font_name="Georgia",
+        font_size=68,
+        primary_color_hex="#FAF3E0",
+        highlight_color_hex="#FDE047",
+        outline_color_hex="#14110E",
+        shadow_color_hex="#000000",
+        outline_width=3.0,
+        shadow_depth=4.0,
+        margin_v=430,
+        margin_lr=110,
+        uppercase=False,
+        max_words_per_chunk=4,
+        max_chars_per_chunk=26,
+        active_word_highlight=True,
+        bold=False,
+        italic=True,
+        letter_spacing=0.5,
+        text_case="normal",
+    ),
+    "Minimalist Dark Pill": CaptionStylePreset(
+        name="Minimalist Dark Pill",
+        description="Clean modern translucent dark pill badge with crisp white typography.",
+        font_name="Arial",
+        font_size=64,
+        primary_color_hex="#F7F5F0",
+        highlight_color_hex="#38BDF8",
+        outline_color_hex="#000000",
+        shadow_color_hex="#000000",
+        outline_width=0.0,
+        shadow_depth=1.0,
+        margin_v=430,
+        margin_lr=110,
+        uppercase=False,
+        max_words_per_chunk=4,
+        max_chars_per_chunk=26,
+        active_word_highlight=True,
+        bold=True,
+        box_enabled=True,
+        box_color_hex="#0E0D0C",
+        box_opacity=0.78,
+        box_radius=28,
+        letter_spacing=0.5,
+        text_case="normal",
     ),
 }
 DEFAULT_CAPTION_PRESET: str = "TikTok Classic (Yellow Highlight)"

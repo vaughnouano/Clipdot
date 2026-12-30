@@ -3417,6 +3417,217 @@ def test_dead_air_gap_before_and_audio_beats_persistence_and_export(
     assert 2.9 <= baked_info.duration <= 3.5
 
 
+def test_head_detector_and_hybrid_head_tracker_follows_moving_face() -> None:
+    """Verify pure-NumPy YCbCr+edge head detection and hybrid head tracking with anchor offset."""
+    import numpy as np
+    from src import tracker
+
+    h, w = 240, 135
+    n_frames = 10
+    rgb_frames = np.full((n_frames, h, w, 3), 24, dtype=np.uint8)
+
+    yy, xx = np.ogrid[:h, :w]
+    for i in range(n_frames):
+        cx = 36 + i * 6  # head moves rightward from x=36 to x=90
+        cy = 68 + i * 2  # head moves slightly downward
+        rx, ry = 18, 22
+        head_mask = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0
+        # Warm skin tone inside oval face
+        rgb_frames[i, head_mask] = (218, 168, 134)
+        # Add eyes + mouth contrast features inside the face
+        rgb_frames[i, cy - 5 : cy - 1, cx - 8 : cx - 3] = (30, 26, 24)
+        rgb_frames[i, cy - 5 : cy - 1, cx + 3 : cx + 8] = (30, 26, 24)
+        rgb_frames[i, cy + 7 : cy + 10, cx - 6 : cx + 6] = (90, 48, 44)
+
+    det_cx, det_cy, det_w, det_h = tracker.detect_head_in_frame(rgb_frames[0])
+    assert abs(det_cx - 36 / w) < 0.12
+    assert abs(det_cy - 68 / h) < 0.12
+    assert det_w > 0.15 and det_h > 0.10
+
+    feats = tracker.build_head_tracking_features(rgb_frames)
+    ts = [i * 0.2 for i in range(n_frames)]
+    kfs, conf = tracker.track_region_in_frames(
+        frames=feats,
+        timestamps=ts,
+        anchor_index=0,
+        init_x=det_cx,
+        init_y=det_cy,
+        init_w=det_w,
+        init_h=det_h,
+    )
+    assert len(kfs) >= 2
+    assert conf >= 0.70
+    assert kfs[-1].x > kfs[0].x + 0.25
+
+    above_kfs = tracker._apply_anchor_offset_to_keyframes(
+        kfs,
+        anchor="above",
+        head_box=(det_cx, det_cy, det_w, det_h),
+        elem_x=det_cx,
+        elem_y=det_cy,
+    )
+    assert above_kfs[0].y < kfs[0].y - 0.05
+
+
+def test_bg_color_blur_custom_caption_style_and_keyframed_overlay_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify instant save & 1080x1920 export with custom solid background color, adjustable blur,
+    rich custom caption style, and keyframed Hook + Caption overlays."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "rich_studio_202"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_styled.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    manifest = {
+        "video_title": "Styled Studio Demo",
+        "video_url": "local://styled",
+        "video_duration": 2.0,
+        "caption_preset": "Hormozi Box (Amber Pill)",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Styled Clip",
+                "start_seconds": 0.0,
+                "end_seconds": 2.0,
+                "virality_score": 9,
+                "reason": "Test rich styling",
+                "file_path": str(out_mp4),
+                "layout_mode": "wide",
+                "crop_zoom": 0.45,
+                "hook_enabled": True,
+                "caption_enabled": True,
+                "render_dirty": False,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    client = TestClient(server.app)
+
+    patch_resp = client.patch(
+        "/api/clips/rich_studio_202/1",
+        json={
+            "clip_title": "Styled Clip",
+            "reason": "Custom bg + styled keyframed captions",
+            "start_seconds": 0.0,
+            "end_seconds": 2.0,
+            "layout_mode": "wide",
+            "crop_zoom": 0.45,
+            "bg_mode": "color",
+            "bg_color": "#1E1B4B",
+            "bg_blur": 12.0,
+            "hook_enabled": True,
+            "hook_text": "Watch This",
+            "caption_enabled": True,
+            "caption_preset": "Hormozi Box (Amber Pill)",
+            "caption_style": {
+                "font_name": "Impact",
+                "primary_color_hex": "#FFFFFF",
+                "highlight_color_hex": "#FF2E93",
+                "box_enabled": True,
+                "box_color_hex": "#111111",
+                "box_opacity": 0.85,
+                "box_radius": 24,
+                "letter_spacing": 2.0,
+            },
+            "hook_items": [
+                {
+                    "id": "hk_1",
+                    "text": "Watch This",
+                    "start_seconds": 0.0,
+                    "end_seconds": 1.8,
+                    "style": "pill",
+                    "x": 0.5,
+                    "y": 0.16,
+                    "scale": 1.05,
+                    "keyframes": [
+                        {"t": 0.0, "x": 0.35, "y": 0.16, "scale": 1.0},
+                        {"t": 1.5, "x": 0.65, "y": 0.20, "scale": 1.1},
+                    ],
+                }
+            ],
+            "caption_items": [
+                {
+                    "id": "cp_1",
+                    "text": "FOLLOW MY HEAD",
+                    "start_seconds": 0.1,
+                    "end_seconds": 1.9,
+                    "x": 0.5,
+                    "y": 0.72,
+                    "scale": 1.0,
+                    "keyframes": [
+                        {"t": 0.1, "x": 0.40, "y": 0.70, "scale": 1.0},
+                        {"t": 1.8, "x": 0.62, "y": 0.66, "scale": 1.05},
+                    ],
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    saved = patch_resp.json()
+    assert saved["instant_saved"] is True
+    assert saved["clip"]["bg_mode"] == "color"
+    assert saved["clip"]["bg_color"] == "#1E1B4B"
+    assert saved["clip"]["caption_style"]["highlight_color_hex"] == "#FF2E93"
+    assert len(saved["clip"]["caption_items"][0]["keyframes"]) == 2
+
+    # Export renders solid indigo background + unified 1080x1920 RGBA keyframed Hook & Caption overlay!
+    exp_resp = client.post("/api/clips/rich_studio_202/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    out_info = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert out_info.width == 1080 and out_info.height == 1920
+    assert 1.7 <= out_info.duration <= 2.3
+
+
+
 
 
 
