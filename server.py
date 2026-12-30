@@ -730,6 +730,10 @@ class ApiKeyPayload(BaseModel):
     api_key: str = ""
 
 
+class LocalVideoInspectRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=2000)
+
+
 class OllamaUrlPayload(BaseModel):
     base_url: str = ""
 
@@ -1520,6 +1524,106 @@ def api_clear_cache() -> dict[str, Any]:
     return {"removed": removed, "temp_items_count": _count_temp_items()}
 
 
+ALLOWED_LOCAL_VIDEO_EXTS: frozenset[str] = frozenset(
+    {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv"}
+)
+
+
+def _build_local_video_info(video_path: Path, display_filename: str | None = None, uploaded: bool = False) -> dict[str, Any]:
+    resolved = video_path.resolve()
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Selected local video file was not found.")
+    if resolved.suffix.lower() not in ALLOWED_LOCAL_VIDEO_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video format '{resolved.suffix}'. Supported: MP4, MKV, MOV, WebM, AVI, M4V.",
+        )
+
+    info = probe_video(resolved)
+    if info.duration <= 0.5:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not read video duration. Ensure this is a valid playable video file.",
+        )
+
+    has_sidecar = any(resolved.with_suffix(ext).is_file() for ext in (".srt", ".vtt"))
+    size_mb = round(resolved.stat().st_size / (1024 * 1024), 2)
+    fname = display_filename or resolved.name
+    title_clean = Path(fname).stem.replace("_", " ").replace("-", " ").strip() or "Local Video"
+    return {
+        "path": str(resolved),
+        "filename": fname,
+        "title": title_clean,
+        "duration": round(info.duration, 2),
+        "duration_label": format_mmss(info.duration),
+        "width": info.width,
+        "height": info.height,
+        "size_mb": size_mb,
+        "has_sidecar_captions": has_sidecar,
+        "uploaded": uploaded,
+    }
+
+
+@app.post("/api/local-videos/inspect")
+def api_inspect_local_video(payload: LocalVideoInspectRequest) -> dict[str, Any]:
+    """Zero-copy inspection of a local video picked via native desktop file dialog."""
+    if not has_feature("pro_local_video_upload"):
+        raise HTTPException(status_code=403, detail="Local Video Upload requires Clipdot Pro.")
+    hw = detect_hardware()
+    if not hw.ffmpeg_available:
+        raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
+    return {"video": _build_local_video_info(Path(payload.path), uploaded=False)}
+
+
+@app.post("/api/local-videos/upload")
+async def api_upload_local_video(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Stream-upload a local video file (drag-and-drop or browser picker) without loading it into RAM."""
+    if not has_feature("pro_local_video_upload"):
+        raise HTTPException(status_code=403, detail="Local Video Upload requires Clipdot Pro.")
+    hw = detect_hardware()
+    if not hw.ffmpeg_available:
+        raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
+
+    orig_name = Path(file.filename or "local_video.mp4").name
+    ext = Path(orig_name).suffix.lower() or ".mp4"
+    if ext not in ALLOWED_LOCAL_VIDEO_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video format '{ext}'. Supported: MP4, MKV, MOV, WebM, AVI, M4V.",
+        )
+
+    uploads_dir = TEMP_DIR / "_source_cache" / "_uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = slugify(Path(orig_name).stem, max_len=48) or "local_video"
+    dest_path = uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_stem}{ext}"
+
+    total_written = 0
+    try:
+        with dest_path.open("wb") as out_f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                total_written += len(chunk)
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Failed to save uploaded video: {exc}") from exc
+    finally:
+        await file.close()
+
+    if total_written == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+
+    try:
+        video_info = _build_local_video_info(dest_path, display_filename=orig_name, uploaded=True)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+    return {"video": video_info}
+
+
 @app.post("/api/jobs")
 def api_start_job(req: StartJobRequest) -> dict[str, Any]:
     hw = detect_hardware()
@@ -1527,6 +1631,8 @@ def api_start_job(req: StartJobRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
 
     if req.source_type == "local_file":
+        if not has_feature("pro_local_video_upload"):
+            raise HTTPException(status_code=403, detail="Local Video Upload requires Clipdot Pro.")
         if not req.local_file_path or not Path(req.local_file_path).is_file():
             raise HTTPException(status_code=400, detail="Selected local video file was not found.")
     else:

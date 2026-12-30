@@ -51,6 +51,13 @@ declare global {
           videoSlug: string,
           filename: string
         ) => Promise<{ opened: boolean; path?: string; error?: string }>;
+        pick_local_video?: () => Promise<{
+          selected: boolean;
+          path?: string;
+          filename?: string;
+          cancelled?: boolean;
+          error?: string;
+        }>;
         set_titlebar_theme?: (mode: "light" | "dark") => Promise<{ applied: boolean; mode: string }>;
       };
     };

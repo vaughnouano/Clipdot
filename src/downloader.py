@@ -447,11 +447,12 @@ def fetch_metadata_and_transcript(
 
 def load_local_video_metadata(video_path: Path, job_dir: Path) -> VideoMetadata:
     """
-    Stage 1 (Local File Prep): Build unified VideoMetadata from a local MP4/MKV/MOV file.
+    Stage 1 (Local File Prep): Build unified VideoMetadata from a local MP4/MKV/MOV/WebM file.
 
     Loads matching sidecar `.srt`/`.vtt` captions if present; otherwise sets `transcript_source='none'`
     so Stage 1 automatically runs local faster-whisper transcription.
     """
+    import hashlib
     from src.renderer import probe_video
 
     resolved = video_path.resolve()
@@ -460,9 +461,11 @@ def load_local_video_metadata(video_path: Path, job_dir: Path) -> VideoMetadata:
 
     job_dir.mkdir(parents=True, exist_ok=True)
     info = probe_video(resolved)
-    title = resolved.stem.replace("_", " ").replace("-", " ").strip() or "Local Video"
-    video_id = f"local_{abs(hash(str(resolved))) % 1000000:06d}"
-    video_slug = f"{slugify(title, max_len=40)}_{video_id[-6:]}"
+    raw_stem = re.sub(r"^[0-9a-f]{8}_", "", resolved.stem)
+    title = raw_stem.replace("_", " ").replace("-", " ").strip() or "Local Video"
+    digest = hashlib.sha1(str(resolved).encode("utf-8", errors="ignore")).hexdigest()[:6]
+    video_id = f"local_{digest}"
+    video_slug = f"{slugify(title, max_len=40)}_{digest}"
 
     segments: list[TranscriptSegment] = []
     transcript_source = "none"
