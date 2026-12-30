@@ -136,34 +136,166 @@ export function buildAutoCaptionItemsFromWords(
   const mainSpans = spans.filter((sp) => sp.segment.kind === "main");
   if (!mainSpans.length) return [];
 
-  const remapped: WordCue[] = [];
+  const items: CaptionTrackItem[] = [];
   for (const sp of mainSpans) {
     const srcS = Math.max(0, sp.segment.trim_start ?? 0);
     const srcE = Math.max(srcS + 0.1, sp.segment.trim_end ?? sp.segment.duration);
     const sliceLen = srcE - srcS;
+    const segRemapped: WordCue[] = [];
     for (const w of words) {
       const mid = 0.5 * (w.start + w.end);
       if (mid >= srcS - 0.03 && mid <= srcE + 0.03) {
         const relS = Math.max(0, w.start - srcS);
         const relE = Math.min(sliceLen, Math.max(relS + 0.04, w.end - srcS));
-        remapped.push({
+        segRemapped.push({
           word: w.word,
           start: Number((sp.actualStart + relS).toFixed(3)),
           end: Number((sp.actualStart + relE).toFixed(3)),
         });
       }
     }
+    segRemapped.sort((a, b) => a.start - b.start);
+    const chunks = groupWordsIntoChunks(segRemapped);
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const chunk = chunks[idx];
+      items.push({
+        id: `cap_auto_${sp.segment.id}_${idx}_${Math.round(chunk.start * 100)}`,
+        text: chunk.words.map((w) => w.word.trim()).join(" "),
+        start_seconds: Number(chunk.start.toFixed(2)),
+        end_seconds: Number(Math.max(chunk.start + 0.15, chunk.end).toFixed(2)),
+        words: chunk.words,
+        segment_id: sp.segment.id,
+      });
+    }
   }
+  return items.sort((a, b) => a.start_seconds - b.start_seconds);
+}
 
-  remapped.sort((a, b) => a.start - b.start);
-  const chunks = groupWordsIntoChunks(remapped);
+/**
+ * Convert slice-relative Whisper words (`0..sliceDur`) for ANY timeline segment
+ * into timeline-aligned CaptionTrackItems matching generated clips 1:1.
+ */
+export function buildCaptionItemsFromSegmentWords(
+  sliceWords: WordCue[],
+  timelineStart: number,
+  maxDuration: number,
+  segmentId: string
+): CaptionTrackItem[] {
+  if (!sliceWords.length) return [];
+  const shifted: WordCue[] = [];
+  for (const w of sliceWords) {
+    const token = (w.word || "").trim();
+    if (!token) continue;
+    const relS = Math.max(0, Math.min(maxDuration - 0.04, w.start));
+    const relE = Math.max(relS + 0.04, Math.min(maxDuration, w.end));
+    shifted.push({
+      word: token,
+      start: Number((timelineStart + relS).toFixed(3)),
+      end: Number((timelineStart + relE).toFixed(3)),
+    });
+  }
+  shifted.sort((a, b) => a.start - b.start);
+  const chunks = groupWordsIntoChunks(shifted);
   return chunks.map((chunk, idx) => ({
-    id: `cap_auto_${idx}_${Math.round(chunk.start * 100)}`,
+    id: `cap_${segmentId}_${idx}_${Math.round(chunk.start * 100)}`,
     text: chunk.words.map((w) => w.word.trim()).join(" "),
     start_seconds: Number(chunk.start.toFixed(2)),
     end_seconds: Number(Math.max(chunk.start + 0.15, chunk.end).toFixed(2)),
     words: chunk.words,
+    segment_id: segmentId,
   }));
+}
+
+/**
+ * Keep every CaptionTrackItem glued to its assigned timeline segment whenever clips
+ * are reordered, moved, inserted, trimmed, deleted, split, or given transitions.
+ */
+export function realignCaptionsForSegmentChange(
+  prevSegments: TimelineSegment[],
+  nextSegments: TimelineSegment[],
+  captions: CaptionTrackItem[],
+  splitInfo?: { oldId: string; leftId: string; rightId: string; splitTimelineT: number }
+): CaptionTrackItem[] {
+  if (!captions.length) return captions;
+  const prevSpans = computeTimelineSpans(prevSegments).spans;
+  const nextSpans = computeTimelineSpans(nextSegments).spans;
+  if (!prevSpans.length || !nextSpans.length) return captions;
+
+  const prevById = new Map(prevSpans.map((sp) => [sp.segment.id, sp]));
+  const nextById = new Map(nextSpans.map((sp) => [sp.segment.id, sp]));
+
+  const findOwnerPrevSpan = (c: CaptionTrackItem): ComputedTimelineSpan | null => {
+    if (c.segment_id && prevById.has(c.segment_id)) {
+      return prevById.get(c.segment_id) ?? null;
+    }
+    const mid = 0.5 * (c.start_seconds + c.end_seconds);
+    return (
+      prevSpans.find((sp) => mid >= sp.timelineStart - 0.04 && mid <= sp.timelineEnd + 0.04) ??
+      prevSpans[0] ??
+      null
+    );
+  };
+
+  const out: CaptionTrackItem[] = [];
+  for (const c of captions) {
+    const oldSpan = findOwnerPrevSpan(c);
+    if (!oldSpan) {
+      out.push(c);
+      continue;
+    }
+
+    let targetSegId = oldSpan.segment.id;
+    const mid = 0.5 * (c.start_seconds + c.end_seconds);
+    if (splitInfo && targetSegId === splitInfo.oldId) {
+      targetSegId = mid < splitInfo.splitTimelineT ? splitInfo.leftId : splitInfo.rightId;
+    }
+
+    const newSpan = nextById.get(targetSegId);
+    if (!newSpan) {
+      // Owner clip was deleted -> drop its captions so they don't float over other clips
+      continue;
+    }
+
+    const oldTrimS = oldSpan.segment.trim_start ?? 0;
+    const newTrimS = newSpan.segment.trim_start ?? 0;
+    const delta = newSpan.actualStart - oldSpan.actualStart - (newTrimS - oldTrimS);
+
+    const shiftedS = c.start_seconds + delta;
+    const shiftedE = c.end_seconds + delta;
+    const shiftedMid = 0.5 * (shiftedS + shiftedE);
+
+    // If clip was trimmed past this caption, hide it cleanly instead of bleeding into neighbors
+    if (shiftedMid < newSpan.actualStart - 0.06 || shiftedMid > newSpan.actualEnd + 0.06) {
+      continue;
+    }
+
+    const clampedS = Number(
+      Math.max(newSpan.actualStart, Math.min(newSpan.actualEnd - 0.12, shiftedS)).toFixed(2)
+    );
+    const clampedE = Number(
+      Math.max(clampedS + 0.12, Math.min(newSpan.actualEnd, shiftedE)).toFixed(2)
+    );
+
+    const nextWords = c.words?.map((w) => {
+      const ws = Math.max(clampedS, Math.min(clampedE - 0.04, w.start + delta));
+      const we = Math.max(ws + 0.04, Math.min(clampedE, w.end + delta));
+      return {
+        word: w.word,
+        start: Number(ws.toFixed(3)),
+        end: Number(we.toFixed(3)),
+      };
+    });
+
+    out.push({
+      ...c,
+      start_seconds: clampedS,
+      end_seconds: clampedE,
+      words: nextWords,
+      segment_id: targetSegId,
+    });
+  }
+
+  return out.sort((a, b) => a.start_seconds - b.start_seconds);
 }
 
 /**

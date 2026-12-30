@@ -85,6 +85,7 @@ export interface CaptionTrackItem {
   words?: WordCue[];
   y?: number | null;
   scale?: number | null;
+  segment_id?: string | null;
 }
 
 export interface AudioTrackItem {

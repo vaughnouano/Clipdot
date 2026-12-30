@@ -53,6 +53,7 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import {
   buildAutoCaptionItemsFromWords,
+  buildCaptionItemsFromSegmentWords,
   computeTimelineSpans,
   findActiveCaptionItem,
   findActiveHookItems,
@@ -61,6 +62,7 @@ import {
   getWidePreviewStyle,
   HOOK_STYLE_OPTIONS,
   interpolateShapeAtTime,
+  realignCaptionsForSegmentChange,
   remapCaptionItemWords,
   resolveCaptionPreset,
   upsertShapeKeyframe,
@@ -233,6 +235,7 @@ function serializeCaptionItemsForCompare(items: CaptionTrackItem[]) {
     })),
     y: c.y != null ? Number(c.y.toFixed(3)) : null,
     scale: c.scale != null ? Number(c.scale.toFixed(3)) : null,
+    segment_id: c.segment_id ?? null,
   }));
 }
 
@@ -415,6 +418,8 @@ export function ClipEditorDialog({
   const [captionsCustomized, setCaptionsCustomized] = useState(false);
   const [initialCaptionItemsJson, setInitialCaptionItemsJson] = useState("null");
   const [selectedCaptionId, setSelectedCaptionId] = useState<string | null>(null);
+  const [transcribingSegId, setTranscribingSegId] = useState<string | null>(null);
+  const [captionStatusMsg, setCaptionStatusMsg] = useState<string | null>(null);
 
   // External Music / Audio Tracks (instant zero-render save + live synced preview + FFmpeg amix on export)
   const [audioItems, setAudioItems] = useState<AudioTrackItem[]>([]);
@@ -462,6 +467,9 @@ export function ClipEditorDialog({
   const timelineCanvasRef = useRef<HTMLDivElement | null>(null);
   const desiredLocalSeekRef = useRef<number | null>(null);
   const hydratedClipKeyRef = useRef<string | null>(null);
+  const segmentsRef = useRef<TimelineSegment[]>(segments);
+  segmentsRef.current = segments;
+  const displayedCaptionsRef = useRef<CaptionTrackItem[]>([]);
 
   // Persist resizable studio panel dimensions cleanly across sessions
   useEffect(() => {
@@ -601,6 +609,8 @@ export function ClipEditorDialog({
       setInitialCaptionItemsJson("null");
     }
     setSelectedCaptionId(null);
+    setTranscribingSegId(null);
+    setCaptionStatusMsg(null);
     const initAudios: AudioTrackItem[] = Array.isArray(clip.audio_items)
       ? clip.audio_items.map((a) => ({ ...a }))
       : [];
@@ -695,6 +705,7 @@ export function ClipEditorDialog({
     [words, spans]
   );
   const displayedCaptionItems = captionsCustomized ? captionItems : autoCaptionItems;
+  displayedCaptionsRef.current = displayedCaptionItems;
 
   // Determine which segment is currently under the playhead
   const activeSpan = useMemo(() => {
@@ -1102,6 +1113,20 @@ export function ClipEditorDialog({
     setIsPlaying((prev) => !prev);
   }
 
+  function applySegmentsWithStickyCaptions(
+    nextSegs: TimelineSegment[],
+    splitInfo?: { oldId: string; leftId: string; rightId: string; splitTimelineT: number }
+  ) {
+    const prevSegs = segmentsRef.current;
+    segmentsRef.current = nextSegs;
+    setSegments(nextSegs);
+    if (captionsCustomized) {
+      setCaptionItems((prevCaps) =>
+        realignCaptionsForSegmentChange(prevSegs, nextSegs, prevCaps, splitInfo)
+      );
+    }
+  }
+
   function insertSegmentAt(newSeg: TimelineSegment, position: "before" | "after") {
     const segWithTrans: TimelineSegment = {
       ...newSeg,
@@ -1117,7 +1142,7 @@ export function ClipEditorDialog({
     } else {
       next.splice(baseIdx + 1, 0, segWithTrans);
     }
-    setSegments(next);
+    applySegmentsWithStickyCaptions(next);
     setSelectedSegId(segWithTrans.id);
     setSelectedTransitionSegId(null);
     setSelectedHookId(null);
@@ -1130,6 +1155,106 @@ export function ClipEditorDialog({
     const insertedSpan = nextComputed.spans.find((sp) => sp.segment.id === segWithTrans.id);
     if (insertedSpan) {
       seekToPlayhead(insertedSpan.timelineStart + 0.02, nextComputed.spans);
+    }
+
+    // Automatically generate Whisper word-by-word captions for the added clip in the background
+    // so every added clip behaves just like a generated video!
+    if (captionEnabled && layoutMode !== "uncropped") {
+      void handleAutoCaptionSegment(segWithTrans, next);
+    }
+  }
+
+  async function handleAutoCaptionSegment(
+    targetSeg: TimelineSegment,
+    segListOverride?: TimelineSegment[]
+  ) {
+    if (!clip) return;
+    setTranscribingSegId(targetSeg.id);
+    setCaptionStatusMsg(`Transcribing "${targetSeg.label}"...`);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/transcribe-segment`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            segment_id: targetSeg.id,
+            segment_kind: targetSeg.kind,
+            segment_source_filename: targetSeg.source_filename ?? null,
+            segment_source_video_slug: targetSeg.source_video_slug ?? null,
+            segment_source_clip_index: targetSeg.source_clip_index ?? null,
+            trim_start: targetSeg.trim_start ?? 0,
+            trim_end: targetSeg.trim_end ?? targetSeg.duration,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Auto-captions failed (${res.status})`);
+      }
+      const data = await res.json();
+      const segWords: WordCue[] = Array.isArray(data.words) ? data.words : [];
+
+      const liveSegs = segListOverride ?? segmentsRef.current;
+      const computed = computeTimelineSpans(liveSegs);
+      const currentSpan = computed.spans.find((sp) => sp.segment.id === targetSeg.id);
+      if (!currentSpan) return;
+
+      const newBlocks = buildCaptionItemsFromSegmentWords(
+        segWords,
+        currentSpan.actualStart,
+        currentSpan.effectiveDuration,
+        targetSeg.id
+      );
+
+      // Preserve existing captions on all OTHER clips; replace only captions inside this clip's span
+      const baseExisting = displayedCaptionsRef.current.map((c) => ({
+        ...c,
+        words: c.words ? [...c.words] : undefined,
+      }));
+      const keptOther = baseExisting.filter((c) => {
+        const mid = 0.5 * (c.start_seconds + c.end_seconds);
+        return mid < currentSpan.timelineStart - 0.04 || mid > currentSpan.timelineEnd + 0.04;
+      });
+      const merged = [...keptOther, ...newBlocks].sort((a, b) => a.start_seconds - b.start_seconds);
+
+      setCaptionItems(merged);
+      setCaptionsCustomized(true);
+      setCaptionEnabled(true);
+      if (targetSeg.kind === "main" && words.length === 0 && segWords.length > 0) {
+        setWords(segWords);
+      }
+
+      const secStr = ((Number(data.elapsed_ms) || 0) / 1000).toFixed(1);
+      setCaptionStatusMsg(
+        segWords.length > 0
+          ? `Added ${segWords.length} captioned words (${secStr}s)`
+          : "No spoken words detected in this clip"
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Auto-captions failed.");
+      setCaptionStatusMsg(null);
+    } finally {
+      setTranscribingSegId((cur) => (cur === targetSeg.id ? null : cur));
+    }
+  }
+
+  async function handleAutoCaptionAllClips(onlyMissing = false) {
+    if (!clip || segments.length === 0) return;
+    const computed = computeTimelineSpans(segmentsRef.current);
+    const currentCaps = displayedCaptionsRef.current;
+    const targets = computed.spans.filter((sp) => {
+      if (!onlyMissing) return true;
+      const hasAny = currentCaps.some((c) => {
+        const mid = 0.5 * (c.start_seconds + c.end_seconds);
+        return mid >= sp.timelineStart - 0.04 && mid <= sp.timelineEnd + 0.04;
+      });
+      return !hasAny;
+    });
+    const listToRun = targets.length > 0 ? targets : computed.spans;
+    for (const sp of listToRun) {
+      await handleAutoCaptionSegment(sp.segment);
     }
   }
 
@@ -1178,13 +1303,18 @@ export function ClipEditorDialog({
       thumb_url: rightThumbUrl,
     };
 
-    setSegments((prev) => {
-      const idx = prev.findIndex((s) => s.id === seg.id);
-      if (idx < 0) return prev;
+    const prev = segmentsRef.current;
+    const idx = prev.findIndex((s) => s.id === seg.id);
+    if (idx >= 0) {
       const next = [...prev];
       next.splice(idx, 1, leftHalf, rightHalf);
-      return next;
-    });
+      applySegmentsWithStickyCaptions(next, {
+        oldId: seg.id,
+        leftId: leftHalf.id,
+        rightId: rightHalf.id,
+        splitTimelineT: playhead,
+      });
+    }
     setSelectedSegId(rightId);
     setSelectedTransitionSegId(null);
     setIsPlaying(false);
@@ -1194,17 +1324,18 @@ export function ClipEditorDialog({
     segId: string,
     patch: { transition_type?: TransitionType; transition_duration?: number }
   ) {
-    setSegments((prev) => prev.map((s) => (s.id === segId ? { ...s, ...patch } : s)));
+    const next = segmentsRef.current.map((s) => (s.id === segId ? { ...s, ...patch } : s));
+    applySegmentsWithStickyCaptions(next);
   }
 
   function applyTransitionToAllCuts(tType: TransitionType, tDur: number) {
-    setSegments((prev) =>
-      prev.map((s, idx) =>
-        idx < prev.length - 1
-          ? { ...s, transition_type: tType, transition_duration: tDur }
-          : s
-      )
+    const prev = segmentsRef.current;
+    const next = prev.map((s, idx) =>
+      idx < prev.length - 1
+        ? { ...s, transition_type: tType, transition_duration: tDur }
+        : s
     );
+    applySegmentsWithStickyCaptions(next);
   }
 
   function triggerUpload(position: "before" | "after") {
@@ -1340,9 +1471,14 @@ export function ClipEditorDialog({
   }
 
   function updateSegmentById(segId: string, patch: Partial<TimelineSegment>) {
-    setSegments((prev) =>
-      prev.map((seg) => (seg.id === segId ? { ...seg, ...patch } : seg))
-    );
+    const prev = segmentsRef.current;
+    const next = prev.map((seg) => (seg.id === segId ? { ...seg, ...patch } : seg));
+    if (patch.trim_start !== undefined || patch.trim_end !== undefined) {
+      applySegmentsWithStickyCaptions(next);
+    } else {
+      segmentsRef.current = next;
+      setSegments(next);
+    }
   }
 
   function updateSelectedSegment(patch: Partial<TimelineSegment>) {
@@ -1350,27 +1486,24 @@ export function ClipEditorDialog({
   }
 
   function moveSegment(segId: string, dir: -1 | 1) {
-    setSegments((prev) => {
-      const idx = prev.findIndex((s) => s.id === segId);
-      const target = idx + dir;
-      if (idx < 0 || target < 0 || target >= prev.length) return prev;
-      const next = [...prev];
-      const [moved] = next.splice(idx, 1);
-      next.splice(target, 0, moved);
-      return next;
-    });
+    const prev = segmentsRef.current;
+    const idx = prev.findIndex((s) => s.id === segId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= prev.length) return;
+    const next = [...prev];
+    const [moved] = next.splice(idx, 1);
+    next.splice(target, 0, moved);
+    applySegmentsWithStickyCaptions(next);
   }
 
   function removeSegment(segId: string) {
-    if (segments.length <= 1) return;
-    setSegments((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.filter((s) => s.id !== segId);
-      if (selectedSegId === segId) {
-        setSelectedSegId(next[0]?.id || "main");
-      }
-      return next;
-    });
+    const prev = segmentsRef.current;
+    if (prev.length <= 1) return;
+    const next = prev.filter((s) => s.id !== segId);
+    if (selectedSegId === segId) {
+      setSelectedSegId(next[0]?.id || "main");
+    }
+    applySegmentsWithStickyCaptions(next);
     if (selectedTransitionSegId === segId) setSelectedTransitionSegId(null);
     setPlayhead(0);
     setIsPlaying(false);
@@ -1447,6 +1580,10 @@ export function ClipEditorDialog({
     const origTrimS = origSeg.trim_start ?? 0;
     const origTrimE = origSeg.trim_end ?? origSeg.duration;
     const maxDur = origSeg.duration;
+    const origSegsSnapshot = segments.map((s) => ({ ...s }));
+    const origCapsSnapshot = captionsCustomized
+      ? captionItems.map((c) => ({ ...c, words: c.words ? [...c.words] : undefined }))
+      : null;
 
     setIsPlaying(false);
     setSelectedSegId(segId);
@@ -1471,10 +1608,16 @@ export function ClipEditorDialog({
       lastTrimS = nextS;
       lastTrimE = nextE;
 
-      const updatedSegs = segments.map((s) =>
+      const updatedSegs = origSegsSnapshot.map((s) =>
         s.id === segId ? { ...s, trim_start: nextS, trim_end: nextE } : s
       );
+      segmentsRef.current = updatedSegs;
       setSegments(updatedSegs);
+      if (origCapsSnapshot) {
+        setCaptionItems(
+          realignCaptionsForSegmentChange(origSegsSnapshot, updatedSegs, origCapsSnapshot)
+        );
+      }
 
       // Live frame-accurate monitor scrub right to the trimmed edge!
       const nextComputed = computeTimelineSpans(updatedSegs);
@@ -1561,15 +1704,14 @@ export function ClipEditorDialog({
 
       if (dragging) {
         setDragReorderState(null);
-        const fromIdx = segments.findIndex((s) => s.id === sp.segment.id);
+        const prev = segmentsRef.current;
+        const fromIdx = prev.findIndex((s) => s.id === sp.segment.id);
         if (fromIdx >= 0 && currentDropIdx !== fromIdx && currentDropIdx !== fromIdx + 1) {
-          setSegments((prev) => {
-            const next = [...prev];
-            const [moved] = next.splice(fromIdx, 1);
-            const insertAt = currentDropIdx > fromIdx ? currentDropIdx - 1 : currentDropIdx;
-            next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
-            return next;
-          });
+          const next = [...prev];
+          const [moved] = next.splice(fromIdx, 1);
+          const insertAt = currentDropIdx > fromIdx ? currentDropIdx - 1 : currentDropIdx;
+          next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
+          applySegmentsWithStickyCaptions(next);
         }
         setSelectedSegId(sp.segment.id);
         setSelectedTransitionSegId(null);
@@ -1726,11 +1868,17 @@ export function ClipEditorDialog({
     const base = ensureCustomCaptions();
     const startT = Math.max(0, Math.min(Math.max(0, totalDuration - 0.4), Number(atSec.toFixed(2))));
     const endT = Math.min(totalDuration, Number((startT + Math.min(2.5, Math.max(0.8, totalDuration - startT))).toFixed(2)));
+    const midT = 0.5 * (startT + endT);
+    const ownerSpan =
+      spans.find((sp) => midT >= sp.timelineStart - 0.04 && midT <= sp.timelineEnd + 0.04) ??
+      activeSpan ??
+      spans[0];
     const newItem: CaptionTrackItem = {
       id: `cap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       text: "New Caption",
       start_seconds: startT,
       end_seconds: Math.max(startT + 0.3, endT),
+      segment_id: ownerSpan?.segment.id ?? null,
     };
     setCaptionItems([...base, newItem].sort((a, b) => a.start_seconds - b.start_seconds));
     setCaptionEnabled(true);
@@ -1825,8 +1973,19 @@ export function ClipEditorDialog({
       nextS = Number(nextS.toFixed(2));
       nextE = Number(nextE.toFixed(2));
 
+      const midT = 0.5 * (nextS + nextE);
+      const dropSpan =
+        spans.find((sp) => midT >= sp.timelineStart - 0.04 && midT <= sp.timelineEnd + 0.04) ??
+        spans[0];
       setCaptionItems(
-        baseList.map((c) => (c.id === item.id ? remapCaptionItemWords(item, nextS, nextE) : c))
+        baseList.map((c) =>
+          c.id === item.id
+            ? {
+                ...remapCaptionItemWords(item, nextS, nextE),
+                segment_id: dropSpan?.segment.id ?? item.segment_id ?? null,
+              }
+            : c
+        )
       );
       const tipTime = mode === "right" ? nextE : nextS;
       setActiveTrimTip({
@@ -4838,6 +4997,56 @@ export function ClipEditorDialog({
                   );
                 })()}
 
+                {/* 1-Click Whisper Auto-Captions for This Added Clip */}
+                {(() => {
+                  const selSpan = spans.find((sp) => sp.segment.id === selectedSegment.id);
+                  const existingCapCount = selSpan
+                    ? displayedCaptionItems.filter((c) => {
+                        const mid = 0.5 * (c.start_seconds + c.end_seconds);
+                        return mid >= selSpan.timelineStart - 0.04 && mid <= selSpan.timelineEnd + 0.04;
+                      }).length
+                    : 0;
+                  const isBusy = transcribingSegId === selectedSegment.id;
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2 border border-sky-500/20">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Captions className="h-3.5 w-3.5 text-sky-500" />
+                          <span className="text-xs font-semibold text-foreground">Auto-Captions</span>
+                        </div>
+                        <Badge variant="secondary" className="text-[9.5px] font-mono px-1.5 py-0">
+                          {existingCapCount} blocks
+                        </Badge>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={existingCapCount > 0 ? "outline" : "default"}
+                        className="w-full h-8 rounded-xl text-xs"
+                        onClick={() => handleAutoCaptionSegment(selectedSegment)}
+                        disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                      >
+                        {isBusy ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Transcribing clip...
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="h-3.5 w-3.5" />
+                            {existingCapCount > 0 ? "Re-run Auto-Captions" : "Generate Auto-Captions"}
+                          </>
+                        )}
+                      </Button>
+                      {captionStatusMsg && (
+                        <p className="text-[10px] text-sky-600 dark:text-sky-400 font-medium">
+                          {captionStatusMsg}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <div className="space-y-1.5">
                   <Label className="text-[11px]">Timeline Order</Label>
                   <div className="grid grid-cols-2 gap-2">
@@ -5270,6 +5479,46 @@ export function ClipEditorDialog({
                             disabled={saving || layoutMode === "uncropped"}
                           />
                         </div>
+
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="default"
+                            className="h-7 px-2 text-[10px] rounded-lg"
+                            onClick={() => {
+                              const target = activeSpan?.segment ?? selectedSegment;
+                              if (target) void handleAutoCaptionSegment(target);
+                            }}
+                            disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                            title="Run local Whisper auto-captions on the clip under the playhead"
+                          >
+                            {transcribingSegId !== null ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            Auto-Caption Clip
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-[10px] rounded-lg"
+                            onClick={() => void handleAutoCaptionAllClips(true)}
+                            disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                            title="Auto-caption every clip on the timeline that doesn't have captions yet"
+                          >
+                            <Captions className="h-3 w-3 text-sky-500" />
+                            Caption All Clips
+                          </Button>
+                        </div>
+
+                        {captionStatusMsg && (
+                          <p className="text-[10px] text-sky-600 dark:text-sky-400 font-medium">
+                            {captionStatusMsg}
+                          </p>
+                        )}
 
                         <div className="flex items-center justify-between gap-1.5">
                           <Button
@@ -6103,6 +6352,25 @@ export function ClipEditorDialog({
               >
                 <Plus className="h-3 w-3 text-sky-500" />
                 Caption
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[10.5px] rounded-lg gap-1 border-sky-500/35 text-sky-600 dark:text-sky-400"
+                onClick={() => {
+                  const target = activeSpan?.segment ?? selectedSegment;
+                  if (target) void handleAutoCaptionSegment(target);
+                }}
+                disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                title="Generate Whisper word-by-word auto-captions for the current clip under the playhead"
+              >
+                {transcribingSegId !== null ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Captions className="h-3 w-3" />
+                )}
+                {transcribingSegId !== null ? "Captioning..." : "Auto-Caps"}
               </Button>
               <Button
                 type="button"

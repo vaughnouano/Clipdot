@@ -826,6 +826,7 @@ class CaptionTrackItemPayload(BaseModel):
     words: list[WordCuePayload] | None = None
     y: float | None = Field(default=None, ge=0.12, le=0.92)
     scale: float | None = Field(default=None, ge=0.65, le=1.55)
+    segment_id: str | None = Field(default=None, max_length=64)
 
 
 class AudioTrackItemPayload(BaseModel):
@@ -896,6 +897,17 @@ class TrackShapeRequest(BaseModel):
     game_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     game_zoom: float = Field(default=1.1, ge=1.0, le=2.5)
+
+
+class TranscribeSegmentRequest(BaseModel):
+    segment_id: str = Field(..., min_length=1, max_length=64)
+    segment_kind: Literal["main", "attachment", "library_clip", "source_range"] = "main"
+    segment_source_filename: str | None = None
+    segment_source_video_slug: str | None = None
+    segment_source_clip_index: int | None = None
+    trim_start: float = Field(default=0.0, ge=0.0)
+    trim_end: float | None = Field(default=None, ge=0.1)
+    whisper_model: str | None = None
 
 
 class UpdateClipRequest(BaseModel):
@@ -2989,6 +3001,124 @@ def api_track_shape_region(
         "sampled_frames": res.sampled_frames,
         "confidence": res.confidence,
         "elapsed_ms": res.elapsed_ms,
+    }
+
+
+@app.post("/api/clips/{video_slug}/{clip_index}/transcribe-segment")
+def api_transcribe_timeline_segment(
+    video_slug: str, clip_index: int, payload: TranscribeSegmentRequest
+) -> dict[str, Any]:
+    """
+    Transcribe word-level auto-captions for ANY timeline clip (main, full-video range,
+    uploaded attachment, or library clip) so every added clip behaves identically to generated clips.
+    """
+    hw = detect_hardware()
+    if not hw.ffmpeg_available:
+        raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
+
+    folder, _manifest_path, data = _load_manifest_or_404(video_slug)
+    clips: list[dict[str, Any]] = data.get("clips", [])
+    target = next((c for c in clips if int(c.get("index", -1)) == clip_index), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
+
+    ws_dir = _clip_workspace_dir(folder, clip_index)
+    ws_raw_clip = ws_dir / "raw_clip.mp4"
+    existing_clip_file = Path(str(target.get("file_path") or ""))
+
+    t0 = time.monotonic()
+    trim_s = max(0.0, float(payload.trim_start))
+    trim_e = float(payload.trim_end) if payload.trim_end is not None else None
+    slice_dur = max(0.2, trim_e - trim_s) if (trim_e is not None and trim_e > trim_s + 0.1) else None
+
+    # Fast cache hit for library clips that already have Whisper words.json on disk!
+    if (
+        payload.segment_kind == "library_clip"
+        and payload.segment_source_video_slug
+        and payload.segment_source_clip_index
+    ):
+        try:
+            lib_folder = _resolve_output_folder(payload.segment_source_video_slug)
+            lib_ws = _clip_workspace_dir(lib_folder, int(payload.segment_source_clip_index))
+            cached_lib_words = _load_workspace_words(lib_ws)
+            if cached_lib_words:
+                end_bound = trim_e if trim_e is not None else 1e9
+                sliced: list[dict[str, Any]] = []
+                for w in cached_lib_words:
+                    mid = 0.5 * (w.start + w.end)
+                    if mid >= trim_s - 0.03 and mid <= end_bound + 0.03:
+                        rel_s = max(0.0, w.start - trim_s)
+                        rel_e = max(rel_s + 0.04, w.end - trim_s)
+                        if slice_dur is not None:
+                            rel_e = min(slice_dur, rel_e)
+                        sliced.append(
+                            {
+                                "word": w.word,
+                                "start": round(rel_s, 3),
+                                "end": round(rel_e, 3),
+                            }
+                        )
+                return {
+                    "segment_id": payload.segment_id,
+                    "words": sliced,
+                    "device": "cached",
+                    "elapsed_ms": int(round((time.monotonic() - t0) * 1000)),
+                }
+        except HTTPException:
+            pass
+
+    video_path: Path | None = None
+    if payload.segment_kind == "main":
+        video_path = ws_raw_clip if ws_raw_clip.is_file() else existing_clip_file
+    elif payload.segment_kind == "attachment" and payload.segment_source_filename:
+        att_dir = _clip_attachments_dir(folder, clip_index).resolve()
+        cand = (att_dir / payload.segment_source_filename).resolve()
+        if str(cand).startswith(str(att_dir)) and cand.is_file():
+            video_path = cand
+    elif (
+        payload.segment_kind == "library_clip"
+        and payload.segment_source_video_slug
+        and payload.segment_source_clip_index
+    ):
+        video_path = _resolve_library_clip_path(
+            payload.segment_source_video_slug, int(payload.segment_source_clip_index)
+        )
+    elif payload.segment_kind == "source_range":
+        src_slug = payload.segment_source_video_slug or video_slug
+        video_path = _resolve_cached_source_video(src_slug)
+
+    if not video_path or not video_path.is_file():
+        raise HTTPException(status_code=404, detail="Video segment source not found for auto-captions.")
+
+    w_model = (payload.whisper_model or str(data.get("whisper_model") or DEFAULT_WHISPER_MODEL)).strip()
+    if w_model not in WHISPER_MODELS:
+        w_model = DEFAULT_WHISPER_MODEL
+
+    try:
+        words, device_used = transcribe_clip_words(
+            clip_path=video_path,
+            model_size=w_model,
+            start_seconds=trim_s if trim_s > 0.02 else None,
+            duration_seconds=slice_dur,
+        )
+    except Exception as exc:
+        logger.exception("Segment auto-caption failed for %s #%d (%s)", video_slug, clip_index, payload.segment_id)
+        raise HTTPException(status_code=500, detail=f"Auto-captions failed: {exc}") from exc
+
+    # If transcribing an uncaptioned main clip from start (e.g. Manual Studio), persist words.json too
+    if payload.segment_kind == "main" and trim_s <= 0.05 and words:
+        existing_ws_words = _load_workspace_words(ws_dir)
+        if not existing_ws_words:
+            _save_workspace_words(ws_dir, words)
+
+    return {
+        "segment_id": payload.segment_id,
+        "words": [
+            {"word": w.word, "start": round(w.start, 3), "end": round(w.end, 3)}
+            for w in words
+        ],
+        "device": device_used,
+        "elapsed_ms": int(round((time.monotonic() - t0) * 1000)),
     }
 
 

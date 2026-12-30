@@ -3011,6 +3011,178 @@ def test_fastapi_manual_studio_instant_short_video_import_and_export(
     )
 
 
+def test_fastapi_transcribe_added_segment_and_sticky_caption_segment_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Added clips (Full Video / Upload / Library) transcribe identically to generated clips and persist segment_id."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    import server
+
+    hw = config.detect_hardware()
+    if not hw.ffmpeg_available:
+        pytest.skip("FFmpeg not installed")
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "added_caps_demo_777"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    att_dir = ws_dir / "attachments"
+    att_dir.mkdir(parents=True)
+    fake_temp.mkdir(parents=True)
+
+    sample_mp4 = ws_dir / "raw_clip.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4.0:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(sample_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    att_mp4 = att_dir / "added_broll.mp4"
+    att_mp4.write_bytes(sample_mp4.read_bytes())
+    out_mp4 = slug_dir / "01_main_clip.mp4"
+    out_mp4.write_bytes(sample_mp4.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Main", "start": 0.2, "end": 0.8, "probability": 0.99}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Added Caps Demo",
+        "video_url": "https://www.youtube.com/watch?v=caps777",
+        "video_duration": 30.0,
+        "caption_preset": "Clean Bold White",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Main Clip",
+                "start_seconds": 0.0,
+                "end_seconds": 4.0,
+                "virality_score": 9,
+                "reason": "Testing added clip auto-captions.",
+                "file_path": str(out_mp4),
+                "word_count": 1,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_transcribe(
+        clip_path: Path,
+        model_size: str = "base",
+        cancel_event=None,
+        start_seconds: float | None = None,
+        duration_seconds: float | None = None,
+    ):
+        captured_calls.append(
+            {
+                "path": clip_path.name,
+                "start": start_seconds,
+                "dur": duration_seconds,
+            }
+        )
+        return (
+            [
+                transcriber.WordTimestamp("Added", 0.15, 0.55, 0.98),
+                transcriber.WordTimestamp("Clip", 0.6, 1.05, 0.99),
+            ],
+            "cpu",
+        )
+
+    monkeypatch.setattr(server, "transcribe_clip_words", _fake_transcribe)
+
+    client = TestClient(server.app)
+
+    # 1. Transcribe trimmed slice [1.0, 3.0] of an added attachment clip
+    tr_resp = client.post(
+        "/api/clips/added_caps_demo_777/1/transcribe-segment",
+        json={
+            "segment_id": "att_1",
+            "segment_kind": "attachment",
+            "segment_source_filename": "added_broll.mp4",
+            "trim_start": 1.0,
+            "trim_end": 3.0,
+        },
+    )
+    assert tr_resp.status_code == 200, tr_resp.text
+    tbody = tr_resp.json()
+    assert tbody["segment_id"] == "att_1"
+    assert [w["word"] for w in tbody["words"]] == ["Added", "Clip"]
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["path"] == "added_broll.mp4"
+    assert captured_calls[0]["start"] == 1.0
+    assert captured_calls[0]["dur"] == 2.0
+
+    # 2. Library clip reuses cached words.json in 0ms without invoking Whisper!
+    lib_resp = client.post(
+        "/api/clips/added_caps_demo_777/1/transcribe-segment",
+        json={
+            "segment_id": "lib_1",
+            "segment_kind": "library_clip",
+            "segment_source_video_slug": "added_caps_demo_777",
+            "segment_source_clip_index": 1,
+            "trim_start": 0.0,
+            "trim_end": 4.0,
+        },
+    )
+    assert lib_resp.status_code == 200, lib_resp.text
+    assert lib_resp.json()["device"] == "cached"
+    assert [w["word"] for w in lib_resp.json()["words"]] == ["Main"]
+    assert len(captured_calls) == 1  # Whisper was NOT called!
+
+    # 3. Save sticky captions carrying `segment_id` -> persists cleanly on reload
+    save_resp = client.patch(
+        "/api/clips/added_caps_demo_777/1",
+        json={
+            "clip_title": "Main Clip",
+            "reason": "Testing added clip auto-captions.",
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "layout_mode": "fill",
+            "caption_items": [
+                {
+                    "id": "cap_att_1",
+                    "text": "Added Clip",
+                    "start_seconds": 0.15,
+                    "end_seconds": 1.05,
+                    "segment_id": "att_1",
+                }
+            ],
+        },
+    )
+    assert save_resp.status_code == 200, save_resp.text
+    saved_caps = save_resp.json()["clip"]["caption_items"]
+    assert saved_caps[0]["segment_id"] == "att_1"
+
+
+
 
 
 
