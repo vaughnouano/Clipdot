@@ -262,7 +262,7 @@ export function ManualStudioDrawer({
             title="Manual Studio — edit local videos directly"
             className="shift-knob-3d h-14 w-14 rounded-full text-foreground flex items-center justify-center cursor-pointer transition-all duration-200 ease-out disabled:opacity-40 disabled:pointer-events-none"
           >
-            <ShiftKnobIcon className="relative z-10 h-7 w-7 transition-transform duration-200 group-hover:scale-105 drop-shadow-[0_1px_1px_rgba(255,255,255,0.55)] dark:drop-shadow-[0_1.5px_2px_rgba(0,0,0,0.85)]" />
+            <ShiftKnobIcon className="relative z-10 h-7 w-7 transition-transform duration-200 group-hover:scale-105" />
           </button>
         </div>
       )}
