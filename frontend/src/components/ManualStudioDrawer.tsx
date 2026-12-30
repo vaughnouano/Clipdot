@@ -1,8 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Captions,
-  ChevronLeft,
   ChevronRight,
   Film,
   Loader2,
@@ -25,6 +24,59 @@ import type {
   LayoutMode,
   RenderedClip,
 } from "@/types";
+
+function ShiftKnobIcon({ className = "h-7 w-7" }: { className?: string }) {
+  return (
+    <svg
+      version="1.1"
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 104.1265496979895 102.24804876293047"
+      className={className}
+      aria-hidden="true"
+    >
+      <g strokeLinecap="round">
+        <g transform="translate(10.376451528031794 24.020387634761846) rotate(0 39.7615956729378 26.91009884736627)">
+          <path
+            d="M0 0 C1.1 12.3, 1.89 23.98, -0.23 28.95 M0 0 C-0.05 9.87, -0.64 20.45, -0.23 28.95 M-0.23 28.95 C7.79 28.15, 18.53 29.38, 26.8 29.62 M-0.23 28.95 C8.24 29.58, 16.85 29.4, 26.8 29.62 M26.8 29.62 C27.04 15.54, 26.29 2.45, 25.42 -14.02 M26.8 29.62 C26.58 17.66, 25.25 5.32, 25.42 -14.02 M25.42 -14.02 C25.48 12.65, 26.18 37.39, 25.19 65.58 M25.42 -14.02 C26.62 2.17, 25.13 17.44, 25.19 65.58 M25.19 65.58 C25.57 54.69, 24.97 46.18, 27.5 28.95 M25.19 65.58 C25.93 55.22, 25.5 44.84, 27.5 28.95 M27.5 28.95 C35.46 28.92, 43.14 28.26, 50.37 28.27 M27.5 28.95 C36.6 28.23, 43.45 27.48, 50.37 28.27 M50.37 28.27 C50.94 20.26, 53.06 8.67, 51.06 -10.63 M50.37 28.27 C51.67 13.58, 51.69 1.57, 51.06 -10.63 M51.06 -10.63 C52.27 6.28, 53.22 22.2, 51.99 61.96 M51.06 -10.63 C50.56 5.65, 51.41 23.17, 51.99 61.96 M51.99 61.96 C51.36 52.16, 51.1 43.65, 51.76 26.68 M51.99 61.96 C51.28 50.87, 52.19 38.38, 51.76 26.68 M51.76 26.68 C60.19 25.22, 65.77 27.13, 79.48 26.91 M51.76 26.68 C61.98 27.22, 74.07 25.97, 79.48 26.91 M79.48 26.91 C78.7 16.67, 80.73 5.14, 79.48 -13.57 M79.48 26.91 C79.9 18.82, 78.21 10.47, 79.48 -13.57 M79.48 -13.57 C79.36 5.23, 79.63 26.98, 79.02 67.84 M79.48 -13.57 C78.93 19.41, 79.61 51, 79.02 67.84"
+            stroke="currentColor"
+            strokeWidth="4"
+            fill="none"
+          />
+        </g>
+      </g>
+      <g strokeLinecap="round">
+        <g transform="translate(10.45021543565781 24.298268097268647) rotate(0 0.573793396579731 -6.426785695173976)">
+          <path
+            d="M0 0 C0.96 -3.69, 0.95 -8.62, 1.15 -12.85 M0 0 C0.29 -4.02, 0.93 -8.28, 1.15 -12.85"
+            stroke="currentColor"
+            strokeWidth="4"
+            fill="none"
+          />
+        </g>
+      </g>
+      <g strokeLinecap="round">
+        <g transform="translate(13.816923700057487 20.822458380472654) rotate(0 39.87200450514956 30.349874286500835)">
+          <path
+            d="M0 0 C0.04 5.66, 1.43 13.41, -0.23 28.74 M0 0 C-0.92 10.29, -0.51 21.21, -0.23 28.74 M-0.23 28.74 C9.7 29.81, 18.33 29.03, 26.8 29.41 M-0.23 28.74 C7.34 29.01, 15.39 28.93, 26.8 29.41 M26.8 29.41 C27.16 16.3, 27.1 6.74, 25.42 -10.73 M26.8 29.41 C27.03 16.21, 26.42 1.41, 25.42 -10.73 M25.42 -10.73 C24.86 16.13, 23.01 44.82, 25.19 68.89 M25.42 -10.73 C25.11 7.97, 25.72 28.23, 25.19 68.89 M25.19 68.89 C26.75 52.39, 28.12 39.44, 27.5 28.74 M25.19 68.89 C26.36 55.01, 26.96 40.9, 27.5 28.74 M27.5 28.74 C32.53 27.5, 37.3 27.25, 50.37 28.07 M27.5 28.74 C33.13 29.58, 36.98 29.01, 50.37 28.07 M50.37 28.07 C48.34 19.88, 51.99 7.24, 50.48 -7.65 M50.37 28.07 C50.87 17.72, 50.94 5.09, 50.48 -7.65 M50.48 -7.65 C49.35 10.85, 50.34 27.26, 51.99 65.01 M50.48 -7.65 C50.54 8.93, 51.15 26.81, 51.99 65.01 M51.99 65.01 C53.36 55.76, 51.64 45.02, 51.76 26.49 M51.99 65.01 C50.92 51.69, 51.77 39.71, 51.76 26.49 M51.76 26.49 C62.48 27.15, 69.77 26.19, 79.48 26.72 M51.76 26.49 C59.63 27.25, 66.85 25.84, 79.48 26.72 M79.48 26.72 C80.42 11.01, 80.74 -1.96, 79.48 -10.57 M79.48 26.72 C79.03 14.9, 80.26 3.86, 79.48 -10.57 M79.48 -10.57 C80.03 18.33, 78.03 47.9, 78.73 71.43 M79.48 -10.57 C78.42 10.19, 79.41 32.26, 78.73 71.43"
+            stroke="currentColor"
+            strokeWidth="4"
+            fill="none"
+          />
+        </g>
+      </g>
+      <g strokeLinecap="round">
+        <g transform="translate(13.890687607684413 21.09836689122767) rotate(0 0.4314725474196166 -5.074112109335374)">
+          <path
+            d="M0 0 C0.65 -3.03, 0.91 -7.03, 0.86 -10.15 M0 0 C0.19 -2.19, 0.53 -4.58, 0.86 -10.15"
+            stroke="currentColor"
+            strokeWidth="4"
+            fill="none"
+          />
+        </g>
+      </g>
+    </svg>
+  );
+}
 
 interface ManualStudioDrawerProps {
   open: boolean;
@@ -68,7 +120,6 @@ export function ManualStudioDrawer({
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const pullStartXRef = useRef<number | null>(null);
 
   // Close drawer with Escape when on the launch screen (editor handles its own Escape/buttons)
   useEffect(() => {
@@ -181,26 +232,6 @@ export function ManualStudioDrawer({
     }
   }
 
-  function handleEdgePointerDown(e: React.PointerEvent) {
-    if (disabled || !proEnabled) return;
-    pullStartXRef.current = e.clientX;
-    const onMove = (ev: PointerEvent) => {
-      if (pullStartXRef.current !== null && pullStartXRef.current - ev.clientX > 32) {
-        pullStartXRef.current = null;
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        onOpenChange(true);
-      }
-    };
-    const onUp = () => {
-      pullStartXRef.current = null;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  }
-
   function handleCloseDrawer() {
     if (importing) return;
     onOpenChange(false);
@@ -214,36 +245,27 @@ export function ManualStudioDrawer({
   return (
     <>
       {/* =================================================================
-          SUBTLE FULL-HEIGHT RIGHT-EDGE GRADIENT PULL CURTAIN (Not a button!)
+          FLOATING BOTTOM-RIGHT MANUAL SHIFT-KNOB CIRCLE BUTTON
          ================================================================= */}
       {!open && proEnabled && (
-        <div
-          role="button"
-          tabIndex={disabled ? -1 : 0}
-          aria-label="Open Manual Studio"
-          title="Pull or click to slide open Manual Studio"
-          onPointerDown={handleEdgePointerDown}
-          onClick={() => !disabled && onOpenChange(true)}
-          onKeyDown={(e) => {
-            if (!disabled && (e.key === "Enter" || e.key === " ")) {
-              e.preventDefault();
-              onOpenChange(true);
-            }
-          }}
-          className={`group fixed top-0 right-0 bottom-0 z-40 w-11 hover:w-14 transition-all duration-300 ease-out flex items-center justify-end pr-1.5 select-none outline-none ${
-            disabled ? "pointer-events-none opacity-35" : "cursor-w-resize"
-          } bg-gradient-to-l from-foreground/[0.15] via-foreground/[0.045] to-transparent hover:from-foreground/[0.24] hover:via-foreground/[0.08] dark:from-black/80 dark:via-black/32 dark:to-transparent dark:hover:from-black/95 dark:hover:via-black/45`}
-        >
-          {/* Whisper-thin ambient edge highlight on hover */}
-          <div className="pointer-events-none absolute top-0 right-0 bottom-0 w-[1.5px] bg-gradient-to-b from-transparent via-foreground/20 to-transparent opacity-50 group-hover:opacity-100 transition-opacity" />
+        <div className="fixed bottom-6 right-6 z-40 group flex items-center gap-2.5">
+          {/* Subtle floating label that softly glides out on hover */}
+          <span className="pointer-events-none opacity-0 translate-x-2 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-200 rounded-full surface-glass px-3 py-1.5 text-[11.5px] font-medium tracking-[-0.01em] text-foreground shadow-[0_4px_14px_-2px_rgba(0,0,0,0.18)] whitespace-nowrap">
+            Manual Studio
+          </span>
 
-          {/* Vertically centered rotated label + subtle pull chevron */}
-          <div className="flex flex-col items-center justify-center gap-2.5 text-foreground/60 group-hover:text-foreground transition-all duration-300">
-            <ChevronLeft className="h-3.5 w-3.5 opacity-65 group-hover:opacity-100 group-hover:-translate-x-1 transition-all duration-300" />
-            <span className="[writing-mode:vertical-rl] rotate-180 text-[11px] font-medium tracking-[0.14em] uppercase whitespace-nowrap">
-              Manual Studio
-            </span>
-          </div>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => !disabled && onOpenChange(true)}
+            aria-label="Open Manual Studio"
+            title="Manual Studio — edit local videos directly"
+            className="relative h-14 w-14 rounded-full bg-card/95 backdrop-blur-md border border-border/90 text-foreground flex items-center justify-center cursor-pointer transition-all duration-200 ease-out shadow-[0_8px_22px_-4px_rgba(0,0,0,0.24),0_2px_6px_-1px_rgba(0,0,0,0.14),inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[0_10px_26px_-4px_rgba(0,0,0,0.72),0_2px_8px_-1px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.12)] hover:-translate-y-0.5 hover:border-foreground/35 active:translate-y-0 active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
+          >
+            {/* Subtle concentric machined shift-knob inner ring */}
+            <span className="pointer-events-none absolute inset-1.5 rounded-full border border-dashed border-foreground/15 group-hover:border-foreground/30 transition-colors" />
+            <ShiftKnobIcon className="h-7 w-7 transition-transform duration-200 group-hover:scale-105" />
+          </button>
         </div>
       )}
 
