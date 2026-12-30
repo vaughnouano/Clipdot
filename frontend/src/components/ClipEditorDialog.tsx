@@ -186,6 +186,8 @@ interface ClipEditorDialogProps {
   allJobs: ClipJobGroup[];
   initialTab?: EditorTab;
   open: boolean;
+  embedded?: boolean;
+  exitLabel?: string;
   onOpenChange: (open: boolean) => void;
   onSave: (clip: RenderedClip, payload: ClipEditPayload) => Promise<void>;
   onGenerateThumbnail: (clip: RenderedClip, payload: ThumbnailGeneratePayload) => Promise<RenderedClip>;
@@ -307,6 +309,8 @@ export function ClipEditorDialog({
   allJobs,
   initialTab = "overlays",
   open,
+  embedded = false,
+  exitLabel = "Close",
   onOpenChange,
   onSave,
   onGenerateThumbnail,
@@ -2498,8 +2502,8 @@ export function ClipEditorDialog({
       setError("Clip title cannot be empty.");
       return;
     }
-    if (endSec <= startSec + 2) {
-      setError("End time must be at least 2 seconds after start time.");
+    if (endSec <= startSec + 0.4) {
+      setError("End time must be at least 0.4 seconds after start time.");
       return;
     }
 
@@ -2621,20 +2625,9 @@ export function ClipEditorDialog({
   const activeCaptionEffectiveScale = activeCaptionState?.item.scale ?? captionScale;
   const activeCaptionPreviewPx = Math.round(14 * activeCaptionEffectiveScale * 10) / 10;
 
-  return (
-    <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
-      <DialogContent
-        hideClose
-        className="inset-0 left-0 top-0 translate-x-0 translate-y-0 w-screen max-w-none h-screen max-h-none p-0 gap-0 flex flex-col overflow-hidden rounded-none border-0"
-      >
-        <DialogTitle className="sr-only">
-          Clipdot Studio — Edit Clip #{String(clip.index).padStart(2, "0")}
-        </DialogTitle>
-        <DialogDescription className="sr-only">
-          CapCut-style instant timeline editor for inserting clips before/after, editing hook banner, captions, framing, and cover thumbnail.
-        </DialogDescription>
-
-        {/* Hidden local video uploader for + Insert Before / + Insert After */}
+  const studioWorkspace = (
+    <>
+        {/* Hidden local video uploader for + Add Clip */}
         <input
           ref={uploadInputRef}
           type="file"
@@ -2720,7 +2713,7 @@ export function ClipEditorDialog({
                 onClick={() => onOpenChange(false)}
                 disabled={saving}
               >
-                Close
+                {exitLabel}
               </Button>
             )}
 
@@ -6894,6 +6887,30 @@ export function ClipEditorDialog({
             </div>
           </div>
         </footer>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="w-full h-full bg-background text-foreground flex flex-col overflow-hidden">
+        {studioWorkspace}
+      </div>
+    );
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
+      <DialogContent
+        hideClose
+        className="inset-0 left-0 top-0 translate-x-0 translate-y-0 w-screen max-w-none h-screen max-h-none p-0 gap-0 flex flex-col overflow-hidden rounded-none border-0"
+      >
+        <DialogTitle className="sr-only">
+          Clipdot Studio — Edit Clip #{String(clip.index).padStart(2, "0")}
+        </DialogTitle>
+        <DialogDescription className="sr-only">
+          CapCut-style instant timeline editor for adding clips, editing hook banners, captions, shapes, framing, and cover thumbnails.
+        </DialogDescription>
+        {studioWorkspace}
       </DialogContent>
     </Dialog>
   );

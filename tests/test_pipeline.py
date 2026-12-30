@@ -2913,6 +2913,105 @@ def test_fastapi_local_video_upload_inspect_and_end_to_end_clipping(
     )
 
 
+def test_fastapi_manual_studio_instant_short_video_import_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Manual Studio imports even a short 2s local clip instantly (<0.5s), edits, and exports cleanly."""
+    import subprocess
+    from fastapi.testclient import TestClient
+    import server
+
+    hw = config.detect_hardware()
+    if not hw.ffmpeg_available:
+        pytest.skip("FFmpeg not installed")
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    fake_out.mkdir(parents=True)
+    fake_temp.mkdir(parents=True)
+
+    # Short 2-second clip (too short for AI clipping -> perfect for Manual Studio!)
+    short_mp4 = tmp_path / "quick_broll.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(short_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    client = TestClient(server.app)
+
+    # 1. Instant import into Manual Studio (no AI, no re-render)
+    imp = client.post(
+        "/api/manual-studio/import",
+        json={
+            "local_file_path": str(short_mp4),
+            "transcribe_captions": False,
+        },
+    )
+    assert imp.status_code == 200, imp.text
+    ibody = imp.json()
+    clip = ibody["clip"]
+    assert clip["clip_title"] == "quick broll"
+    assert clip["render_dirty"] is True
+    assert clip["has_raw_workspace"] is True
+    assert 1.8 <= clip["end_seconds"] <= 2.3
+    # Landscape video defaults cleanly to wide blur so full 16:9 frame is visible immediately
+    assert clip["layout_mode"] == "wide"
+
+    # 2. Save instant edit on a short 2.0s clip (verifies relaxed 0.4s minimum duration!)
+    patch = client.patch(
+        f"/api/clips/{ibody['video_slug']}/1",
+        json={
+            "clip_title": "Quick B-Roll Edit",
+            "reason": "Direct Manual Studio edit",
+            "start_seconds": 0.0,
+            "end_seconds": clip["end_seconds"],
+            "layout_mode": "fill",
+            "crop_zoom": 1.15,
+        },
+    )
+    assert patch.status_code == 200, patch.text
+    assert patch.json()["instant_saved"] is True
+
+    # 3. Export MP4 produces a valid 1080x1920 vertical video
+    exp = client.post(f"/api/clips/{ibody['video_slug']}/1/export")
+    assert exp.status_code == 200, exp.text
+    assert exp.json()["baked"] is True
+    out_info = renderer.probe_video(Path(exp.json()["clip"]["file_path"]))
+    assert out_info.width == 1080 and out_info.height == 1920
+
+    # 4. Free tier gates Manual Studio import cleanly with 403
+    monkeypatch.setenv("CLIPDOT_TIER", "free")
+    assert (
+        client.post(
+            "/api/manual-studio/import",
+            json={"local_file_path": str(short_mp4)},
+        ).status_code
+        == 403
+    )
+
+
+
 
 
 

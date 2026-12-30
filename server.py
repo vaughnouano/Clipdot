@@ -291,7 +291,7 @@ def _resolve_cached_source_video(video_slug: str) -> Path | None:
 
     source_type = str(data.get("source_type") or "youtube")
     video_url = str(data.get("video_url") or "")
-    if source_type == "local_file" and video_url:
+    if source_type in ("local_file", "manual_studio") and video_url:
         local_p = Path(video_url)
         if local_p.is_file() and local_p.stat().st_size > 0:
             return local_p
@@ -732,6 +732,15 @@ class ApiKeyPayload(BaseModel):
 
 class LocalVideoInspectRequest(BaseModel):
     path: str = Field(..., min_length=1, max_length=2000)
+
+
+class ManualStudioImportRequest(BaseModel):
+    local_file_path: str = Field(..., min_length=1, max_length=2000)
+    clip_title: str | None = Field(default=None, max_length=160)
+    layout_mode: Literal["fill", "split", "wide", "uncropped"] = DEFAULT_LAYOUT_MODE
+    transcribe_captions: bool = False
+    whisper_model: str = DEFAULT_WHISPER_MODEL
+    caption_preset: str = DEFAULT_CAPTION_PRESET
 
 
 class OllamaUrlPayload(BaseModel):
@@ -1622,6 +1631,190 @@ async def api_upload_local_video(file: UploadFile = File(...)) -> dict[str, Any]
         dest_path.unlink(missing_ok=True)
         raise
     return {"video": video_info}
+
+
+@app.post("/api/manual-studio/import")
+def api_manual_studio_import(payload: ManualStudioImportRequest) -> dict[str, Any]:
+    """
+    Instantly import a local video directly into the Manual Studio editor without running AI clipping.
+
+    Ideal for short clips, B-roll, or direct manual edits: copies/remuxes into `.workspace/clip_01/raw_clip.mp4`,
+    optionally runs Whisper word transcription (or loads sidecar .srt/.vtt), and opens immediately with 0s render.
+    """
+    if not has_feature("pro_local_video_upload"):
+        raise HTTPException(status_code=403, detail="Manual Studio local import requires Clipdot Pro.")
+    hw = detect_hardware()
+    if not hw.ffmpeg_available:
+        raise HTTPException(status_code=400, detail=FFMPEG_INSTALL_HINT)
+
+    src_path = Path(payload.local_file_path).resolve()
+    vid_info = _build_local_video_info(src_path, uploaded=False)
+
+    clip_title = (payload.clip_title or "").strip() or str(vid_info["title"])
+    duration = max(0.5, float(vid_info["duration"]))
+
+    # Create a clean unique manual project folder in output/
+    slug_base = slugify(clip_title, max_len=36) or "manual_edit"
+    video_slug = f"{slug_base}_manual_{uuid.uuid4().hex[:6]}"
+    output_folder = OUTPUT_DIR / video_slug
+    ws_dir = _clip_workspace_dir(output_folder, 1)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws_raw_clip = ws_dir / "raw_clip.mp4"
+
+    # Instant copy for .mp4; fast stream-remux for .mkv/.mov/.webm/.avi so WebView2 plays smoothly
+    if src_path.suffix.lower() == ".mp4":
+        shutil.copy2(src_path, ws_raw_clip)
+    else:
+        import subprocess as _sp
+
+        from src.config import SUBPROCESS_FLAGS as _SFLAGS
+
+        remux_cmd = [
+            hw.ffmpeg_path or "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_path),
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(ws_raw_clip),
+        ]
+        proc = _sp.run(remux_cmd, capture_output=True, check=False, creationflags=_SFLAGS)
+        if proc.returncode != 0 or not ws_raw_clip.is_file() or ws_raw_clip.stat().st_size == 0:
+            fallback_cmd = [
+                hw.ffmpeg_path or "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(src_path),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "21",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                str(ws_raw_clip),
+            ]
+            proc2 = _sp.run(fallback_cmd, capture_output=True, check=False, creationflags=_SFLAGS)
+            if proc2.returncode != 0 or not ws_raw_clip.is_file():
+                err = proc2.stderr.decode("utf-8", errors="replace").strip()
+                raise HTTPException(status_code=400, detail=f"Could not import video: {err[:240]}")
+
+    # Lightweight preview MP4 (zero re-render — Export MP4 bakes 1080x1920 + edits on demand)
+    clip_filename = f"01_{slugify(clip_title, max_len=40)}.mp4"
+    initial_mp4 = output_folder / clip_filename
+    shutil.copy2(ws_raw_clip, initial_mp4)
+
+    words: list[WordTimestamp] = []
+    whisper_device = "skipped"
+    if payload.transcribe_captions:
+        words, whisper_device = transcribe_clip_words(
+            clip_path=ws_raw_clip,
+            model_size=payload.whisper_model,
+        )
+    else:
+        # Auto-load matching sidecar .srt/.vtt word cues if present
+        for ext in (".srt", ".vtt"):
+            sidecar = src_path.with_suffix(ext)
+            if sidecar.is_file():
+                from src.downloader import parse_subtitle_file
+
+                segs = parse_subtitle_file(sidecar)
+                for seg in segs:
+                    toks = seg.text.strip().split()
+                    if not toks:
+                        continue
+                    step = max(0.05, (seg.end - seg.start) / len(toks))
+                    for ti, tok in enumerate(toks):
+                        words.append(
+                            WordTimestamp(
+                                word=tok,
+                                start=round(seg.start + ti * step, 3),
+                                end=round(seg.start + (ti + 1) * step, 3),
+                                probability=1.0,
+                            )
+                        )
+                if words:
+                    whisper_device = "sidecar"
+                break
+
+    _save_workspace_words(ws_dir, words)
+
+    # Smart default framing: widescreen videos default to wide blur so the whole frame is visible immediately
+    is_landscape = int(vid_info["width"]) > int(vid_info["height"])
+    init_layout = payload.layout_mode
+    init_zoom = 0.58 if init_layout == "wide" else (0.58 if is_landscape and init_layout == "fill" else 1.0)
+    if is_landscape and init_layout == "fill":
+        init_layout = "wide"
+
+    raw_clip_meta: dict[str, Any] = {
+        "index": 1,
+        "clip_title": clip_title,
+        "hook_text": "",
+        "hook_enabled": False,
+        "hook_style": DEFAULT_HOOK_STYLE,
+        "hook_y": DEFAULT_HOOK_Y,
+        "hook_scale": DEFAULT_HOOK_SCALE,
+        "caption_enabled": bool(words),
+        "caption_preset": payload.caption_preset,
+        "caption_position_y": DEFAULT_CAPTION_POSITION_Y,
+        "caption_scale": DEFAULT_CAPTION_SCALE,
+        "start_seconds": 0.0,
+        "end_seconds": round(duration, 2),
+        "virality_score": 10,
+        "reason": "Direct Manual Studio edit",
+        "file_path": str(initial_mp4),
+        "word_count": len(words),
+        "encoder_used": "manual",
+        "whisper_device_used": whisper_device,
+        "layout_mode": init_layout,
+        "crop_zoom": init_zoom,
+        "crop_x": 0.0,
+        "crop_y": 0.0,
+        "split_ratio": 0.36,
+        "face_x": 0.78,
+        "face_y": -0.75,
+        "face_zoom": 2.4,
+        "game_x": 0.0,
+        "game_y": 0.0,
+        "game_zoom": 1.1,
+        "render_dirty": True,
+    }
+
+    manifest = {
+        "video_title": clip_title,
+        "video_url": str(src_path),
+        "source_type": "manual_studio",
+        "video_duration": round(duration, 2),
+        "caption_preset": payload.caption_preset,
+        "whisper_model": payload.whisper_model,
+        "clips": [raw_clip_meta],
+    }
+    (output_folder / "clips_metadata.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    enriched_clip = _enrich_clip_dict(raw_clip_meta, video_slug)
+    return {
+        "clip": enriched_clip,
+        "video_slug": video_slug,
+        "recent_jobs": _load_recent_jobs(),
+    }
 
 
 @app.post("/api/jobs")
@@ -2868,8 +3061,8 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
     if target is None:
         raise HTTPException(status_code=404, detail=f"Clip #{clip_index} not found.")
 
-    if payload.end_seconds <= payload.start_seconds + 2.0:
-        raise HTTPException(status_code=400, detail="End time must be at least 2 seconds after start time.")
+    if payload.end_seconds <= payload.start_seconds + 0.4:
+        raise HTTPException(status_code=400, detail="End time must be at least 0.4 seconds after start time.")
 
     old_start = float(target.get("start_seconds", 0.0))
     old_end = float(target.get("end_seconds", 0.0))
@@ -3077,7 +3270,7 @@ def api_update_clip(video_slug: str, clip_index: int, payload: UpdateClipRequest
             else:
                 video_url = str(data.get("video_url") or "")
                 source_type = str(data.get("source_type") or "youtube")
-                if source_type == "local_file" and video_url and Path(video_url).is_file():
+                if source_type in ("local_file", "manual_studio") and video_url and Path(video_url).is_file():
                     source_video = Path(video_url)
                 else:
                     source_video = _ensure_source_video_cached(video_slug, video_url)
