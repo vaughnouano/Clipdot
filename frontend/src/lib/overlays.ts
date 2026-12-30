@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import type {
+  AudioTrackItem,
   CaptionPresetInfo,
   CaptionTrackItem,
   HookStyle,
@@ -66,25 +67,27 @@ export function computeTimelineSpans(segments: TimelineSegment[]): {
     return Math.max(0.2, Number((te - ts).toFixed(3)));
   });
 
-  // Compute exact FFmpeg xfade overlap for each seam i -> i+1
+  // Compute exact FFmpeg dead-air gaps & xfade overlap for each seam i -> i+1
   const overlaps: number[] = new Array(segments.length).fill(0);
-  let accDur = effDurs[0];
-  const actualStarts: number[] = [0];
-  const actualEnds: number[] = [effDurs[0]];
+  const firstGap = Math.max(0, Number((segments[0].gap_before ?? 0).toFixed(3)));
+  let accDur = Number((firstGap + effDurs[0]).toFixed(3));
+  const actualStarts: number[] = [firstGap];
+  const actualEnds: number[] = [accDur];
 
   for (let i = 1; i < segments.length; i++) {
     const prev = segments[i - 1];
+    const gapBefore = Math.max(0, Number((segments[i].gap_before ?? 0).toFixed(3)));
     const tType = (prev.transition_type || "none").toLowerCase();
     const tDur = Math.max(0.1, Math.min(1.5, prev.transition_duration ?? 0.4));
     const nextDur = effDurs[i];
     const ov =
-      ACTIVE_XFADE_SET.has(tType) && accDur > 0.25 && nextDur > 0.25
+      gapBefore <= 0.04 && ACTIVE_XFADE_SET.has(tType) && accDur > 0.25 && nextDur > 0.25
         ? Number(Math.min(tDur, accDur * 0.45, nextDur * 0.45).toFixed(3))
         : 0;
     overlaps[i - 1] = ov;
-    const startI = Math.max(0, Number((accDur - ov).toFixed(3)));
+    const startI = Math.max(0, Number((accDur + gapBefore - ov).toFixed(3)));
     actualStarts.push(startI);
-    accDur = Math.max(0.1, Number((accDur + nextDur - ov).toFixed(3)));
+    accDur = Math.max(0.1, Number((startI + nextDur).toFixed(3)));
     actualEnds.push(accDur);
   }
 
@@ -92,11 +95,8 @@ export function computeTimelineSpans(segments: TimelineSegment[]): {
   const spans: ComputedTimelineSpan[] = segments.map((seg, i) => {
     const inOv = i > 0 ? overlaps[i - 1] : 0;
     const outOv = i < segments.length - 1 ? overlaps[i] : 0;
-    const slotStart = i === 0 ? 0 : Number((actualStarts[i] + inOv * 0.5).toFixed(3));
-    const slotEnd =
-      i === segments.length - 1
-        ? totalDuration
-        : Number((actualEnds[i] - outOv * 0.5).toFixed(3));
+    const slotStart = Number((actualStarts[i] + inOv * 0.5).toFixed(3));
+    const slotEnd = Number((actualEnds[i] - outOv * 0.5).toFixed(3));
     const role: "before" | "main" | "after" =
       seg.kind === "main"
         ? "main"
@@ -122,6 +122,35 @@ export function computeTimelineSpans(segments: TimelineSegment[]): {
     totalDuration,
     mainSpans: spans.filter((s) => s.role === "main"),
   };
+}
+
+/**
+ * Project audio-local beat points (`AudioTrackItem.beats`) onto exact timeline seconds
+ * so beat markers stay locked to the sound as you slide or trim the music bar.
+ */
+export function getTimelineBeatPoints(
+  audioItems: AudioTrackItem[]
+): { audioId: string; audioTime: number; timelineTime: number }[] {
+  const out: { audioId: string; audioTime: number; timelineTime: number }[] = [];
+  for (const a of audioItems) {
+    if (!a.beats || a.beats.length === 0) continue;
+    const spanLen = Math.max(0.1, a.end_seconds - a.start_seconds);
+    const minLocal = a.trim_start;
+    const maxLocal = a.trim_start + spanLen;
+    for (const bt of a.beats) {
+      if (bt >= minLocal - 0.02 && bt <= maxLocal + 0.02) {
+        const tl = a.start_seconds + (bt - a.trim_start);
+        if (tl >= 0) {
+          out.push({
+            audioId: a.id,
+            audioTime: bt,
+            timelineTime: Number(tl.toFixed(3)),
+          });
+        }
+      }
+    }
+  }
+  return out.sort((a, b) => a.timelineTime - b.timelineTime);
 }
 
 /**

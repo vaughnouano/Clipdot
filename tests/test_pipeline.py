@@ -3243,6 +3243,181 @@ def test_transcriber_defaults_to_english_and_filters_nonspeech_hallucinations(
     assert captured["language"] is None
 
 
+def test_dead_air_gap_before_and_audio_beats_persistence_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dragging a clip forward creates black dead air (`gap_before`) and audio beat points
+    persist instantly (zero re-render) and bake cleanly into the exported 1080x1920 MP4."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "dead_air_beats_101"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_dead_air.mp4"
+    music_wav = tmp_path / "beat_track.wav"
+
+    # Generate a 2.0s test clip and a 4.0s test audio file
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=4",
+            str(music_wav),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    manifest = {
+        "video_title": "Dead Air & Beats Demo",
+        "video_url": "local://demo",
+        "video_duration": 2.0,
+        "caption_preset": "TikTok Classic (Yellow Highlight)",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Dead Air Intro",
+                "start_seconds": 0.0,
+                "end_seconds": 2.0,
+                "virality_score": 9,
+                "reason": "Test beat alignment",
+                "file_path": str(out_mp4),
+                "layout_mode": "fill",
+                "crop_zoom": 1.0,
+                "hook_enabled": False,
+                "caption_enabled": False,
+                "render_dirty": False,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    client = TestClient(server.app)
+
+    # 1. Upload external music track
+    with music_wav.open("rb") as fh:
+        up_resp = client.post(
+            "/api/clips/dead_air_beats_101/1/audio",
+            files={"file": ("beat_track.wav", fh, "audio/wav")},
+        )
+    assert up_resp.status_code == 200, up_resp.text
+    audio_obj = up_resp.json()["audio"]
+
+    # 2. Save clip pushed forward by 1.2s of pure black dead air + 3 beat points (instant 0s save!)
+    patch_resp = client.patch(
+        "/api/clips/dead_air_beats_101/1",
+        json={
+            "clip_title": "Dead Air Intro",
+            "reason": "Aligned to beat 1.2s",
+            "start_seconds": 0.0,
+            "end_seconds": 2.0,
+            "layout_mode": "fill",
+            "crop_zoom": 1.0,
+            "hook_enabled": False,
+            "caption_enabled": False,
+            "timeline_segments": [
+                {
+                    "id": "main",
+                    "kind": "main",
+                    "label": "Dead Air Intro",
+                    "duration": 2.0,
+                    "trim_start": 0.0,
+                    "trim_end": 2.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "volume": 1.0,
+                    "crop_zoom": 1.0,
+                    "crop_x": 0.0,
+                    "crop_y": 0.0,
+                    "gap_before": 1.2,
+                    "transition_type": "none",
+                    "transition_duration": 0.4,
+                }
+            ],
+            "audio_items": [
+                {
+                    "id": audio_obj["id"],
+                    "label": "Beat Track",
+                    "source_filename": audio_obj["source_filename"],
+                    "duration": audio_obj["duration"],
+                    "start_seconds": 0.0,
+                    "end_seconds": 3.2,
+                    "trim_start": 0.0,
+                    "volume": 0.6,
+                    "fade_in": 0.0,
+                    "fade_out": 0.0,
+                    "muted": False,
+                    "beats": [0.4, 1.2, 2.0],
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert abs(pbody["clip"]["timeline_segments"][0]["gap_before"] - 1.2) < 0.01
+    assert abs(pbody["clip"]["total_timeline_duration"] - 3.2) < 0.05
+    assert pbody["clip"]["audio_items"][0]["beats"] == [0.4, 1.2, 2.0]
+
+    # 3. Export MP4 bakes 1.2s pure black screen + 2.0s video = ~3.2s 1080x1920 MP4!
+    exp_resp = client.post("/api/clips/dead_air_beats_101/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked_info = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked_info.width == 1080 and baked_info.height == 1920
+    assert 2.9 <= baked_info.duration <= 3.5
+
+
+
 
 
 

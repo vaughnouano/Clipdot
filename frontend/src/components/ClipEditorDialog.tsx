@@ -37,6 +37,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { AudioWaveformCanvas } from "@/components/AudioWaveformCanvas";
 import { FACE_CORNER_COORDS, type FaceCornerPreset } from "@/components/Sidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -52,6 +53,11 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import {
+  detectBeatPoints,
+  loadAudioWaveform,
+  type AudioWaveformData,
+} from "@/lib/audioWaveform";
+import {
   buildAutoCaptionItemsFromWords,
   buildCaptionItemsFromSegmentWords,
   computeTimelineSpans,
@@ -59,6 +65,7 @@ import {
   findActiveHookItems,
   findActiveShapes,
   getHookBannerStyle,
+  getTimelineBeatPoints,
   getWidePreviewStyle,
   HOOK_STYLE_OPTIONS,
   interpolateShapeAtTime,
@@ -148,6 +155,7 @@ export interface ClipEditPayload {
     crop_zoom: number;
     crop_x: number;
     crop_y: number;
+    gap_before: number;
     transition_type: TransitionType;
     transition_duration: number;
   }[];
@@ -252,6 +260,10 @@ function serializeAudioItemsForCompare(items: AudioTrackItem[]) {
     fade_in: Number(a.fade_in.toFixed(2)),
     fade_out: Number(a.fade_out.toFixed(2)),
     muted: Boolean(a.muted),
+    beats: [...(a.beats || [])]
+      .filter((b) => Number.isFinite(b) && b >= 0)
+      .sort((x, y) => x - y)
+      .map((b) => Number(b.toFixed(3))),
   }));
 }
 
@@ -300,6 +312,7 @@ function serializeSegmentsForCompare(segs: TimelineSegment[]) {
     crop_zoom: Number((s.crop_zoom ?? (s.fit_mode === "contain" ? 0.32 : 1.0)).toFixed(3)),
     crop_x: Number((s.crop_x ?? 0).toFixed(3)),
     crop_y: Number((s.crop_y ?? 0).toFixed(3)),
+    gap_before: Number(Math.max(0, s.gap_before ?? 0).toFixed(2)),
     transition_type: (s.transition_type || "none") as TransitionType,
     transition_duration: Number((s.transition_duration ?? 0.4).toFixed(2)),
   }));
@@ -395,12 +408,22 @@ export function ClipEditorDialog({
   const [bottomPaneHeight, setBottomPaneHeight] = useState<number>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
-      return Math.max(176, Math.min(520, Number(saved.bottom) || 256));
+      return Math.max(176, Math.min(540, Number(saved.bottom) || 276));
     } catch {
-      return 256;
+      return 276;
     }
   });
-  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | "bottom" | null>(null);
+  const [musicTrackHeight, setMusicTrackHeight] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(36, Math.min(144, Number(saved.musicH) || 56));
+    } catch {
+      return 56;
+    }
+  });
+  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | "bottom" | "music" | null>(null);
+  const [waveformsByUrl, setWaveformsByUrl] = useState<Record<string, AudioWaveformData>>({});
+  const [detectingBeatsId, setDetectingBeatsId] = useState<string | null>(null);
 
   // CapCut Multi-Segment Timeline State
   const [segments, setSegments] = useState<TimelineSegment[]>([]);
@@ -471,18 +494,44 @@ export function ClipEditorDialog({
   const segmentsRef = useRef<TimelineSegment[]>(segments);
   segmentsRef.current = segments;
   const displayedCaptionsRef = useRef<CaptionTrackItem[]>([]);
+  const playheadRef = useRef<number>(playhead);
+  playheadRef.current = playhead;
 
   // Persist resizable studio panel dimensions cleanly across sessions
   useEffect(() => {
     try {
       localStorage.setItem(
         "clipdot_studio_layout_v1",
-        JSON.stringify({ left: leftPaneWidth, right: rightPaneWidth, bottom: bottomPaneHeight })
+        JSON.stringify({
+          left: leftPaneWidth,
+          right: rightPaneWidth,
+          bottom: bottomPaneHeight,
+          musicH: musicTrackHeight,
+        })
       );
     } catch {
       // ignore storage quota errors
     }
-  }, [leftPaneWidth, rightPaneWidth, bottomPaneHeight]);
+  }, [leftPaneWidth, rightPaneWidth, bottomPaneHeight, musicTrackHeight]);
+
+  // Decode visual audio waveforms asynchronously for every loaded music track (cached in memory)
+  useEffect(() => {
+    if (!open || audioItems.length === 0) return;
+    let cancelled = false;
+    for (const item of audioItems) {
+      const url = item.media_url;
+      if (!url || waveformsByUrl[url]) continue;
+      void loadAudioWaveform(url)
+        .then((wf) => {
+          if (cancelled || !wf) return;
+          setWaveformsByUrl((prev) => (prev[url] ? prev : { ...prev, [url]: wf }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [open, audioItems, waveformsByUrl]);
 
   // Initialize studio state ONLY when opening a clip (never wipe unsaved Title or edits on thumbnail/bootstrap refresh!)
   useEffect(() => {
@@ -547,7 +596,11 @@ export function ClipEditorDialog({
 
     const initSegs: TimelineSegment[] =
       clip.timeline_segments && clip.timeline_segments.length > 0
-        ? clip.timeline_segments.map((s) => ({ ...s, volume: s.volume ?? 1.0 }))
+        ? clip.timeline_segments.map((s) => ({
+            ...s,
+            volume: s.volume ?? 1.0,
+            gap_before: Math.max(0, s.gap_before ?? 0),
+          }))
         : [
             {
               id: "main",
@@ -559,6 +612,7 @@ export function ClipEditorDialog({
               fit_mode: "cover",
               muted: false,
               volume: 1.0,
+              gap_before: 0,
               transition_type: "none",
               transition_duration: 0.4,
               media_url: clip.raw_video_url || clip.media_url,
@@ -613,7 +667,10 @@ export function ClipEditorDialog({
     setTranscribingSegId(null);
     setCaptionStatusMsg(null);
     const initAudios: AudioTrackItem[] = Array.isArray(clip.audio_items)
-      ? clip.audio_items.map((a) => ({ ...a }))
+      ? clip.audio_items.map((a) => ({
+          ...a,
+          beats: Array.isArray(a.beats) ? [...a.beats] : [],
+        }))
       : [];
     setAudioItems(initAudios);
     setInitialAudioItemsJson(JSON.stringify(serializeAudioItemsForCompare(initAudios)));
@@ -694,10 +751,16 @@ export function ClipEditorDialog({
     return () => window.clearTimeout(handle);
   }, [clip, open, activeTab, thumbTime]);
 
-  // Compute exact overlap-matched timeline spans (1:1 with FFmpeg xfade output!)
+  // Compute exact overlap-matched timeline spans (1:1 with FFmpeg xfade + dead-air gaps!)
   const { spans, totalDuration, mainSpans } = useMemo(
     () => computeTimelineSpans(segments),
     [segments]
+  );
+
+  // Project audio-local beat points onto timeline seconds for beat guide lines & magnetic snapping
+  const timelineBeats = useMemo(
+    () => getTimelineBeatPoints(audioItems),
+    [audioItems]
   );
 
   // Auto-synced Whisper caption blocks (recalculated live as MAIN slices move/split until user customizes)
@@ -708,14 +771,20 @@ export function ClipEditorDialog({
   const displayedCaptionItems = captionsCustomized ? captionItems : autoCaptionItems;
   displayedCaptionsRef.current = displayedCaptionItems;
 
-  // Determine which segment is currently under the playhead
+  // Determine which segment is currently under the playhead (null = Dead Air / Black Screen!)
   const activeSpan = useMemo(() => {
     if (spans.length === 0) return null;
     for (const sp of spans) {
-      if (playhead < sp.timelineEnd - 0.005) return sp;
+      if (playhead >= sp.timelineStart - 0.005 && playhead < sp.timelineEnd - 0.005) {
+        return sp;
+      }
     }
-    return spans[spans.length - 1];
-  }, [spans, playhead]);
+    const last = spans[spans.length - 1];
+    if (last && playhead >= last.timelineStart - 0.005 && playhead >= totalDuration - 0.02) {
+      return last;
+    }
+    return null;
+  }, [spans, playhead, totalDuration]);
 
   const activeMediaUrl = activeSpan?.segment.media_url || clip?.raw_video_url || clip?.media_url || "";
   const activeSegId = activeSpan?.segment.id || "main";
@@ -835,12 +904,44 @@ export function ClipEditorDialog({
     vid.muted = monitorMuted || Boolean(activeSpan.segment.muted) || segVol <= 0.005;
   }, [activeSpan?.segment.id, activeSpan?.segment.volume, activeSpan?.segment.muted, monitorMuted, activeMediaUrl]);
 
-  // Drive smooth playhead clock + auto-advance across stitched/split segments
+  // Drive smooth playhead clock + auto-advance across stitched/split segments AND dead-air black gaps
   useEffect(() => {
-    if (!isPlaying || !activeSpan || activeTab === "thumbnail") {
+    if (!isPlaying || activeTab === "thumbnail") {
       mainVideoRef.current?.pause();
       auxVideoRef.current?.pause();
       return;
+    }
+
+    // Playing through Dead Air (pure black screen gap) — run smooth real-time RAF clock so music & overlays keep playing!
+    if (!activeSpan) {
+      mainVideoRef.current?.pause();
+      auxVideoRef.current?.pause();
+      const startPh = playheadRef.current;
+      const startWall = performance.now();
+      const nextSpan = spans.find((sp) => sp.timelineStart > startPh + 0.005) ?? null;
+
+      let rafId = 0;
+      const tickGap = () => {
+        const elapsed = (performance.now() - startWall) / 1000;
+        const nextPh = startPh + elapsed;
+        if (nextSpan && nextPh >= nextSpan.timelineStart) {
+          const nextLocalStart =
+            (nextSpan.segment.trim_start ?? 0) +
+            Math.max(0, nextSpan.timelineStart - nextSpan.actualStart);
+          desiredLocalSeekRef.current = nextLocalStart;
+          setPlayhead(nextSpan.timelineStart + 0.005);
+          return;
+        }
+        if (nextPh >= totalDuration) {
+          setPlayhead(totalDuration);
+          setIsPlaying(false);
+          return;
+        }
+        setPlayhead(nextPh);
+        rafId = requestAnimationFrame(tickGap);
+      };
+      rafId = requestAnimationFrame(tickGap);
+      return () => cancelAnimationFrame(rafId);
     }
 
     const vid = mainVideoRef.current;
@@ -867,6 +968,14 @@ export function ClipEditorDialog({
       if (cur >= slotEndLocal - 0.035 || v.ended) {
         const nextSpan = spans[activeSpan.index + 1];
         if (nextSpan) {
+          // If there is a dead-air black gap before nextSpan, step into the gap cleanly instead of skipping it!
+          if (nextSpan.timelineStart > activeSpan.timelineEnd + 0.03) {
+            v.pause();
+            auxVideoRef.current?.pause();
+            desiredLocalSeekRef.current = null;
+            setPlayhead(activeSpan.timelineEnd + 0.01);
+            return;
+          }
           const nextLocalStart =
             (nextSpan.segment.trim_start ?? 0) +
             Math.max(0, nextSpan.timelineStart - nextSpan.actualStart);
@@ -950,6 +1059,11 @@ export function ClipEditorDialog({
       if (e.code === "Space") {
         e.preventDefault();
         togglePlayPause();
+      } else if ((e.key === "m" || e.key === "M") && !e.ctrlKey && !e.metaKey) {
+        if (audioItems.length > 0) {
+          e.preventDefault();
+          toggleBeatAtPlayhead();
+        }
       } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         handleSplitAtPlayhead();
@@ -992,6 +1106,7 @@ export function ClipEditorDialog({
     selectedShapeId,
     selectedAudioId,
     selectedSegId,
+    audioItems,
   ]);
 
   const clipDurForThumb = clip ? Math.max(1, clip.end_seconds - clip.start_seconds) : 30;
@@ -1082,9 +1197,14 @@ export function ClipEditorDialog({
         : totalDuration;
     const clamped = Math.max(0, Math.min(Math.max(0.05, maxDur - 0.01), nextSec));
     setPlayhead(clamped);
+    const lastSp = activeList[activeList.length - 1] ?? null;
     const targetSpan =
-      activeList.find((sp) => clamped < sp.timelineEnd - 0.005) ??
-      activeList[activeList.length - 1];
+      activeList.find(
+        (sp) => clamped >= sp.timelineStart - 0.005 && clamped < sp.timelineEnd - 0.005
+      ) ??
+      (lastSp && clamped >= lastSp.timelineStart - 0.005 && clamped >= maxDur - 0.02
+        ? lastSp
+        : null);
     if (targetSpan) {
       const trimS = targetSpan.segment.trim_start ?? 0;
       const trimE = targetSpan.segment.trim_end ?? targetSpan.segment.duration;
@@ -1101,6 +1221,11 @@ export function ClipEditorDialog({
           // ignore
         }
       }
+    } else {
+      // Dead air / black screen region — pause video elements cleanly
+      desiredLocalSeekRef.current = null;
+      mainVideoRef.current?.pause();
+      auxVideoRef.current?.pause();
     }
   }
 
@@ -1516,10 +1641,13 @@ export function ClipEditorDialog({
   // -------------------------------------------------------------------------
   function snapTime(rawSec: number, pxPerSec: number, ignoreAlt: boolean, extraTargets: number[] = []): number {
     if (ignoreAlt || pxPerSec <= 0) return rawSec;
-    const thresholdSec = 6 / pxPerSec;
+    const thresholdSec = 7 / pxPerSec;
     const targets: number[] = [0, totalDuration, playhead, ...extraTargets];
     for (const sp of spans) {
       targets.push(sp.timelineStart, sp.timelineEnd);
+    }
+    for (const bt of timelineBeats) {
+      targets.push(bt.timelineTime);
     }
     let best = rawSec;
     let bestDist = thresholdSec;
@@ -1673,38 +1801,131 @@ export function ClipEditorDialog({
     const canvas = timelineCanvasRef.current;
     if (!canvas) return;
 
+    const origRect = canvas.getBoundingClientRect();
+    const origTotalDur = Math.max(0.5, totalDuration);
+    const origPxPerSec = Math.max(1, origRect.width / origTotalDur);
+    const origSpans = spans;
+    const origGap = Math.max(0, sp.segment.gap_before ?? 0);
+    const origPrevEnd = sp.index > 0 ? origSpans[sp.index - 1].timelineEnd : 0;
+    const origSegsSnapshot = segmentsRef.current.map((s) => ({ ...s }));
+    const origCapsSnapshot = captionsCustomized
+      ? captionItems.map((c) => ({ ...c, words: c.words ? [...c.words] : undefined }))
+      : null;
+
     const startX = e.clientX;
-    let dragging = false;
+    let mode: "idle" | "gap" | "reorder" = "idle";
     let currentDropIdx = sp.index;
 
     const computeDropIndex = (clientX: number): number => {
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0) return sp.index;
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      const t = ratio * totalDuration;
-      for (let i = 0; i < spans.length; i++) {
-        const mid = 0.5 * (spans[i].timelineStart + spans[i].timelineEnd);
+      if (origRect.width <= 0) return sp.index;
+      const ratio = Math.max(0, Math.min(1, (clientX - origRect.left) / origRect.width));
+      const t = ratio * origTotalDur;
+      for (let i = 0; i < origSpans.length; i++) {
+        const mid = 0.5 * (origSpans[i].timelineStart + origSpans[i].timelineEnd);
         if (t < mid) return i;
       }
-      return spans.length;
+      return origSpans.length;
     };
 
     const onMove = (ev: PointerEvent) => {
-      if (!dragging && Math.abs(ev.clientX - startX) > 6 && segments.length > 1) {
-        dragging = true;
+      const dxPx = ev.clientX - startX;
+      if (mode === "idle" && Math.abs(dxPx) > 6) {
         setIsPlaying(false);
+        mode = "gap";
       }
-      if (dragging) {
-        currentDropIdx = computeDropIndex(ev.clientX);
-        setDragReorderState({ segId: sp.segment.id, dropIndex: currentDropIdx });
+      if (mode === "idle") return;
+
+      const deltaSec = dxPx / origPxPerSec;
+
+      // When multiple clips exist, check if the pointer crossed past a neighbor clip's midpoint to reorder
+      if (origSegsSnapshot.length > 1) {
+        const dropIdx = computeDropIndex(ev.clientX);
+        const crossedLeft = sp.index > 0 && origGap + deltaSec < -0.15 && dropIdx < sp.index;
+        const nextSp = sp.index < origSpans.length - 1 ? origSpans[sp.index + 1] : null;
+        const ptrSec = ((ev.clientX - origRect.left) / Math.max(1, origRect.width)) * origTotalDur;
+        const crossedRight =
+          nextSp !== null &&
+          ptrSec > nextSp.timelineStart + nextSp.effectiveDuration * 0.55 &&
+          dropIdx > sp.index + 1;
+
+        if (crossedLeft || crossedRight) {
+          if (mode !== "reorder") {
+            // Restore original gap layout cleanly while previewing reorder insertion bar
+            segmentsRef.current = origSegsSnapshot;
+            setSegments(origSegsSnapshot);
+            if (origCapsSnapshot) setCaptionItems(origCapsSnapshot);
+            setActiveTrimTip(null);
+          }
+          mode = "reorder";
+          currentDropIdx = dropIdx;
+          setDragReorderState({ segId: sp.segment.id, dropIndex: currentDropIdx });
+          return;
+        }
+      }
+
+      // Dead-Air Slide Mode: drag clip right to create empty black screen before it, or left to close the gap!
+      if (mode === "reorder") {
+        setDragReorderState(null);
+      }
+      mode = "gap";
+
+      const rawGap = Math.max(0, Math.min(120, origGap + deltaSec));
+      const rawStartT = origPrevEnd + rawGap;
+      // Snap magnetically onto 0, previous clip edge, playhead, and every beat point!
+      const beatAndEdgeTargets = [
+        origPrevEnd,
+        playhead,
+        ...timelineBeats.map((b) => b.timelineTime),
+      ];
+      let snappedStartT = rawStartT;
+      if (!ev.altKey) {
+        const thresh = 8 / origPxPerSec;
+        let bestDist = thresh;
+        for (const target of beatAndEdgeTargets) {
+          const d = Math.abs(rawStartT - target);
+          if (d < bestDist) {
+            bestDist = d;
+            snappedStartT = target;
+          }
+        }
+      }
+      const nextGap = Math.max(0, Number((snappedStartT - origPrevEnd).toFixed(2)));
+      const cleanGap = nextGap < 0.04 ? 0 : nextGap;
+
+      const updatedSegs = origSegsSnapshot.map((s) =>
+        s.id === sp.segment.id ? { ...s, gap_before: cleanGap } : s
+      );
+      segmentsRef.current = updatedSegs;
+      setSegments(updatedSegs);
+      if (origCapsSnapshot) {
+        setCaptionItems(
+          realignCaptionsForSegmentChange(origSegsSnapshot, updatedSegs, origCapsSnapshot)
+        );
+      }
+
+      const nextComputed = computeTimelineSpans(updatedSegs);
+      const updatedSpan = nextComputed.spans.find((x) => x.segment.id === sp.segment.id);
+      if (updatedSpan) {
+        const pct = Math.max(
+          2,
+          Math.min(98, (updatedSpan.timelineStart / nextComputed.totalDuration) * 100)
+        );
+        setActiveTrimTip({
+          label:
+            cleanGap > 0
+              ? `Dead Air ${cleanGap.toFixed(1)}s · Starts @ ${formatTimecode(updatedSpan.timelineStart)}`
+              : `No Dead Air · Starts @ ${formatTimecode(updatedSpan.timelineStart)}`,
+          pct,
+        });
       }
     };
 
     const onUp = (ev: PointerEvent) => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      setActiveTrimTip(null);
 
-      if (dragging) {
+      if (mode === "reorder") {
         setDragReorderState(null);
         const prev = segmentsRef.current;
         const fromIdx = prev.findIndex((s) => s.id === sp.segment.id);
@@ -1715,6 +1936,13 @@ export function ClipEditorDialog({
           next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
           applySegmentsWithStickyCaptions(next);
         }
+        setSelectedSegId(sp.segment.id);
+        setSelectedTransitionSegId(null);
+        setSelectedHookId(null);
+        setSelectedCaptionId(null);
+        setSelectedShapeId(null);
+        setSelectedAudioId(null);
+      } else if (mode === "gap") {
         setSelectedSegId(sp.segment.id);
         setSelectedTransitionSegId(null);
         setSelectedHookId(null);
@@ -2064,6 +2292,80 @@ export function ClipEditorDialog({
   function deleteAudioItem(id: string) {
     setAudioItems((prev) => prev.filter((a) => a.id !== id));
     if (selectedAudioId === id) setSelectedAudioId(null);
+  }
+
+  // Beat Point Markers (stored in audio-local seconds so beats stay glued to the waveform!)
+  function toggleBeatAtPlayhead(targetAudioId?: string) {
+    const ph = playheadRef.current;
+    const target =
+      (targetAudioId ? audioItems.find((a) => a.id === targetAudioId) : null) ??
+      (selectedAudioId ? audioItems.find((a) => a.id === selectedAudioId) : null) ??
+      audioItems.find((a) => ph >= a.start_seconds - 0.05 && ph <= a.end_seconds + 0.05) ??
+      audioItems[0] ??
+      null;
+    if (!target) return;
+
+    const audioLocalT = Number(
+      Math.max(
+        0,
+        Math.min(target.duration, target.trim_start + (ph - target.start_seconds))
+      ).toFixed(3)
+    );
+    setAudioItems((prev) =>
+      prev.map((a) => {
+        if (a.id !== target.id) return a;
+        const cur = Array.isArray(a.beats) ? [...a.beats] : [];
+        const existingIdx = cur.findIndex((b) => Math.abs(b - audioLocalT) <= 0.12);
+        if (existingIdx >= 0) {
+          cur.splice(existingIdx, 1);
+        } else {
+          cur.push(audioLocalT);
+          cur.sort((x, y) => x - y);
+        }
+        return { ...a, beats: cur };
+      })
+    );
+  }
+
+  function removeBeatPoint(audioId: string, audioTime: number) {
+    setAudioItems((prev) =>
+      prev.map((a) => {
+        if (a.id !== audioId) return a;
+        return {
+          ...a,
+          beats: (a.beats || []).filter((b) => Math.abs(b - audioTime) > 0.04),
+        };
+      })
+    );
+  }
+
+  function clearBeatsForAudio(audioId: string) {
+    setAudioItems((prev) =>
+      prev.map((a) => (a.id === audioId ? { ...a, beats: [] } : a))
+    );
+  }
+
+  async function autoDetectBeatsForAudio(audioId: string) {
+    const target = audioItems.find((a) => a.id === audioId);
+    if (!target || !target.media_url) return;
+    setDetectingBeatsId(audioId);
+    try {
+      let wf: AudioWaveformData | null = waveformsByUrl[target.media_url] ?? null;
+      if (!wf) {
+        wf = await loadAudioWaveform(target.media_url);
+        if (wf) {
+          const url = target.media_url;
+          setWaveformsByUrl((prev) => (prev[url] ? prev : { ...prev, [url]: wf! }));
+        }
+      }
+      if (!wf) return;
+      const detected = detectBeatPoints(wf, 0.42, 1.28);
+      setAudioItems((prev) =>
+        prev.map((a) => (a.id === audioId ? { ...a, beats: detected } : a))
+      );
+    } finally {
+      setDetectingBeatsId((cur) => (cur === audioId ? null : cur));
+    }
   }
 
   function startAudioItemDrag(
@@ -2565,7 +2867,34 @@ export function ClipEditorDialog({
       } else if (panel === "right") {
         setRightPaneWidth(Math.max(240, Math.min(560, Math.round(origW - (ev.clientX - startX)))));
       } else {
-        setBottomPaneHeight(Math.max(176, Math.min(520, Math.round(origH - (ev.clientY - startY)))));
+        setBottomPaneHeight(Math.max(176, Math.min(540, Math.round(origH - (ev.clientY - startY)))));
+      }
+    };
+    const onUp = () => {
+      setResizingPanel(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function startMusicTrackResize(e: React.PointerEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const origMusicH = musicTrackHeight;
+    const origBottomH = bottomPaneHeight;
+    setResizingPanel("music");
+
+    const onMove = (ev: PointerEvent) => {
+      const dy = startY - ev.clientY;
+      const nextMusicH = Math.max(36, Math.min(144, Math.round(origMusicH + dy)));
+      setMusicTrackHeight(nextMusicH);
+      // Keep the Video track comfortably visible when dragging the waveform taller
+      const minBottomForVideo = nextMusicH + 196;
+      if (origBottomH < minBottomForVideo) {
+        setBottomPaneHeight(Math.min(540, minBottomForVideo));
       }
     };
     const onUp = () => {
@@ -3484,6 +3813,12 @@ export function ClipEditorDialog({
                     </div>
                   )}
                 </div>
+              ) : !activeSpan ? (
+                /* DEAD AIR / EMPTY BLACK SCREEN (plays pure black while music, hooks & captions continue!) */
+                <div
+                  onClick={togglePlayPause}
+                  className="h-full w-full bg-black cursor-pointer flex items-center justify-center"
+                />
               ) : isOnMainSegment ? (
                 /* LIVE PLAYABLE MAIN CLIP MONITOR (with Split / Wide / Fill + Hook + Live Word Captions) */
                 layoutMode === "split" ? (
@@ -3865,7 +4200,9 @@ export function ClipEditorDialog({
                 <span className="rounded-full bg-black/55 backdrop-blur-md px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-white/95 max-w-[82%] truncate">
                   {activeTab === "thumbnail"
                     ? `Cover · ${thumbTime.toFixed(1)}s`
-                    : activeSpan?.segment.label || title || "Clip"}
+                    : !activeSpan
+                      ? "Dead Air · Black"
+                      : activeSpan.segment.label || title || "Clip"}
                 </span>
                 {activeTab === "thumbnail" && (
                   <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] text-white/90 tabular-nums">
@@ -4283,6 +4620,63 @@ export function ClipEditorDialog({
                     maxLength={120}
                     className="h-9 text-xs"
                   />
+                </div>
+
+                {/* BEAT POINTS & WAVEFORM ALIGNMENT */}
+                <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
+                      <Label className="text-[11.5px]">Beat Points</Label>
+                    </div>
+                    <span className="text-[10px] font-mono tabular-nums text-muted-foreground">
+                      {(selectedAudioItem.beats || []).length} marked
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7.5 text-[11px] rounded-xl border-amber-500/40 text-amber-600 dark:text-amber-300"
+                      onClick={() => toggleBeatAtPlayhead(selectedAudioItem.id)}
+                    >
+                      <Plus className="h-3 w-3" />
+                      Beat at Playhead (M)
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7.5 text-[11px] rounded-xl"
+                      disabled={detectingBeatsId === selectedAudioItem.id}
+                      onClick={() => void autoDetectBeatsForAudio(selectedAudioItem.id)}
+                    >
+                      {detectingBeatsId === selectedAudioItem.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 text-amber-400" />
+                      )}
+                      Auto-Detect
+                    </Button>
+                  </div>
+                  {(selectedAudioItem.beats || []).length > 0 && (
+                    <div className="flex items-center justify-between pt-1 border-t border-border/60">
+                      <span className="text-[9.5px] text-muted-foreground">
+                        Click a dot to seek · Right-click to delete
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => clearBeatsForAudio(selectedAudioItem.id)}
+                        className="text-[10px] text-muted-foreground hover:text-destructive cursor-pointer"
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                  )}
+                  <p className="text-[9.5px] text-muted-foreground leading-relaxed">
+                    Tap <span className="font-mono font-semibold text-foreground">M</span> while playing to drop beats. Drag video clips forward to create black dead air and snap cleanly onto any beat.
+                  </p>
                 </div>
 
                 <div className="surface-tray rounded-2xl p-3.5 space-y-3">
@@ -6422,6 +6816,20 @@ export function ClipEditorDialog({
                 )}
                 Music
               </Button>
+              {audioItems.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[10.5px] rounded-lg gap-1 border-amber-500/40 text-amber-600 dark:text-amber-300"
+                  onClick={() => toggleBeatAtPlayhead()}
+                  disabled={saving}
+                  title="Add or remove a Beat Point at the orange playhead (Shortcut: M)"
+                >
+                  <span className="h-2 w-2 rounded-full bg-amber-400" />
+                  Beat (M)
+                </Button>
+              )}
 
               {insertedCount > 0 && (
                 <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
@@ -6531,7 +6939,7 @@ export function ClipEditorDialog({
                   <Plus className="h-3 w-3" />
                 </button>
               </div>
-              <div className="flex-1 px-1.5 flex items-center justify-between gap-1 font-medium text-foreground/85 border-b border-border/60">
+              <div className="flex-1 min-h-[54px] px-1.5 flex items-center justify-between gap-1 font-medium text-foreground/85">
                 <span className="inline-flex items-center gap-1">
                   <Film className="h-3 w-3" />
                   Video
@@ -6540,24 +6948,45 @@ export function ClipEditorDialog({
                   {segments.length}
                 </span>
               </div>
-              <div className="h-8 px-1.5 flex items-center justify-between gap-1">
-                <span className="inline-flex items-center gap-1 font-medium">
-                  <Music className="h-3 w-3 text-emerald-500/90" />
-                  Music
-                </span>
-                <button
-                  type="button"
-                  onClick={() => audioUploadInputRef.current?.click()}
-                  disabled={uploadingAudio || saving}
-                  title="Upload external music track"
-                  className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
-                >
-                  {uploadingAudio ? (
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  ) : (
-                    <Plus className="h-3 w-3" />
-                  )}
-                </button>
+              {/* Vertical Drag Handle to Extend / Shrink Music Waveform Track Height */}
+              <div
+                onPointerDown={startMusicTrackResize}
+                onDoubleClick={() => setMusicTrackHeight(56)}
+                title="Drag up/down to expand audio waveform height · double-click to reset"
+                className={`h-1.5 shrink-0 cursor-row-resize flex items-center justify-center border-y border-border/70 transition-colors ${
+                  resizingPanel === "music" ? "bg-emerald-500/45" : "hover:bg-emerald-500/30"
+                }`}
+              >
+                <div className="h-[2px] w-6 rounded-full bg-border" />
+              </div>
+              <div
+                style={{ height: `${musicTrackHeight}px` }}
+                className="shrink-0 px-1.5 flex flex-col justify-center gap-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="inline-flex items-center gap-1 font-medium">
+                    <Music className="h-3 w-3 text-emerald-500/90" />
+                    Music
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => audioUploadInputRef.current?.click()}
+                    disabled={uploadingAudio || saving}
+                    title="Upload external music track"
+                    className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
+                  >
+                    {uploadingAudio ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3 w-3" />
+                    )}
+                  </button>
+                </div>
+                {timelineBeats.length > 0 && (
+                  <span className="text-[8.5px] font-mono text-amber-500 dark:text-amber-400 truncate">
+                    ● {timelineBeats.length} beat{timelineBeats.length === 1 ? "" : "s"}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -6580,8 +7009,8 @@ export function ClipEditorDialog({
                 style={{ width: `${timelineZoom * 100}%`, minWidth: "100%" }}
                 className="h-full flex flex-col relative"
               >
-                {/* Background Subtle Vertical Grid Lines aligned to Ruler Marks */}
-                <div className="pointer-events-none absolute inset-0 z-0">
+                {/* Background Subtle Vertical Grid Lines aligned to Ruler Marks + Golden Beat Guide Lines */}
+                <div className="pointer-events-none absolute inset-0 z-[5]">
                   {rulerMarks.map((m) => (
                     <div
                       key={`grid_${m.sec}`}
@@ -6589,6 +7018,16 @@ export function ClipEditorDialog({
                       className="absolute top-6 bottom-0 w-px bg-border/35"
                     />
                   ))}
+                  {timelineBeats.map((bt, bi) => {
+                    const bPct = Math.max(0, Math.min(100, (bt.timelineTime / totalDuration) * 100));
+                    return (
+                      <div
+                        key={`beat_guide_${bt.audioId}_${bi}`}
+                        style={{ left: `${bPct}%` }}
+                        className="absolute top-6 bottom-0 w-px border-l border-dashed border-amber-400/45"
+                      />
+                    );
+                  })}
                 </div>
 
                 {/* Click-and-Drag Time Ruler */}
@@ -6907,8 +7346,8 @@ export function ClipEditorDialog({
                   })}
                 </div>
 
-                {/* TRACK 3: EXACT 1:1 VIDEO SEQUENCE TRACK WITH DRAGGABLE TRIM HANDLES, DRAG REORDER & FLOATING SEAMS */}
-                <div className="flex-1 py-1.5 relative z-10">
+                {/* TRACK 3: EXACT 1:1 VIDEO SEQUENCE TRACK WITH DEAD-AIR GAPS, DRAGGABLE TRIM HANDLES, DRAG REORDER & FLOATING SEAMS */}
+                <div className="flex-1 min-h-[54px] py-1.5 relative z-10">
                   <div className="relative h-full w-full">
                     {spans.map((sp, idx) => {
                       const leftP = (sp.timelineStart / totalDuration) * 100;
@@ -6916,6 +7355,10 @@ export function ClipEditorDialog({
                         0.6,
                         ((sp.timelineEnd - sp.timelineStart) / totalDuration) * 100
                       );
+                      const gapBefore = Math.max(0, sp.segment.gap_before ?? 0);
+                      const gapStart = Math.max(0, sp.timelineStart - gapBefore);
+                      const gapLeftP = (gapStart / totalDuration) * 100;
+                      const gapWidthP = ((sp.timelineStart - gapStart) / totalDuration) * 100;
                       const isSel =
                         sp.segment.id === selectedSegId &&
                         !selectedTransitionSegId &&
@@ -6924,7 +7367,9 @@ export function ClipEditorDialog({
                         !selectedShapeId &&
                         !selectedAudioId;
                       const isBeingDragged = dragReorderState?.segId === sp.segment.id;
-                      const hasNext = idx < spans.length - 1;
+                      const nextSpan = idx < spans.length - 1 ? spans[idx + 1] : null;
+                      const hasTouchingNext =
+                        nextSpan !== null && (nextSpan.segment.gap_before ?? 0) <= 0.04;
                       const tType = sp.segment.transition_type || "none";
                       const hasActiveTrans = tType !== "none";
                       const isTransSel = selectedTransitionSegId === sp.segment.id;
@@ -6934,6 +7379,48 @@ export function ClipEditorDialog({
 
                       return (
                         <React.Fragment key={sp.segment.id}>
+                          {/* Dead Air (Empty Black Screen) Indicator when clip is dragged forward */}
+                          {gapBefore > 0.08 && gapWidthP > 0.4 && (
+                            <div
+                              style={{ left: `${gapLeftP}%`, width: `${gapWidthP}%` }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = timelineCanvasRef.current?.getBoundingClientRect();
+                                if (rect && rect.width > 0) {
+                                  const t = Math.max(
+                                    0,
+                                    Math.min(
+                                      totalDuration,
+                                      ((e.clientX - rect.left) / rect.width) * totalDuration
+                                    )
+                                  );
+                                  seekToPlayhead(t);
+                                }
+                              }}
+                              title={`Dead Air (Empty Black Screen · ${gapBefore.toFixed(1)}s) · Drag clip left or click × to close`}
+                              className="group/gap absolute top-0 bottom-0 rounded-xl border border-dashed border-border/80 bg-black/45 hover:bg-black/60 flex items-center justify-center overflow-hidden cursor-pointer z-[5] transition-colors"
+                            >
+                              <span className="text-[9px] font-mono text-muted-foreground/85 truncate px-1.5 pointer-events-none">
+                                Black · {gapBefore.toFixed(1)}s
+                              </span>
+                              <button
+                                type="button"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const next = segmentsRef.current.map((s) =>
+                                    s.id === sp.segment.id ? { ...s, gap_before: 0 } : s
+                                  );
+                                  applySegmentsWithStickyCaptions(next);
+                                }}
+                                title="Close dead-air gap"
+                                className="opacity-0 group-hover/gap:opacity-100 absolute top-1 right-1 h-4 w-4 rounded bg-black/75 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer transition-opacity"
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                            </div>
+                          )}
+
                           {/* Exact-coordinate Video Clip Block */}
                           <div
                             style={{ left: `${leftP}%`, width: `${widthP}%` }}
@@ -7043,8 +7530,8 @@ export function ClipEditorDialog({
                             </div>
                           </div>
 
-                          {/* 0px-OFFSET FLOATING TRANSITION SEAM BUTTON RIGHT AT THE EXACT CUT BOUNDARY */}
-                          {hasNext && (
+                          {/* 0px-OFFSET FLOATING TRANSITION SEAM BUTTON RIGHT AT THE EXACT CUT BOUNDARY (hidden across dead-air gaps) */}
+                          {hasTouchingNext && (
                             <button
                               type="button"
                               style={{ left: `${(sp.timelineEnd / totalDuration) * 100}%` }}
@@ -7097,11 +7584,24 @@ export function ClipEditorDialog({
                   </div>
                 </div>
 
-                {/* TRACK 4: DRAGGABLE / TRIMMABLE EXTERNAL MUSIC TRACK */}
+                {/* VERTICAL RESIZE DIVIDER ABOVE MUSIC TRACK (Drag up/down to inspect audio wavelength clearly!) */}
                 <div
+                  onPointerDown={startMusicTrackResize}
+                  onDoubleClick={() => setMusicTrackHeight(56)}
+                  title="Drag up or down to expand the audio waveform clearly · double-click to reset"
+                  className={`h-1.5 shrink-0 cursor-row-resize flex items-center justify-center border-y border-border/70 transition-colors z-20 group/mres ${
+                    resizingPanel === "music" ? "bg-emerald-500/45" : "hover:bg-emerald-500/30"
+                  }`}
+                >
+                  <div className="h-[2px] w-14 rounded-full bg-border group-hover/mres:bg-emerald-400 transition-colors" />
+                </div>
+
+                {/* TRACK 4: RESIZABLE VISUAL WAVEFORM EXTERNAL MUSIC TRACK + BEAT POINTS */}
+                <div
+                  style={{ height: `${musicTrackHeight}px` }}
                   onDoubleClick={() => audioUploadInputRef.current?.click()}
-                  title="Click + Music or double-click to add an external music track · drag bar or edges to position/trim"
-                  className="h-8 border-t border-border/60 relative flex items-center z-10"
+                  title="Click + Music or double-click to add music · drag bar or edges to position/trim · press M to mark beat points"
+                  className="shrink-0 relative flex items-center z-10 py-1"
                 >
                   {audioItems.length === 0 && (
                     <span className="pointer-events-none text-[9.5px] text-muted-foreground/50 pl-2">
@@ -7110,11 +7610,16 @@ export function ClipEditorDialog({
                   )}
                   {audioItems.map((aItem) => {
                     const leftP = Math.max(0, Math.min(100, (aItem.start_seconds / totalDuration) * 100));
+                    const spanDur = Math.max(0.1, aItem.end_seconds - aItem.start_seconds);
                     const widthP = Math.max(
                       1.4,
-                      Math.min(100 - leftP, ((aItem.end_seconds - aItem.start_seconds) / totalDuration) * 100)
+                      Math.min(100 - leftP, (spanDur / totalDuration) * 100)
                     );
                     const isSel = selectedAudioId === aItem.id;
+                    const wfData = aItem.media_url ? waveformsByUrl[aItem.media_url] : undefined;
+                    const visibleBeats = (aItem.beats || []).filter(
+                      (bt) => bt >= aItem.trim_start - 0.02 && bt <= aItem.trim_start + spanDur + 0.02
+                    );
                     return (
                       <div
                         key={aItem.id}
@@ -7125,29 +7630,86 @@ export function ClipEditorDialog({
                           setSelectedAudioId(aItem.id);
                           setSelectedHookId(null);
                           setSelectedCaptionId(null);
+                          setSelectedShapeId(null);
                           setSelectedTransitionSegId(null);
                         }}
-                        title={`${aItem.label} (${Math.round(aItem.volume * 100)}% vol · ${formatTimecode(aItem.start_seconds)}–${formatTimecode(aItem.end_seconds)}) · Drag to move or trim`}
-                        className={`group absolute h-6 rounded-md border flex items-center overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
+                        title={`${aItem.label} (${Math.round(aItem.volume * 100)}% vol · ${formatTimecode(aItem.start_seconds)}–${formatTimecode(aItem.end_seconds)}) · Drag to move or trim · Press M to mark beats`}
+                        className={`group absolute top-1 bottom-1 rounded-lg border overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
                           aItem.muted ? "opacity-50" : ""
                         } ${
                           isSel
-                            ? "bg-emerald-500/35 border-emerald-400 ring-1 ring-emerald-400/75 z-20"
-                            : "bg-emerald-500/20 border-emerald-500/45 hover:bg-emerald-500/30 z-10"
+                            ? "bg-emerald-950/65 border-emerald-400 ring-1 ring-emerald-400/75 z-20"
+                            : "bg-emerald-950/45 border-emerald-500/45 hover:bg-emerald-950/55 z-10"
                         }`}
                       >
+                        {/* High-DPI Live Audio Waveform Canvas */}
+                        <AudioWaveformCanvas
+                          waveform={wfData}
+                          trimStart={aItem.trim_start}
+                          spanDuration={spanDur}
+                          volume={aItem.volume}
+                          muted={aItem.muted}
+                          className="pointer-events-none absolute inset-0 h-full w-full"
+                        />
+
+                        {/* Beat Points on Waveform (Click to seek · Alt-click or right-click to delete) */}
+                        {visibleBeats.map((bt, bi) => {
+                          const frac = Math.max(
+                            0.005,
+                            Math.min(0.995, (bt - aItem.trim_start) / spanDur)
+                          );
+                          const timelineT = aItem.start_seconds + (bt - aItem.trim_start);
+                          return (
+                            <button
+                              key={`${aItem.id}_beat_${bi}`}
+                              type="button"
+                              style={{ left: `${frac * 100}%` }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (e.altKey) {
+                                  removeBeatPoint(aItem.id, bt);
+                                } else {
+                                  setSelectedAudioId(aItem.id);
+                                  seekToPlayhead(timelineT);
+                                }
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                removeBeatPoint(aItem.id, bt);
+                              }}
+                              title={`Beat @ ${formatTimecode(timelineT)} · Click to jump · Right-click or Alt+click to remove`}
+                              className="absolute top-0 bottom-0 -translate-x-1/2 w-3 flex flex-col items-center justify-start pt-0.5 cursor-pointer z-25 group/bt"
+                            >
+                              <span className="h-2.5 w-2.5 rounded-full bg-amber-400 border border-[#181715] shadow-[0_0_8px_rgba(251,191,36,0.95)] group-hover/bt:scale-125 transition-transform shrink-0" />
+                              <span className="w-[1.5px] flex-1 bg-amber-400/75 group-hover/bt:bg-amber-300" />
+                            </button>
+                          );
+                        })}
+
                         {/* Left Trim Handle */}
                         <div
                           onPointerDown={(e) => startAudioItemDrag(e, aItem, "left")}
-                          className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-20 flex items-center justify-center"
+                          className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-30 flex items-center justify-center"
                         >
-                          <div className="w-[2px] h-3 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
+                          <div className="w-[2px] h-4 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
                         </div>
 
-                        <Music className="h-2.5 w-2.5 text-emerald-400 ml-2 shrink-0 pointer-events-none" />
-                        <span className="px-1.5 text-[9.5px] font-medium text-foreground truncate flex-1 pointer-events-none">
-                          {aItem.label} · {Math.round(aItem.volume * 100)}%
-                        </span>
+                        {/* Compact Floating Top-Left Label Pill (keeps waveform clearly visible!) */}
+                        <div className="pointer-events-none absolute top-1 left-2.5 right-7 flex items-center gap-1.5 z-20">
+                          <span className="inline-flex items-center gap-1 rounded bg-black/60 backdrop-blur-[2px] px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-100 max-w-full truncate">
+                            <Music className="h-2.5 w-2.5 text-emerald-400 shrink-0" />
+                            <span className="truncate">
+                              {aItem.label} · {Math.round(aItem.volume * 100)}%
+                            </span>
+                            {visibleBeats.length > 0 && (
+                              <span className="text-amber-300 font-mono shrink-0">
+                                · {visibleBeats.length}●
+                              </span>
+                            )}
+                          </span>
+                        </div>
 
                         <button
                           type="button"
@@ -7157,7 +7719,7 @@ export function ClipEditorDialog({
                             deleteAudioItem(aItem.id);
                           }}
                           title="Remove music track"
-                          className="opacity-0 group-hover:opacity-100 mr-2 h-3.5 w-3.5 rounded bg-black/55 hover:bg-red-600 text-white flex items-center justify-center shrink-0 cursor-pointer z-30"
+                          className="opacity-0 group-hover:opacity-100 absolute top-1 right-2.5 h-4 w-4 rounded bg-black/65 hover:bg-red-600 text-white flex items-center justify-center shrink-0 cursor-pointer z-30"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -7165,9 +7727,9 @@ export function ClipEditorDialog({
                         {/* Right Trim Handle */}
                         <div
                           onPointerDown={(e) => startAudioItemDrag(e, aItem, "right")}
-                          className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-20 flex items-center justify-center"
+                          className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-30 flex items-center justify-center"
                         >
-                          <div className="w-[2px] h-3 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
+                          <div className="w-[2px] h-4 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
                         </div>
                       </div>
                     );

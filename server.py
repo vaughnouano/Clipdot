@@ -276,6 +276,13 @@ def _enrich_audio_items(
                 "fade_in": round(max(0.0, min(3.0, float(item.get("fade_in", 0.4)))), 2),
                 "fade_out": round(max(0.0, min(3.0, float(item.get("fade_out", 0.6)))), 2),
                 "muted": bool(item.get("muted", False)),
+                "beats": sorted(
+                    {
+                        round(max(0.0, min(dur, float(b))), 3)
+                        for b in (item.get("beats") or [])
+                        if isinstance(b, (int, float))
+                    }
+                ),
                 "media_url": f"/api/clips/{quote(folder_name)}/{clip_idx}/audio/{quote(fn)}",
             }
         )
@@ -351,6 +358,7 @@ def _enrich_timeline_segments(
             "fit_mode": "cover",
             "muted": False,
             "volume": 1.0,
+            "gap_before": 0.0,
             "transition_type": "none",
             "transition_duration": 0.4,
             "media_url": main_media_url,
@@ -389,6 +397,7 @@ def _enrich_timeline_segments(
                 "fit_mode": "cover",
                 "muted": bool(raw_seg.get("muted", False)),
                 "volume": round(max(0.0, min(2.0, float(raw_seg.get("volume", 1.0)))), 2),
+                "gap_before": round(max(0.0, min(300.0, float(raw_seg.get("gap_before", 0.0)))), 2),
                 "transition_type": t_type,
                 "transition_duration": t_dur,
                 "media_url": main_media_url,
@@ -456,6 +465,7 @@ def _enrich_timeline_segments(
                 "crop_y": round(max(-1.0, min(1.0, float(raw_seg.get("crop_y", 0.0)))), 3),
                 "transition_type": t_type,
                 "transition_duration": t_dur,
+                "gap_before": round(max(0.0, min(300.0, float(raw_seg.get("gap_before", 0.0)))), 2),
                 "media_url": media_url,
                 "thumb_url": thumb_url,
             }
@@ -474,27 +484,29 @@ def _enrich_timeline_segments(
                 "muted": False,
                 "transition_type": "none",
                 "transition_duration": 0.4,
+                "gap_before": 0.0,
                 "media_url": main_media_url,
                 "thumb_url": main_thumb_url,
             }
         )
 
-    # Compute accurate combined duration accounting for transition overlaps
+    # Compute accurate combined duration accounting for dead-air gaps & transition overlaps
     total_dur = 0.0
     for i, seg in enumerate(enriched):
         seg_len = max(0.1, float(seg["trim_end"]) - float(seg["trim_start"]))
+        gap_s = max(0.0, float(seg.get("gap_before") or 0.0))
         if i == 0:
-            total_dur = seg_len
+            total_dur = gap_s + seg_len
         else:
             prev = enriched[i - 1]
             prev_t = str(prev.get("transition_type") or "none")
             prev_d = float(prev.get("transition_duration") or 0.4)
             overlap = (
                 min(prev_d, total_dur * 0.45, seg_len * 0.45)
-                if prev_t in VALID_XFADE_TRANSITIONS and total_dur > 0.25 and seg_len > 0.25
+                if gap_s <= 0.04 and prev_t in VALID_XFADE_TRANSITIONS and total_dur > 0.25 and seg_len > 0.25
                 else 0.0
             )
-            total_dur = max(0.1, total_dur + seg_len - overlap)
+            total_dur = max(0.1, total_dur + gap_s + seg_len - overlap)
 
     return enriched, round(total_dur, 2), inserted_count
 
@@ -800,6 +812,7 @@ class TimelineSegmentPayload(BaseModel):
         "none", "fade", "fadeblack", "fadewhite", "slideleft", "slideright", "wipeleft", "smoothleft"
     ] = "none"
     transition_duration: float = Field(default=0.4, ge=0.1, le=1.5)
+    gap_before: float = Field(default=0.0, ge=0.0, le=300.0)
 
 
 class HookTrackItemPayload(BaseModel):
@@ -841,6 +854,7 @@ class AudioTrackItemPayload(BaseModel):
     fade_in: float = Field(default=0.4, ge=0.0, le=3.0)
     fade_out: float = Field(default=0.6, ge=0.0, le=3.0)
     muted: bool = False
+    beats: list[float] = Field(default_factory=list)
 
 
 class ShapeKeyframePayload(BaseModel):
@@ -2539,6 +2553,7 @@ def _bake_clip_from_workspace(
             if t_type not in VALID_XFADE_TRANSITIONS:
                 t_type = "none"
             t_dur = max(0.1, min(1.5, float(seg.get("transition_duration", 0.4))))
+            gap_b = max(0.0, min(300.0, float(seg.get("gap_before", 0.0))))
 
             if kind == "main":
                 ts = max(0.0, min(clip_dur - 0.1, float(seg.get("trim_start", 0.0))))
@@ -2555,6 +2570,7 @@ def _bake_clip_from_workspace(
                         volume=max(0.0, min(2.0, float(seg.get("volume", 1.0)))),
                         transition_type=t_type,
                         transition_duration=t_dur,
+                        gap_before=gap_b,
                     )
                 )
             elif kind == "attachment":
@@ -2579,6 +2595,7 @@ def _bake_clip_from_workspace(
                             crop_y=float(seg.get("crop_y", 0.0)),
                             transition_type=t_type,
                             transition_duration=t_dur,
+                            gap_before=gap_b,
                         )
                     )
             elif kind == "library_clip":
@@ -2604,6 +2621,7 @@ def _bake_clip_from_workspace(
                             crop_y=float(seg.get("crop_y", 0.0)),
                             transition_type=t_type,
                             transition_duration=t_dur,
+                            gap_before=gap_b,
                         )
                     )
             elif kind == "source_range":
@@ -2634,6 +2652,7 @@ def _bake_clip_from_workspace(
                             crop_y=float(seg.get("crop_y", 0.0)),
                             transition_type=t_type,
                             transition_duration=t_dur,
+                            gap_before=gap_b,
                         )
                     )
 
@@ -2645,11 +2664,12 @@ def _bake_clip_from_workspace(
             or (resolved_specs[0].trim_end is not None and resolved_specs[0].trim_end < clip_dur - 0.05)
             or resolved_specs[0].muted
             or abs(resolved_specs[0].volume - 1.0) > 0.01
+            or resolved_specs[0].gap_before > 0.04
         )
     )
     use_stitched = len(resolved_specs) > 1 or single_main_modified
 
-    # Compute exact output timeline coordinates for every kept Main slice (accounting for xfade overlaps!)
+    # Compute exact output timeline coordinates for every kept Main slice (accounting for gaps & xfade overlaps!)
     effective_words = words
     hook_spans: list[tuple[float, float]] | None = None
     if use_stitched and resolved_specs:
@@ -2660,20 +2680,21 @@ def _bake_clip_from_workspace(
             s_start = float(spec.trim_start)
             s_end = float(spec.trim_end) if spec.trim_end is not None else clip_dur
             s_len = max(0.1, s_end - s_start)
+            gap_s = max(0.0, float(spec.gap_before or 0.0))
             if i == 0:
-                seg_out_start = 0.0
-                acc_dur = s_len
+                seg_out_start = gap_s
+                acc_dur = gap_s + s_len
             else:
                 prev_spec = resolved_specs[i - 1]
                 prev_t = (prev_spec.transition_type or "none").strip().lower()
                 prev_d = max(0.1, min(1.5, float(prev_spec.transition_duration or 0.4)))
                 overlap = (
                     min(prev_d, acc_dur * 0.45, s_len * 0.45)
-                    if prev_t in VALID_XFADE_TRANSITIONS and acc_dur > 0.25 and s_len > 0.25
+                    if gap_s <= 0.04 and prev_t in VALID_XFADE_TRANSITIONS and acc_dur > 0.25 and s_len > 0.25
                     else 0.0
                 )
-                seg_out_start = max(0.0, acc_dur - overlap)
-                acc_dur = max(0.1, acc_dur + s_len - overlap)
+                seg_out_start = max(0.0, acc_dur + gap_s - overlap)
+                acc_dur = max(0.1, acc_dur + gap_s + s_len - overlap)
             if spec.kind == "main":
                 main_slices.append((s_start, s_end, seg_out_start))
                 hook_spans.append((seg_out_start, seg_out_start + s_len))

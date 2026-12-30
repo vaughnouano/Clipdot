@@ -101,6 +101,7 @@ export interface AudioTrackItem {
   fade_in: number;
   fade_out: number;
   muted: boolean;
+  beats?: number[];
 }
 
 export interface ShapeKeyframe {
@@ -147,6 +148,7 @@ export interface TimelineSegment {
   crop_y?: number;
   transition_type?: TransitionType;
   transition_duration?: number;
+  gap_before?: number;
   media_url?: string;
   thumb_url?: string;
 }
