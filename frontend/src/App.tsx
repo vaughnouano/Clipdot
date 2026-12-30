@@ -9,6 +9,7 @@ import {
   type ThumbnailGeneratePayload,
 } from "@/components/ClipEditorDialog";
 import { HeroWorkspace } from "@/components/HeroWorkspace";
+import { ManualStudioDrawer } from "@/components/ManualStudioDrawer";
 import { FACE_CORNER_COORDS, Sidebar, type FaceCornerPreset } from "@/components/Sidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -75,9 +76,11 @@ export function App() {
   const [liveClips, setLiveClips] = useState<RenderedClip[]>([]);
   const [selectedJobSlug, setSelectedJobSlug] = useState<string | null>(null);
 
-  // Clip editor modal & batch delete confirm
+  // Clip editor modal, slide-in Manual Studio drawer & batch delete confirm
   const [editingClip, setEditingClip] = useState<RenderedClip | null>(null);
   const [editingTab, setEditingTab] = useState<EditorTab>("overlays");
+  const [manualStudioOpen, setManualStudioOpen] = useState(false);
+  const [manualStudioClip, setManualStudioClip] = useState<RenderedClip | null>(null);
   const [confirmDeleteBatch, setConfirmDeleteBatch] = useState(false);
 
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -297,6 +300,11 @@ export function App() {
           ? (data.clip as RenderedClip)
           : prev
       );
+      setManualStudioClip((prev) =>
+        prev && prev.video_slug === data.clip.video_slug && prev.index === data.clip.index
+          ? (data.clip as RenderedClip)
+          : prev
+      );
     }
   }
 
@@ -348,6 +356,11 @@ export function App() {
         : prev
     );
     setEditingClip((prev) =>
+      prev && prev.video_slug === updatedClip.video_slug && prev.index === updatedClip.index
+        ? updatedClip
+        : prev
+    );
+    setManualStudioClip((prev) =>
       prev && prev.video_slug === updatedClip.video_slug && prev.index === updatedClip.index
         ? updatedClip
         : prev
@@ -912,6 +925,29 @@ export function App() {
           if (!open) setEditingClip(null);
         }}
         onSave={handleSaveClipEdits}
+        onGenerateThumbnail={handleGenerateThumbnail}
+      />
+
+      {/* Right-Edge Gradient Pull-Curtain & Full-Screen Slide-In Manual Studio */}
+      <ManualStudioDrawer
+        open={manualStudioOpen}
+        onOpenChange={setManualStudioOpen}
+        activeClip={manualStudioClip}
+        onActiveClipChange={setManualStudioClip}
+        allJobs={bootstrap.recent_jobs}
+        captionPresets={bootstrap.config.caption_presets}
+        defaultLayoutMode={layoutMode}
+        defaultWhisperModel={whisperModel}
+        defaultCaptionPreset={captionPreset}
+        proEnabled={Boolean(
+          bootstrap.entitlements?.pro_features?.pro_local_video_upload?.enabled ?? true
+        )}
+        disabled={editingClip !== null}
+        onImportComplete={(_importedClip, videoSlug, updatedRecentJobs) => {
+          setBootstrap((prev) => (prev ? { ...prev, recent_jobs: updatedRecentJobs } : prev));
+          setSelectedJobSlug(videoSlug);
+        }}
+        onSaveClip={handleSaveClipEdits}
         onGenerateThumbnail={handleGenerateThumbnail}
       />
     </div>
