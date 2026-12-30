@@ -132,8 +132,8 @@ def _run_word_transcription(
         vad_filter=vad_filter,
         beam_size=5,
         condition_on_previous_text=False,
-        no_speech_threshold=0.6,
-        log_prob_threshold=-1.0,
+        no_speech_threshold=0.65,
+        log_prob_threshold=-1.6,
         compression_ratio_threshold=2.4,
     )
 
@@ -141,10 +141,11 @@ def _run_word_transcription(
     for segment in segments_iter:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Cancelled by user.")
-        # Filter out non-speech hallucinations (engine revs, music, silence misheard as gibberish)
-        if float(getattr(segment, "no_speech_prob", 0.0) or 0.0) >= 0.65:
-            continue
-        if float(getattr(segment, "avg_logprob", 0.0) or 0.0) < -1.15:
+        # Filter out non-speech hallucinations (engine revs, music, silence) while preserving
+        # real accented speech over loud background music (which has low no_speech_prob ~0.05-0.25)
+        nsp = float(getattr(segment, "no_speech_prob", 0.0) or 0.0)
+        lp = float(getattr(segment, "avg_logprob", 0.0) or 0.0)
+        if nsp >= 0.65 or (nsp >= 0.40 and lp < -1.45):
             continue
         if segment.words:
             for w in segment.words:
