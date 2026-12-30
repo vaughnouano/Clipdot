@@ -19,7 +19,9 @@ import type {
   BootstrapResponse,
   ClipJobGroup,
   LayoutMode,
+  LocalVideoInfo,
   RenderedClip,
+  SourceType,
   ThemeMode,
   UsageStats,
 } from "@/types";
@@ -41,7 +43,10 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
 
   // User controls
+  const [sourceType, setSourceType] = useState<SourceType>("youtube");
   const [url, setUrl] = useState("");
+  const [localVideo, setLocalVideo] = useState<LocalVideoInfo | null>(null);
+  const [uploadingLocalVideo, setUploadingLocalVideo] = useState(false);
   const [promptPreset, setPromptPreset] = useState("general");
   const [customPrompt, setCustomPrompt] = useState("");
   const [aiProvider, setAiProvider] = useState<AiProvider>("ollama");
@@ -360,12 +365,73 @@ export function App() {
     }
   }
 
+  async function handlePickLocalVideo() {
+    const picker = window.pywebview?.api?.pick_local_video;
+    if (!picker) return;
+    setUploadingLocalVideo(true);
+    setErrorMessage(null);
+    try {
+      const picked = await picker();
+      if (!picked || picked.cancelled) return;
+      if (!picked.selected || !picked.path) {
+        throw new Error(picked.error || "Could not select local video.");
+      }
+      const res = await fetch("/api/local-videos/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: picked.path }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Failed to inspect local video (${res.status})`);
+      }
+      const data = await res.json();
+      setLocalVideo(data.video as LocalVideoInfo);
+      setSourceType("local_file");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to load local video.");
+    } finally {
+      setUploadingLocalVideo(false);
+    }
+  }
+
+  async function handleUploadLocalVideoFile(file: File) {
+    setUploadingLocalVideo(true);
+    setErrorMessage(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch("/api/local-videos/upload", {
+        method: "POST",
+        body: form,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Failed to upload local video (${res.status})`);
+      }
+      const data = await res.json();
+      setLocalVideo(data.video as LocalVideoInfo);
+      setSourceType("local_file");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to upload local video.");
+    } finally {
+      setUploadingLocalVideo(false);
+    }
+  }
+
   async function handleGenerate() {
     if (!bootstrap) return;
     const cleaned = url.trim();
-    if (!cleaned || !(cleaned.startsWith("http://") || cleaned.startsWith("https://"))) {
-      setErrorMessage("Please paste a valid YouTube URL starting with https://");
-      return;
+    if (sourceType === "local_file") {
+      if (!localVideo?.path) {
+        setErrorMessage("Please choose or drop a local video file first.");
+        return;
+      }
+    } else {
+      if (!cleaned || !(cleaned.startsWith("http://") || cleaned.startsWith("https://"))) {
+        setErrorMessage("Please paste a valid YouTube URL starting with https://");
+        return;
+      }
     }
     if (aiProvider === "gemini" && !bootstrap.api_key_configured) {
       setErrorMessage(
@@ -399,8 +465,9 @@ export function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          source_type: "youtube",
-          url: cleaned,
+          source_type: sourceType,
+          url: sourceType === "youtube" ? cleaned : "",
+          local_file_path: sourceType === "local_file" ? localVideo?.path ?? null : null,
           ai_provider: aiProvider,
           ollama_model: ollamaModel,
           gemini_model: geminiModel,
@@ -643,10 +710,23 @@ export function App() {
         )}
 
         <main className="w-full max-w-[1040px] flex flex-col gap-7">
-          {/* TOP HERO / URL INPUT & PIPELINE CARD */}
+          {/* TOP HERO / URL & LOCAL VIDEO INPUT + PIPELINE CARD */}
           <HeroWorkspace
+            sourceType={sourceType}
+            onSourceTypeChange={(nextMode) => {
+              setSourceType(nextMode);
+              setErrorMessage(null);
+            }}
             url={url}
             onUrlChange={setUrl}
+            localVideo={localVideo}
+            uploadingLocalVideo={uploadingLocalVideo}
+            proLocalUploadEnabled={Boolean(
+              bootstrap.entitlements?.pro_features?.pro_local_video_upload?.enabled ?? true
+            )}
+            onPickLocalVideo={handlePickLocalVideo}
+            onUploadLocalVideoFile={handleUploadLocalVideoFile}
+            onClearLocalVideo={() => setLocalVideo(null)}
             promptPresets={bootstrap.config.prompt_presets || []}
             promptPreset={promptPreset}
             onPromptPresetChange={setPromptPreset}

@@ -253,6 +253,41 @@ class DesktopBridge:
             subprocess.Popen(["explorer", "/select,", str(src)], creationflags=SUBPROCESS_FLAGS)
         return {"opened": True, "path": str(src)}
 
+    def pick_local_video(self) -> dict[str, Any]:
+        """Open a native Windows Open File dialog for zero-copy local video selection."""
+        import webview
+
+        if self._window is None:
+            return {"selected": False, "error": "Desktop window is not ready."}
+
+        videos_dir = Path.home() / "Videos"
+        downloads_dir = Path.home() / "Downloads"
+        initial_dir = str(
+            videos_dir if videos_dir.exists() else downloads_dir if downloads_dir.exists() else Path.home()
+        )
+
+        result = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            directory=initial_dir,
+            allow_multiple=False,
+            file_types=(
+                "Video Files (*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v)",
+                "All files (*.*)",
+            ),
+        )
+        if not result:
+            return {"selected": False, "cancelled": True}
+
+        picked = result[0] if isinstance(result, (list, tuple)) else str(result)
+        if not picked:
+            return {"selected": False, "cancelled": True}
+
+        path_obj = Path(picked)
+        if not path_obj.is_file():
+            return {"selected": False, "error": "Selected video file does not exist."}
+
+        return {"selected": True, "path": str(path_obj.resolve()), "filename": path_obj.name}
+
     def set_titlebar_theme(self, mode: str) -> dict[str, Any]:
         """Update the native Windows 11 title bar to match Light (#FAF6E9) or Dark (#181715) mode."""
         ok = _apply_windows_titlebar_theme(self._window, mode)

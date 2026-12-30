@@ -66,8 +66,8 @@ PRO_FEATURES: dict[str, ProFeatureSpec] = {
     "pro_local_video_upload": ProFeatureSpec(
         key="pro_local_video_upload",
         name="Local Video Upload",
-        version="upcoming",
-        description="Import local MP4/MKV/MOV recordings and VODs directly into the clipping pipeline.",
+        version="v1",
+        description="Import local MP4/MKV/MOV/WebM recordings and VODs directly into the AI clipping pipeline.",
     ),
 }
 

@@ -46,6 +46,7 @@ export interface EntitlementsInfo {
 }
 
 export type AiProvider = "ollama" | "offline" | "gemini";
+export type SourceType = "youtube" | "local_file";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
 export type HookStyle = "pill" | "dark" | "highlight" | "bold";
 export type ShapeKind = "rect" | "rounded" | "ellipse";
@@ -291,4 +292,17 @@ export interface ActiveVideoMeta {
   transcript_blocks: number;
   transcript_source: string;
   heatmap_peaks: number;
+}
+
+export interface LocalVideoInfo {
+  path: string;
+  filename: string;
+  title: string;
+  duration: number;
+  duration_label: string;
+  width: number;
+  height: number;
+  size_mb: number;
+  has_sidecar_captions: boolean;
+  uploaded: boolean;
 }

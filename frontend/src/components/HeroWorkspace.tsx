@@ -1,10 +1,12 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
+  Captions,
   Check,
   ChevronDown,
   ChevronUp,
+  Film,
   HardDriveUpload,
   Loader2,
   Play,
@@ -13,6 +15,7 @@ import {
   Square,
   Terminal,
   Timer,
+  Upload,
   Wand2,
   X,
 } from "lucide-react";
@@ -22,7 +25,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import type { ActiveVideoMeta, AiProvider, HardwareInfo, PromptPresetInfo } from "@/types";
+import type {
+  ActiveVideoMeta,
+  AiProvider,
+  HardwareInfo,
+  LocalVideoInfo,
+  PromptPresetInfo,
+  SourceType,
+} from "@/types";
 
 const PIPELINE_STEPS = [
   { id: 1, num: "01", label: "Transcript" },
@@ -47,8 +57,16 @@ function formatStopwatch(totalSeconds: number): string {
 }
 
 interface HeroWorkspaceProps {
+  sourceType: SourceType;
+  onSourceTypeChange: (mode: SourceType) => void;
   url: string;
   onUrlChange: (v: string) => void;
+  localVideo: LocalVideoInfo | null;
+  uploadingLocalVideo: boolean;
+  proLocalUploadEnabled: boolean;
+  onPickLocalVideo: () => void;
+  onUploadLocalVideoFile: (file: File) => void;
+  onClearLocalVideo: () => void;
   promptPresets: PromptPresetInfo[];
   promptPreset: string;
   onPromptPresetChange: (presetId: string) => void;
@@ -74,8 +92,16 @@ interface HeroWorkspaceProps {
 }
 
 export function HeroWorkspace({
+  sourceType,
+  onSourceTypeChange,
   url,
   onUrlChange,
+  localVideo,
+  uploadingLocalVideo,
+  proLocalUploadEnabled,
+  onPickLocalVideo,
+  onUploadLocalVideoFile,
+  onClearLocalVideo,
   promptPresets,
   promptPreset,
   onPromptPresetChange,
@@ -101,9 +127,32 @@ export function HeroWorkspace({
 }: HeroWorkspaceProps) {
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const localFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectedPresetObj =
     promptPresets.find((p) => p.id === promptPreset) ?? promptPresets[0] ?? null;
+
+  function handleBrowseClick() {
+    if (isRunning || uploadingLocalVideo || !proLocalUploadEnabled) return;
+    if (window.pywebview?.api?.pick_local_video) {
+      onPickLocalVideo();
+    } else {
+      localFileInputRef.current?.click();
+    }
+  }
+
+  function handleDrop(e: React.DragEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingFile(false);
+    if (isRunning || uploadingLocalVideo || !proLocalUploadEnabled) return;
+    const dropped = e.dataTransfer.files?.[0];
+    if (dropped) {
+      onSourceTypeChange("local_file");
+      onUploadLocalVideoFile(dropped);
+    }
+  }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -172,27 +221,69 @@ export function HeroWorkspace({
       {/* Editorial two-tone headline in Inter */}
       <div className="space-y-1.5 max-w-2xl">
         <h1 className="text-2xl sm:text-[26px] font-semibold leading-[1.24] tracking-[-0.03em] text-foreground">
-          Turn long YouTube videos into 9:16 shorts.{" "}
+          Turn long videos into 9:16 shorts.{" "}
           <span className="text-muted-foreground font-medium">
-            Local rendering, word captions, zero subscriptions.
+            YouTube or local recordings, local rendering, zero subscriptions.
           </span>
         </h1>
       </div>
 
-      {/* Source mode pill bar (YouTube active + Local Video prepped for next update) */}
+      {/* Source mode pill switcher: YouTube URL | Local Video */}
       <div className="flex items-center gap-1.5 -mb-2">
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-primary text-primary-foreground px-3 py-1 text-[11px] font-medium">
+        <button
+          type="button"
+          disabled={isRunning}
+          onClick={() => onSourceTypeChange("youtube")}
+          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-all cursor-pointer disabled:opacity-50 ${
+            sourceType === "youtube"
+              ? "bg-primary text-primary-foreground shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+              : "micro-pill text-muted-foreground hover:text-foreground"
+          }`}
+        >
           <Play className="h-2.5 w-2.5 fill-current" />
           YouTube URL
-        </span>
-        <span
-          className="inline-flex items-center gap-1.5 rounded-full micro-pill px-3 py-1 text-[11px] text-muted-foreground/75 select-none"
-          title="Backend local_file pipeline is ready; drag-and-drop file upload coming in the next update"
+        </button>
+        <button
+          type="button"
+          disabled={isRunning || !proLocalUploadEnabled}
+          onClick={() => onSourceTypeChange("local_file")}
+          title={
+            proLocalUploadEnabled
+              ? "Upload or pick a local MP4, MKV, MOV, or WebM video from your PC"
+              : "Local Video Upload requires Clipdot Pro"
+          }
+          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-all cursor-pointer disabled:opacity-50 ${
+            sourceType === "local_file"
+              ? "bg-primary text-primary-foreground shadow-[0_1px_3px_rgba(0,0,0,0.2)]"
+              : "micro-pill text-muted-foreground hover:text-foreground"
+          }`}
         >
           <HardDriveUpload className="h-3 w-3" />
-          Local Video · Coming Soon
-        </span>
+          Local Video
+          <span
+            className={`text-[9.5px] font-semibold uppercase px-1.5 py-0.2 rounded-full ${
+              sourceType === "local_file"
+                ? "bg-primary-foreground/20 text-primary-foreground"
+                : "bg-foreground/10 text-muted-foreground"
+            }`}
+          >
+            PRO
+          </span>
+        </button>
       </div>
+
+      {/* Hidden file input for drag-and-drop / browser fallback */}
+      <input
+        ref={localFileInputRef}
+        type="file"
+        accept="video/mp4,video/x-matroska,video/quicktime,video/webm,video/x-msvideo,.mp4,.mkv,.mov,.webm,.avi,.m4v"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) onUploadLocalVideoFile(file);
+        }}
+      />
 
       {/* FFmpeg missing guardrail banner */}
       {!hardware.ffmpeg_available && (
@@ -211,54 +302,180 @@ export function HeroWorkspace({
         </div>
       )}
 
-      {/* Primary URL Input, Generate & Instant Cancel Action Bar */}
-      <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-        <div className="relative flex-1">
-          <Play className="h-3.5 w-3.5 text-muted-foreground absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <Input
-            id="youtube-url"
-            name="youtube-url"
-            autoComplete="url"
-            aria-label="YouTube Video URL"
-            value={url}
-            onChange={(e) => onUrlChange(e.target.value)}
-            placeholder="Paste a YouTube URL (https://www.youtube.com/watch?v=...)"
-            className="h-11 pl-9 pr-4 text-[13px] rounded-2xl"
-            disabled={isRunning}
-          />
-        </div>
+      {/* Primary Input (YouTube URL OR Local Video Picker / Drag-and-Drop), Generate & Instant Cancel */}
+      {sourceType === "youtube" ? (
+        <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="relative flex-1">
+            <Play className="h-3.5 w-3.5 text-muted-foreground absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              id="youtube-url"
+              name="youtube-url"
+              autoComplete="url"
+              aria-label="YouTube Video URL"
+              value={url}
+              onChange={(e) => onUrlChange(e.target.value)}
+              placeholder="Paste a YouTube URL (https://www.youtube.com/watch?v=...)"
+              className="h-11 pl-9 pr-4 text-[13px] rounded-2xl"
+              disabled={isRunning}
+            />
+          </div>
 
-        {isRunning ? (
-          <div className="flex items-center gap-2 shrink-0">
-            <Button type="button" size="lg" disabled className="h-11 rounded-2xl px-5 text-[13px]">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              {formatStopwatch(elapsedSeconds)}
+          {isRunning ? (
+            <div className="flex items-center gap-2 shrink-0">
+              <Button type="button" size="lg" disabled className="h-11 rounded-2xl px-5 text-[13px]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {formatStopwatch(elapsedSeconds)}
+              </Button>
+              <Button
+                type="button"
+                size="lg"
+                variant="destructive"
+                onClick={onCancel}
+                disabled={isCancelling}
+                className="h-11 rounded-2xl px-4 text-[13px]"
+                title="Stop generation immediately and unlock controls"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                {isCancelling ? "Stopping..." : "Cancel"}
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="submit"
+              size="lg"
+              className="h-11 rounded-2xl px-6 text-[13px] font-medium shrink-0"
+              disabled={!hardware.ffmpeg_available}
+            >
+              <Sparkles className="h-4 w-4" />
+              Generate Viral Clips
             </Button>
+          )}
+        </form>
+      ) : (
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isRunning && !uploadingLocalVideo) setIsDraggingFile(true);
+          }}
+          onDragLeave={() => setIsDraggingFile(false)}
+          onDrop={handleDrop}
+          className={`rounded-2xl border-2 border-dashed p-3.5 transition-all flex flex-col sm:flex-row items-stretch sm:items-center gap-3 ${
+            isDraggingFile
+              ? "border-primary bg-primary/10"
+              : localVideo
+                ? "border-border bg-card/80"
+                : "border-border/80 surface-tray hover:border-foreground/35"
+          }`}
+        >
+          {localVideo ? (
+            <div className="flex items-center gap-3 flex-1 min-w-0">
+              <div className="h-11 w-11 rounded-xl bg-primary/12 border border-primary/25 text-primary flex items-center justify-center shrink-0">
+                <Film className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-[13px] font-semibold text-foreground truncate" title={localVideo.path}>
+                  {localVideo.filename}
+                </p>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground mt-0.5 tabular-nums">
+                  <span>{localVideo.duration_label}</span>
+                  {localVideo.width > 0 && localVideo.height > 0 && (
+                    <span>· {localVideo.width}×{localVideo.height}</span>
+                  )}
+                  <span>· {localVideo.size_mb.toFixed(1)} MB</span>
+                  <span className="inline-flex items-center gap-1 text-foreground/80">
+                    · <Captions className="h-3 w-3" />
+                    {localVideo.has_sidecar_captions ? "Sidecar captions found" : "Local Whisper auto-transcribe"}
+                  </span>
+                </div>
+              </div>
+              {!isRunning && (
+                <div className="flex items-center gap-1 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 px-2.5 text-[11px] rounded-xl"
+                    onClick={handleBrowseClick}
+                    disabled={uploadingLocalVideo}
+                  >
+                    Change
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="h-8 w-8 rounded-xl text-muted-foreground hover:text-foreground"
+                    onClick={onClearLocalVideo}
+                    disabled={uploadingLocalVideo}
+                    title="Clear selected video"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={handleBrowseClick}
+              disabled={isRunning || uploadingLocalVideo || !hardware.ffmpeg_available}
+              className="flex-1 flex items-center gap-3 text-left cursor-pointer disabled:opacity-50 py-0.5"
+            >
+              <div className="h-10 w-10 rounded-xl bg-card border border-border flex items-center justify-center shrink-0">
+                {uploadingLocalVideo ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-foreground" />
+                ) : (
+                  <Upload className="h-4 w-4 text-foreground/80" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <p className="text-[13px] font-semibold text-foreground">
+                  {uploadingLocalVideo
+                    ? "Loading local video..."
+                    : isDraggingFile
+                      ? "Drop video file here"
+                      : "Choose or drag a local video file"}
+                </p>
+                <p className="text-[11px] text-muted-foreground truncate">
+                  MP4, MKV, MOV, WebM, AVI · Instant zero-copy on desktop · Auto-detects matching .srt/.vtt
+                </p>
+              </div>
+            </button>
+          )}
+
+          {isRunning ? (
+            <div className="flex items-center gap-2 shrink-0">
+              <Button type="button" size="lg" disabled className="h-11 rounded-2xl px-5 text-[13px]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {formatStopwatch(elapsedSeconds)}
+              </Button>
+              <Button
+                type="button"
+                size="lg"
+                variant="destructive"
+                onClick={onCancel}
+                disabled={isCancelling}
+                className="h-11 rounded-2xl px-4 text-[13px]"
+                title="Stop generation immediately and unlock controls"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                {isCancelling ? "Stopping..." : "Cancel"}
+              </Button>
+            </div>
+          ) : (
             <Button
               type="button"
               size="lg"
-              variant="destructive"
-              onClick={onCancel}
-              disabled={isCancelling}
-              className="h-11 rounded-2xl px-4 text-[13px]"
-              title="Stop generation immediately and unlock controls"
+              onClick={onGenerate}
+              className="h-11 rounded-2xl px-6 text-[13px] font-medium shrink-0"
+              disabled={!hardware.ffmpeg_available || !localVideo || uploadingLocalVideo}
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
-              {isCancelling ? "Stopping..." : "Cancel"}
+              <Sparkles className="h-4 w-4" />
+              Generate Viral Clips
             </Button>
-          </div>
-        ) : (
-          <Button
-            type="submit"
-            size="lg"
-            className="h-11 rounded-2xl px-6 text-[13px] font-medium shrink-0"
-            disabled={!hardware.ffmpeg_available}
-          >
-            <Sparkles className="h-4 w-4" />
-            Generate Viral Clips
-          </Button>
-        )}
-      </form>
+          )}
+        </div>
+      )}
 
       {/* AI Clip Direction — Premade Video Scenarios + Custom Prompts v1 (Pro) + Prompting Guide */}
       <div className="surface-tray rounded-2xl p-3.5 sm:p-4 flex flex-col gap-3">
@@ -465,7 +682,9 @@ export function HeroWorkspace({
               ) : (
                 <span className="opacity-65 tabular-nums text-[11px]">{step.num}</span>
               )}
-              <span className="truncate">{step.label}</span>
+              <span className="truncate">
+                {step.id === 3 && sourceType === "local_file" ? "Cut" : step.label}
+              </span>
             </div>
           );
         })}

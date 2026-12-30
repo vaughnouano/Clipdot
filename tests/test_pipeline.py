@@ -2764,6 +2764,156 @@ def test_fastapi_shape_tracking_instant_save_and_export(
     assert free_tr.status_code == 403
 
 
+def test_fastapi_local_video_upload_inspect_and_end_to_end_clipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local video upload, zero-copy inspect, end-to-end clipping, and Pro tier gating."""
+    import subprocess
+    import time
+    from fastapi.testclient import TestClient
+    import server
+
+    hw = config.detect_hardware()
+    if not hw.ffmpeg_available:
+        pytest.skip("FFmpeg not installed")
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    fake_out.mkdir(parents=True)
+    fake_temp.mkdir(parents=True)
+
+    # Create a real 18s local video + matching sidecar .srt
+    sample_mp4 = tmp_path / "my_stream_highlight.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=18:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=18",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(sample_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    sample_srt = tmp_path / "my_stream_highlight.srt"
+    sample_srt.write_text(
+        "1\n00:00:00,500 --> 00:00:06,000\nNever believe what just happened in this insane play!\n\n"
+        "2\n00:00:06,500 --> 00:00:15,500\nHere is the exact secret tip that won the entire match.\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+    monkeypatch.setattr(
+        server,
+        "transcribe_clip_words",
+        lambda clip_path, model_size="base", cancel_event=None: (
+            [transcriber.WordTimestamp("Insane", 0.2, 0.7, 0.99)],
+            "cpu",
+        ),
+    )
+
+    client = TestClient(server.app)
+
+    # 1. Zero-copy inspect detects duration, resolution, and sidecar .srt
+    insp = client.post("/api/local-videos/inspect", json={"path": str(sample_mp4)})
+    assert insp.status_code == 200, insp.text
+    ivid = insp.json()["video"]
+    assert ivid["width"] == 640 and ivid["height"] == 360
+    assert 17.0 <= ivid["duration"] <= 19.0
+    assert ivid["has_sidecar_captions"] is True
+    assert ivid["uploaded"] is False
+
+    # 2. Stream-upload endpoint saves file into temp/_source_cache/_uploads cleanly
+    up = client.post(
+        "/api/local-videos/upload",
+        files={"file": ("uploaded_vod.mp4", sample_mp4.read_bytes(), "video/mp4")},
+    )
+    assert up.status_code == 200, up.text
+    uvid = up.json()["video"]
+    assert uvid["uploaded"] is True
+    assert uvid["filename"] == "uploaded_vod.mp4"
+    assert Path(uvid["path"]).is_file()
+
+    # Unsupported extension rejected cleanly
+    bad_up = client.post(
+        "/api/local-videos/upload",
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+    )
+    assert bad_up.status_code == 400
+
+    # 3. Run full local_file pipeline job (offline AI + sidecar captions -> 1080x1920 clip)
+    start_resp = client.post(
+        "/api/jobs",
+        json={
+            "source_type": "local_file",
+            "local_file_path": str(sample_mp4),
+            "ai_provider": "offline",
+            "layout_mode": "fill",
+            "clip_count": 1,
+            "min_duration": 10,
+            "max_duration": 15,
+            "auto_clean_temp": True,
+        },
+    )
+    assert start_resp.status_code == 200, start_resp.text
+    job_id = start_resp.json()["job_id"]
+
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        job = server._JOBS[job_id]
+        if job.status in ("complete", "error", "cancelled"):
+            break
+        time.sleep(0.15)
+    assert server._JOBS[job_id].status == "complete", server._JOBS[job_id].error
+    res_job = server._JOBS[job_id].result
+    assert res_job is not None and len(res_job["clips"]) == 1
+    out_clip = Path(res_job["clips"][0]["file_path"])
+    assert out_clip.is_file()
+    out_info = renderer.probe_video(out_clip)
+    assert out_info.width == 1080 and out_info.height == 1920
+
+    # Full Video source-status works automatically for the local video!
+    src_st = client.get(f"/api/jobs/{res_job['video_slug']}/source-status")
+    assert src_st.status_code == 200
+    assert src_st.json()["available"] is True
+
+    # 4. Free tier blocks local video upload/inspect/job with 403
+    monkeypatch.setenv("CLIPDOT_TIER", "free")
+    assert client.post("/api/local-videos/inspect", json={"path": str(sample_mp4)}).status_code == 403
+    assert (
+        client.post(
+            "/api/local-videos/upload",
+            files={"file": ("x.mp4", b"1234", "video/mp4")},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/jobs",
+            json={
+                "source_type": "local_file",
+                "local_file_path": str(sample_mp4),
+                "ai_provider": "offline",
+            },
+        ).status_code
+        == 403
+    )
+
+
+
 
 
 
