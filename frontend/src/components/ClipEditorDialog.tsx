@@ -2982,30 +2982,17 @@ export function ClipEditorDialog({
                         className="h-8 text-[11px]"
                       />
 
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="default"
-                          className="h-8 text-[11px] rounded-xl"
-                          onClick={() => handleInsertSourceRange("before")}
-                          disabled={saving}
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          Before
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="default"
-                          className="h-8 text-[11px] rounded-xl"
-                          onClick={() => handleInsertSourceRange("after")}
-                          disabled={saving}
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          After
-                        </Button>
-                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        className="w-full h-8 text-[11px] rounded-xl"
+                        onClick={() => handleInsertSourceRange("after")}
+                        disabled={saving}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Add to Timeline
+                      </Button>
                     </div>
                   )}
 
@@ -3084,42 +3071,21 @@ export function ClipEditorDialog({
 
                     <button
                       type="button"
-                      onClick={() => triggerUpload("before")}
-                      disabled={uploadingSlot !== null || saving}
-                      className="w-full surface-tray hover:bg-secondary/80 rounded-2xl p-3 text-left transition-all cursor-pointer border border-dashed border-border hover:border-foreground/35 flex items-center gap-2.5 disabled:opacity-50"
-                    >
-                      <div className="h-8 w-8 rounded-xl bg-card border border-border flex items-center justify-center shrink-0">
-                        {uploadingSlot === "before" ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Plus className="h-4 w-4" />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-foreground">Insert Before (Intro)</p>
-                        <p className="text-[10.5px] text-muted-foreground truncate">
-                          MP4, MOV, WebM · plays first
-                        </p>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
                       onClick={() => triggerUpload("after")}
                       disabled={uploadingSlot !== null || saving}
                       className="w-full surface-tray hover:bg-secondary/80 rounded-2xl p-3 text-left transition-all cursor-pointer border border-dashed border-border hover:border-foreground/35 flex items-center gap-2.5 disabled:opacity-50"
                     >
                       <div className="h-8 w-8 rounded-xl bg-card border border-border flex items-center justify-center shrink-0">
-                        {uploadingSlot === "after" ? (
+                        {uploadingSlot !== null ? (
                           <Loader2 className="h-4 w-4 animate-spin" />
                         ) : (
                           <Plus className="h-4 w-4" />
                         )}
                       </div>
                       <div className="min-w-0">
-                        <p className="text-xs font-semibold text-foreground">Insert After (Outro)</p>
+                        <p className="text-xs font-semibold text-foreground">Add Video Clip</p>
                         <p className="text-[10.5px] text-muted-foreground truncate">
-                          CTA, reaction, or B-roll clip
+                          MP4, MOV, WebM, MKV · drag to reorder
                         </p>
                       </div>
                     </button>
@@ -3205,7 +3171,7 @@ export function ClipEditorDialog({
                 /* Library Clips Tab */
                 <div className="space-y-2">
                   <p className="text-[11px] text-muted-foreground leading-relaxed">
-                    Stitch any existing Clipdot clip before or after this short—zero re-rendering.
+                    Add any existing Clipdot clip to the timeline—drag to reorder anywhere, zero re-rendering.
                   </p>
                   {libraryClips.length === 0 ? (
                     <div className="surface-tray rounded-xl p-4 text-center text-xs text-muted-foreground">
@@ -3236,28 +3202,16 @@ export function ClipEditorDialog({
                               </p>
                             </div>
                           </div>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="h-7 text-[10.5px] rounded-lg"
-                              onClick={() => handleInsertLibraryClip(lc, "before")}
-                            >
-                              <Plus className="h-3 w-3" />
-                              Before
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="h-7 text-[10.5px] rounded-lg"
-                              onClick={() => handleInsertLibraryClip(lc, "after")}
-                            >
-                              <Plus className="h-3 w-3" />
-                              After
-                            </Button>
-                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="w-full h-7 text-[10.5px] rounded-lg"
+                            onClick={() => handleInsertLibraryClip(lc, "after")}
+                          >
+                            <Plus className="h-3 w-3" />
+                            Add to Timeline
+                          </Button>
                         </div>
                       );
                     })
@@ -6119,32 +6073,16 @@ export function ClipEditorDialog({
                 size="sm"
                 variant="outline"
                 className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
-                onClick={() => triggerUpload("before")}
-                disabled={uploadingSlot !== null || saving}
-                title="Insert local video BEFORE selected clip"
-              >
-                {uploadingSlot === "before" ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Plus className="h-3 w-3" />
-                )}
-                Before
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
                 onClick={() => triggerUpload("after")}
                 disabled={uploadingSlot !== null || saving}
-                title="Insert local video AFTER selected clip"
+                title="Add a local video clip to the timeline (drag to reorder anywhere)"
               >
-                {uploadingSlot === "after" ? (
+                {uploadingSlot !== null ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
                   <Plus className="h-3 w-3" />
                 )}
-                After
+                Clip
               </Button>
 
               <Separator orientation="vertical" className="h-4 mx-0.5" />
