@@ -908,6 +908,7 @@ class TranscribeSegmentRequest(BaseModel):
     trim_start: float = Field(default=0.0, ge=0.0)
     trim_end: float | None = Field(default=None, ge=0.1)
     whisper_model: str | None = None
+    language: str = Field(default="en", max_length=16)
 
 
 class UpdateClipRequest(BaseModel):
@@ -3095,12 +3096,15 @@ def api_transcribe_timeline_segment(
         w_model = DEFAULT_WHISPER_MODEL
 
     try:
-        words, device_used = transcribe_clip_words(
-            clip_path=video_path,
-            model_size=w_model,
-            start_seconds=trim_s if trim_s > 0.02 else None,
-            duration_seconds=slice_dur,
-        )
+        tr_kwargs: dict[str, Any] = {
+            "clip_path": video_path,
+            "model_size": w_model,
+            "start_seconds": trim_s if trim_s > 0.02 else None,
+            "duration_seconds": slice_dur,
+        }
+        if payload.language and payload.language.strip().lower() != "en":
+            tr_kwargs["language"] = payload.language.strip().lower()
+        words, device_used = transcribe_clip_words(**tr_kwargs)
     except Exception as exc:
         logger.exception("Segment auto-caption failed for %s #%d (%s)", video_slug, clip_index, payload.segment_id)
         raise HTTPException(status_code=500, detail=f"Auto-captions failed: {exc}") from exc

@@ -420,6 +420,7 @@ export function ClipEditorDialog({
   const [selectedCaptionId, setSelectedCaptionId] = useState<string | null>(null);
   const [transcribingSegId, setTranscribingSegId] = useState<string | null>(null);
   const [captionStatusMsg, setCaptionStatusMsg] = useState<string | null>(null);
+  const [captionLanguage, setCaptionLanguage] = useState<string>("en");
 
   // External Music / Audio Tracks (instant zero-render save + live synced preview + FFmpeg amix on export)
   const [audioItems, setAudioItems] = useState<AudioTrackItem[]>([]);
@@ -1186,6 +1187,7 @@ export function ClipEditorDialog({
             segment_source_clip_index: targetSeg.source_clip_index ?? null,
             trim_start: targetSeg.trim_start ?? 0,
             trim_end: targetSeg.trim_end ?? targetSeg.duration,
+            language: captionLanguage,
           }),
         }
       );
@@ -5473,11 +5475,31 @@ export function ClipEditorDialog({
                           <span className="text-xs font-semibold text-foreground">
                             Word Captions ({displayedCaptionItems.length})
                           </span>
-                          <Switch
-                            checked={captionEnabled}
-                            onCheckedChange={setCaptionEnabled}
-                            disabled={saving || layoutMode === "uncropped"}
-                          />
+                          <div className="flex items-center gap-2">
+                            <select
+                              aria-label="Auto-Caption Language"
+                              value={captionLanguage}
+                              onChange={(e) => setCaptionLanguage(e.target.value)}
+                              disabled={transcribingSegId !== null || saving}
+                              title="Whisper transcription language (English prevents foreign hallucinations on noise/music)"
+                              className="h-6 rounded-lg border border-border bg-card px-1.5 text-[10px] text-foreground focus:outline-none cursor-pointer"
+                            >
+                              <option value="en">English</option>
+                              <option value="auto">Auto-Detect</option>
+                              <option value="es">Spanish</option>
+                              <option value="fr">French</option>
+                              <option value="de">German</option>
+                              <option value="pt">Portuguese</option>
+                              <option value="tl">Tagalog</option>
+                              <option value="ja">Japanese</option>
+                              <option value="ko">Korean</option>
+                            </select>
+                            <Switch
+                              checked={captionEnabled}
+                              onCheckedChange={setCaptionEnabled}
+                              disabled={saving || layoutMode === "uncropped"}
+                            />
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-2 gap-1.5">

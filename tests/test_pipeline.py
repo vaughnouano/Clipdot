@@ -3182,6 +3182,68 @@ def test_fastapi_transcribe_added_segment_and_sticky_caption_segment_id(
     assert saved_caps[0]["segment_id"] == "att_1"
 
 
+def test_transcriber_defaults_to_english_and_filters_nonspeech_hallucinations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whisper defaults to English ('en') and drops high no_speech_prob / low-logprob gibberish."""
+    from types import SimpleNamespace
+    import numpy as np
+
+    captured: dict[str, object] = {}
+
+    class _FakeWhisperModel:
+        def transcribe(self, audio_array, **kwargs):
+            captured.update(kwargs)
+            fake_segments = [
+                # Hallucinated Lithuanian gibberish on engine noise -> must be filtered out!
+                SimpleNamespace(
+                    text="Sūrtynius, nūlis",
+                    start=0.0,
+                    end=1.4,
+                    no_speech_prob=0.82,
+                    avg_logprob=-1.5,
+                    words=[SimpleNamespace(word="Sūrtynius,", start=0.1, end=0.7, probability=0.2)],
+                ),
+                # Real clear English speech -> kept!
+                SimpleNamespace(
+                    text="Hello world",
+                    start=1.6,
+                    end=2.6,
+                    no_speech_prob=0.05,
+                    avg_logprob=-0.22,
+                    words=[
+                        SimpleNamespace(word="Hello", start=1.6, end=2.0, probability=0.97),
+                        SimpleNamespace(word="world", start=2.1, end=2.6, probability=0.98),
+                    ],
+                ),
+            ]
+            return iter(fake_segments), SimpleNamespace(language=kwargs.get("language") or "en")
+
+    monkeypatch.setattr(transcriber, "_get_whisper_model", lambda **_kw: _FakeWhisperModel())
+
+    words = transcriber._run_word_transcription(
+        audio_array=np.zeros(16000, dtype=np.float32),
+        model_size="base",
+        device="cpu",
+        compute_type="int8",
+    )
+    assert captured["language"] == "en"
+    assert captured["vad_filter"] is True
+    assert captured["condition_on_previous_text"] is False
+    assert [w.word for w in words] == ["Hello", "world"]
+
+    # Explicit "auto" maps cleanly to language=None
+    transcriber._run_word_transcription(
+        audio_array=np.zeros(16000, dtype=np.float32),
+        model_size="base",
+        device="cpu",
+        compute_type="int8",
+        language="auto",
+    )
+    assert captured["language"] is None
+
+
+
 
 
 
