@@ -1,11 +1,15 @@
 import type { CSSProperties } from "react";
 import type {
+  AudioTrackItem,
   CaptionPresetInfo,
+  CaptionStyleOverride,
   CaptionTrackItem,
   HookStyle,
   HookTrackItem,
+  OverlayKeyframe,
   ShapeKeyframe,
   ShapeTrackItem,
+  TextCase,
   TimelineSegment,
   WordCue,
 } from "@/types";
@@ -66,25 +70,27 @@ export function computeTimelineSpans(segments: TimelineSegment[]): {
     return Math.max(0.2, Number((te - ts).toFixed(3)));
   });
 
-  // Compute exact FFmpeg xfade overlap for each seam i -> i+1
+  // Compute exact FFmpeg dead-air gaps & xfade overlap for each seam i -> i+1
   const overlaps: number[] = new Array(segments.length).fill(0);
-  let accDur = effDurs[0];
-  const actualStarts: number[] = [0];
-  const actualEnds: number[] = [effDurs[0]];
+  const firstGap = Math.max(0, Number((segments[0].gap_before ?? 0).toFixed(3)));
+  let accDur = Number((firstGap + effDurs[0]).toFixed(3));
+  const actualStarts: number[] = [firstGap];
+  const actualEnds: number[] = [accDur];
 
   for (let i = 1; i < segments.length; i++) {
     const prev = segments[i - 1];
+    const gapBefore = Math.max(0, Number((segments[i].gap_before ?? 0).toFixed(3)));
     const tType = (prev.transition_type || "none").toLowerCase();
     const tDur = Math.max(0.1, Math.min(1.5, prev.transition_duration ?? 0.4));
     const nextDur = effDurs[i];
     const ov =
-      ACTIVE_XFADE_SET.has(tType) && accDur > 0.25 && nextDur > 0.25
+      gapBefore <= 0.04 && ACTIVE_XFADE_SET.has(tType) && accDur > 0.25 && nextDur > 0.25
         ? Number(Math.min(tDur, accDur * 0.45, nextDur * 0.45).toFixed(3))
         : 0;
     overlaps[i - 1] = ov;
-    const startI = Math.max(0, Number((accDur - ov).toFixed(3)));
+    const startI = Math.max(0, Number((accDur + gapBefore - ov).toFixed(3)));
     actualStarts.push(startI);
-    accDur = Math.max(0.1, Number((accDur + nextDur - ov).toFixed(3)));
+    accDur = Math.max(0.1, Number((startI + nextDur).toFixed(3)));
     actualEnds.push(accDur);
   }
 
@@ -92,11 +98,8 @@ export function computeTimelineSpans(segments: TimelineSegment[]): {
   const spans: ComputedTimelineSpan[] = segments.map((seg, i) => {
     const inOv = i > 0 ? overlaps[i - 1] : 0;
     const outOv = i < segments.length - 1 ? overlaps[i] : 0;
-    const slotStart = i === 0 ? 0 : Number((actualStarts[i] + inOv * 0.5).toFixed(3));
-    const slotEnd =
-      i === segments.length - 1
-        ? totalDuration
-        : Number((actualEnds[i] - outOv * 0.5).toFixed(3));
+    const slotStart = Number((actualStarts[i] + inOv * 0.5).toFixed(3));
+    const slotEnd = Number((actualEnds[i] - outOv * 0.5).toFixed(3));
     const role: "before" | "main" | "after" =
       seg.kind === "main"
         ? "main"
@@ -125,6 +128,35 @@ export function computeTimelineSpans(segments: TimelineSegment[]): {
 }
 
 /**
+ * Project audio-local beat points (`AudioTrackItem.beats`) onto exact timeline seconds
+ * so beat markers stay locked to the sound as you slide or trim the music bar.
+ */
+export function getTimelineBeatPoints(
+  audioItems: AudioTrackItem[]
+): { audioId: string; audioTime: number; timelineTime: number }[] {
+  const out: { audioId: string; audioTime: number; timelineTime: number }[] = [];
+  for (const a of audioItems) {
+    if (!a.beats || a.beats.length === 0) continue;
+    const spanLen = Math.max(0.1, a.end_seconds - a.start_seconds);
+    const minLocal = a.trim_start;
+    const maxLocal = a.trim_start + spanLen;
+    for (const bt of a.beats) {
+      if (bt >= minLocal - 0.02 && bt <= maxLocal + 0.02) {
+        const tl = a.start_seconds + (bt - a.trim_start);
+        if (tl >= 0) {
+          out.push({
+            audioId: a.id,
+            audioTime: bt,
+            timelineTime: Number(tl.toFixed(3)),
+          });
+        }
+      }
+    }
+  }
+  return out.sort((a, b) => a.timelineTime - b.timelineTime);
+}
+
+/**
  * Remap Whisper word cues across all kept MAIN slices and build draggable CaptionTrackItems.
  * Words inside deleted middle cuts are automatically excluded.
  */
@@ -136,34 +168,172 @@ export function buildAutoCaptionItemsFromWords(
   const mainSpans = spans.filter((sp) => sp.segment.kind === "main");
   if (!mainSpans.length) return [];
 
-  const remapped: WordCue[] = [];
+  const items: CaptionTrackItem[] = [];
   for (const sp of mainSpans) {
     const srcS = Math.max(0, sp.segment.trim_start ?? 0);
     const srcE = Math.max(srcS + 0.1, sp.segment.trim_end ?? sp.segment.duration);
     const sliceLen = srcE - srcS;
+    const segRemapped: WordCue[] = [];
     for (const w of words) {
       const mid = 0.5 * (w.start + w.end);
       if (mid >= srcS - 0.03 && mid <= srcE + 0.03) {
         const relS = Math.max(0, w.start - srcS);
         const relE = Math.min(sliceLen, Math.max(relS + 0.04, w.end - srcS));
-        remapped.push({
+        segRemapped.push({
           word: w.word,
           start: Number((sp.actualStart + relS).toFixed(3)),
           end: Number((sp.actualStart + relE).toFixed(3)),
         });
       }
     }
+    segRemapped.sort((a, b) => a.start - b.start);
+    const chunks = groupWordsIntoChunks(segRemapped);
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const chunk = chunks[idx];
+      items.push({
+        id: `cap_auto_${sp.segment.id}_${idx}_${Math.round(chunk.start * 100)}`,
+        text: chunk.words.map((w) => w.word.trim()).join(" "),
+        start_seconds: Number(chunk.start.toFixed(2)),
+        end_seconds: Number(Math.max(chunk.start + 0.15, chunk.end).toFixed(2)),
+        words: chunk.words,
+        segment_id: sp.segment.id,
+      });
+    }
   }
+  return items.sort((a, b) => a.start_seconds - b.start_seconds);
+}
 
-  remapped.sort((a, b) => a.start - b.start);
-  const chunks = groupWordsIntoChunks(remapped);
+/**
+ * Convert slice-relative Whisper words (`0..sliceDur`) for ANY timeline segment
+ * into timeline-aligned CaptionTrackItems matching generated clips 1:1.
+ */
+export function buildCaptionItemsFromSegmentWords(
+  sliceWords: WordCue[],
+  timelineStart: number,
+  maxDuration: number,
+  segmentId: string
+): CaptionTrackItem[] {
+  if (!sliceWords.length) return [];
+  const shifted: WordCue[] = [];
+  for (const w of sliceWords) {
+    const token = (w.word || "").trim();
+    if (!token) continue;
+    const relS = Math.max(0, Math.min(maxDuration - 0.04, w.start));
+    const relE = Math.max(relS + 0.04, Math.min(maxDuration, w.end));
+    shifted.push({
+      word: token,
+      start: Number((timelineStart + relS).toFixed(3)),
+      end: Number((timelineStart + relE).toFixed(3)),
+    });
+  }
+  shifted.sort((a, b) => a.start - b.start);
+  const chunks = groupWordsIntoChunks(shifted);
   return chunks.map((chunk, idx) => ({
-    id: `cap_auto_${idx}_${Math.round(chunk.start * 100)}`,
+    id: `cap_${segmentId}_${idx}_${Math.round(chunk.start * 100)}`,
     text: chunk.words.map((w) => w.word.trim()).join(" "),
     start_seconds: Number(chunk.start.toFixed(2)),
     end_seconds: Number(Math.max(chunk.start + 0.15, chunk.end).toFixed(2)),
     words: chunk.words,
+    segment_id: segmentId,
   }));
+}
+
+/**
+ * Keep every CaptionTrackItem glued to its assigned timeline segment whenever clips
+ * are reordered, moved, inserted, trimmed, deleted, split, or given transitions.
+ */
+export function realignCaptionsForSegmentChange(
+  prevSegments: TimelineSegment[],
+  nextSegments: TimelineSegment[],
+  captions: CaptionTrackItem[],
+  splitInfo?: { oldId: string; leftId: string; rightId: string; splitTimelineT: number }
+): CaptionTrackItem[] {
+  if (!captions.length) return captions;
+  const prevSpans = computeTimelineSpans(prevSegments).spans;
+  const nextSpans = computeTimelineSpans(nextSegments).spans;
+  if (!prevSpans.length || !nextSpans.length) return captions;
+
+  const prevById = new Map(prevSpans.map((sp) => [sp.segment.id, sp]));
+  const nextById = new Map(nextSpans.map((sp) => [sp.segment.id, sp]));
+
+  const findOwnerPrevSpan = (c: CaptionTrackItem): ComputedTimelineSpan | null => {
+    if (c.segment_id && prevById.has(c.segment_id)) {
+      return prevById.get(c.segment_id) ?? null;
+    }
+    const mid = 0.5 * (c.start_seconds + c.end_seconds);
+    return (
+      prevSpans.find((sp) => mid >= sp.timelineStart - 0.04 && mid <= sp.timelineEnd + 0.04) ??
+      prevSpans[0] ??
+      null
+    );
+  };
+
+  const out: CaptionTrackItem[] = [];
+  for (const c of captions) {
+    const oldSpan = findOwnerPrevSpan(c);
+    if (!oldSpan) {
+      out.push(c);
+      continue;
+    }
+
+    let targetSegId = oldSpan.segment.id;
+    const mid = 0.5 * (c.start_seconds + c.end_seconds);
+    if (splitInfo && targetSegId === splitInfo.oldId) {
+      targetSegId = mid < splitInfo.splitTimelineT ? splitInfo.leftId : splitInfo.rightId;
+    }
+
+    const newSpan = nextById.get(targetSegId);
+    if (!newSpan) {
+      // Owner clip was deleted -> drop its captions so they don't float over other clips
+      continue;
+    }
+
+    const oldTrimS = oldSpan.segment.trim_start ?? 0;
+    const newTrimS = newSpan.segment.trim_start ?? 0;
+    const delta = newSpan.actualStart - oldSpan.actualStart - (newTrimS - oldTrimS);
+
+    const shiftedS = c.start_seconds + delta;
+    const shiftedE = c.end_seconds + delta;
+    const shiftedMid = 0.5 * (shiftedS + shiftedE);
+
+    // If clip was trimmed past this caption, hide it cleanly instead of bleeding into neighbors
+    if (shiftedMid < newSpan.actualStart - 0.06 || shiftedMid > newSpan.actualEnd + 0.06) {
+      continue;
+    }
+
+    const clampedS = Number(
+      Math.max(newSpan.actualStart, Math.min(newSpan.actualEnd - 0.12, shiftedS)).toFixed(2)
+    );
+    const clampedE = Number(
+      Math.max(clampedS + 0.12, Math.min(newSpan.actualEnd, shiftedE)).toFixed(2)
+    );
+
+    const nextWords = c.words?.map((w) => {
+      const ws = Math.max(clampedS, Math.min(clampedE - 0.04, w.start + delta));
+      const we = Math.max(ws + 0.04, Math.min(clampedE, w.end + delta));
+      return {
+        word: w.word,
+        start: Number(ws.toFixed(3)),
+        end: Number(we.toFixed(3)),
+      };
+    });
+
+    const nextKeyframes = c.keyframes?.map((kf) => ({
+      ...kf,
+      t: Number(Math.max(clampedS, Math.min(clampedE, kf.t + delta)).toFixed(3)),
+    }));
+
+    out.push({
+      ...c,
+      start_seconds: clampedS,
+      end_seconds: clampedE,
+      words: nextWords,
+      keyframes: nextKeyframes,
+      segment_id: targetSegId,
+    });
+  }
+
+  return out.sort((a, b) => a.start_seconds - b.start_seconds);
 }
 
 /**
@@ -347,6 +517,171 @@ export function upsertShapeKeyframe(item: ShapeTrackItem, kf: ShapeKeyframe): Sh
     height: cleanKf.height,
     keyframes: next,
   };
+}
+
+/**
+ * Interpolate a Hook Banner or Caption Block's `(x, y, scale)` at `timelineTime`
+ * matching `src/tracker.py::interpolate_overlay_at_time` 1:1.
+ */
+export function interpolateOverlayAtTime(
+  startSeconds: number,
+  endSeconds: number,
+  defaultX: number,
+  defaultY: number,
+  defaultScale: number,
+  keyframes: OverlayKeyframe[] | undefined,
+  timelineTime: number
+): { x: number; y: number; scale: number } | null {
+  if (timelineTime < startSeconds - 0.02 || timelineTime > endSeconds + 0.12) {
+    return null;
+  }
+  const kfs = keyframes;
+  if (!kfs || kfs.length === 0) {
+    return { x: defaultX, y: defaultY, scale: defaultScale };
+  }
+  if (kfs.length === 1 || timelineTime <= kfs[0].t) {
+    const k = kfs[0];
+    return { x: k.x, y: k.y, scale: k.scale };
+  }
+  const last = kfs[kfs.length - 1];
+  if (timelineTime >= last.t) {
+    return { x: last.x, y: last.y, scale: last.scale };
+  }
+  let lo = 0;
+  let hi = kfs.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (kfs[mid].t <= timelineTime) lo = mid;
+    else hi = mid;
+  }
+  const a = kfs[lo];
+  const b = kfs[hi];
+  const u = Math.max(0, Math.min(1, (timelineTime - a.t) / Math.max(1e-6, b.t - a.t)));
+  return {
+    x: a.x + (b.x - a.x) * u,
+    y: a.y + (b.y - a.y) * u,
+    scale: a.scale + (b.scale - a.scale) * u,
+  };
+}
+
+export function upsertOverlayKeyframe(
+  keyframes: OverlayKeyframe[] | undefined,
+  kf: OverlayKeyframe
+): OverlayKeyframe[] {
+  const cleanKf: OverlayKeyframe = {
+    t: Number(Math.max(0, kf.t).toFixed(3)),
+    x: Number(Math.max(0.04, Math.min(0.96, kf.x)).toFixed(4)),
+    y: Number(Math.max(0.04, Math.min(0.96, kf.y)).toFixed(4)),
+    scale: Number(Math.max(0.5, Math.min(2.0, kf.scale)).toFixed(3)),
+  };
+  const next = (keyframes || []).filter((k) => Math.abs(k.t - cleanKf.t) > 0.06);
+  next.push(cleanKf);
+  next.sort((a, b) => a.t - b.t);
+  return next;
+}
+
+export interface ResolvedCaptionStyle {
+  font_name: string;
+  primary_color_hex: string;
+  highlight_color_hex: string;
+  outline_color_hex: string;
+  shadow_color_hex: string;
+  outline_width: number;
+  shadow_depth: number;
+  bold: boolean;
+  italic: boolean;
+  text_case: TextCase;
+  active_word_highlight: boolean;
+  box_enabled: boolean;
+  box_color_hex: string;
+  box_opacity: number;
+  box_radius: number;
+  letter_spacing: number;
+  position_x: number;
+}
+
+export function resolveEffectiveCaptionStyle(
+  preset: CaptionPresetInfo,
+  override?: CaptionStyleOverride | null
+): ResolvedCaptionStyle {
+  const ov = override || {};
+  const fallbackCase: TextCase = preset.text_case ?? (preset.uppercase ? "upper" : "normal");
+  return {
+    font_name: ov.font_name ?? preset.font_name ?? "Arial Black",
+    primary_color_hex: ov.primary_color_hex ?? preset.primary_color_hex ?? "#FFFFFF",
+    highlight_color_hex: ov.highlight_color_hex ?? preset.highlight_color_hex ?? "#FFFF00",
+    outline_color_hex: ov.outline_color_hex ?? preset.outline_color_hex ?? "#000000",
+    shadow_color_hex: ov.shadow_color_hex ?? preset.shadow_color_hex ?? "#000000",
+    outline_width: ov.outline_width ?? preset.outline_width ?? 7,
+    shadow_depth: ov.shadow_depth ?? preset.shadow_depth ?? 3,
+    bold: ov.bold ?? preset.bold ?? true,
+    italic: ov.italic ?? preset.italic ?? false,
+    text_case: ov.text_case ?? fallbackCase,
+    active_word_highlight: ov.active_word_highlight ?? preset.active_word_highlight ?? true,
+    box_enabled: ov.box_enabled ?? preset.box_enabled ?? false,
+    box_color_hex: ov.box_color_hex ?? preset.box_color_hex ?? "#111111",
+    box_opacity: ov.box_opacity ?? preset.box_opacity ?? 0.8,
+    box_radius: ov.box_radius ?? preset.box_radius ?? 18,
+    letter_spacing: ov.letter_spacing ?? preset.letter_spacing ?? 0,
+    position_x: ov.position_x ?? 0.5,
+  };
+}
+
+export function captionFontFamilyCss(fontName: string): string {
+  const fn = (fontName || "Arial Black").toLowerCase();
+  if (fn.includes("impact")) return 'Impact, "Arial Black", sans-serif';
+  if (fn.includes("georgia") || fn.includes("serif")) return 'Georgia, "Times New Roman", serif';
+  if (fn.includes("consolas") || fn.includes("mono") || fn.includes("jetbrains")) {
+    return '"JetBrains Mono", Consolas, monospace';
+  }
+  if (fn.includes("trebuchet")) return '"Trebuchet MS", Inter, sans-serif';
+  if (fn.includes("montserrat")) return '"Montserrat ExtraBold", "Arial Black", Inter, sans-serif';
+  if (fn.includes("arial black")) return '"Arial Black", Inter, sans-serif';
+  return 'Arial, Inter, sans-serif';
+}
+
+export function applyCaptionTextCase(text: string, textCase: TextCase): string {
+  if (textCase === "upper") return text.toUpperCase();
+  if (textCase === "lower") return text.toLowerCase();
+  return text;
+}
+
+export function hexToRgbaCss(hex: string, opacity: number): string {
+  const raw = (hex || "#111111").replace("#", "").trim();
+  const norm = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw.padEnd(6, "0");
+  const r = parseInt(norm.slice(0, 2), 16) || 0;
+  const g = parseInt(norm.slice(2, 4), 16) || 0;
+  const b = parseInt(norm.slice(4, 6), 16) || 0;
+  const a = Math.max(0, Math.min(1, opacity));
+  return `rgba(${r}, ${g}, ${b}, ${a.toFixed(2)})`;
+}
+
+export function buildCaptionTextShadowCss(
+  outlineWidth: number,
+  outlineColor: string,
+  shadowDepth: number,
+  shadowColor: string
+): string {
+  const parts: string[] = [];
+  const ow = Math.max(0, Math.min(3.5, outlineWidth * 0.25));
+  if (ow >= 0.25) {
+    const o = ow.toFixed(2);
+    parts.push(
+      `-${o}px -${o}px 0 ${outlineColor}`,
+      `${o}px -${o}px 0 ${outlineColor}`,
+      `-${o}px ${o}px 0 ${outlineColor}`,
+      `${o}px ${o}px 0 ${outlineColor}`,
+      `0 -${o}px 0 ${outlineColor}`,
+      `0 ${o}px 0 ${outlineColor}`,
+      `-${o}px 0 0 ${outlineColor}`,
+      `${o}px 0 0 ${outlineColor}`
+    );
+  }
+  const sd = Math.max(0, Math.min(10, shadowDepth * 0.9));
+  if (sd >= 0.2) {
+    parts.push(`0 ${sd.toFixed(1)}px ${(sd * 2.1).toFixed(1)}px ${hexToRgbaCss(shadowColor, 0.85)}`);
+  }
+  return parts.length > 0 ? parts.join(", ") : "none";
 }
 
 export const HOOK_STYLE_OPTIONS: { id: HookStyle; label: string; previewClass: string }[] = [

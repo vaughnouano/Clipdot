@@ -13,13 +13,16 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
+import os
+import textwrap
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
-from src.config import SUBPROCESS_FLAGS, detect_hardware
+from src.config import OUTPUT_HEIGHT, OUTPUT_WIDTH, SUBPROCESS_FLAGS, detect_hardware
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +70,84 @@ class ShapeTrackSpec:
 
 
 @dataclass(frozen=True)
+class OverlayKeyframe:
+    """A single timed keyframe for text overlays (Hook Banners & Captions) in 9:16 normalized coords."""
+
+    t: float
+    x: float  # center X (0..1)
+    y: float  # center Y (0..1)
+    scale: float = 1.0
+
+
+@dataclass(frozen=True)
+class HookOverlaySpec:
+    """A timed, optionally keyframed Hook Banner rendered in the unified RGBA overlay pass."""
+
+    text: str
+    start_seconds: float
+    end_seconds: float
+    style: str = "pill"  # "pill" | "dark" | "highlight" | "bold"
+    x: float = 0.5
+    y: float = 0.14
+    scale: float = 1.0
+    keyframes: tuple[OverlayKeyframe, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class CaptionWordCueSpec:
+    """Single word timing inside a CaptionOverlaySpec."""
+
+    word: str
+    start: float
+    end: float
+
+
+@dataclass(frozen=True)
+class CaptionRenderStyle:
+    """Full visual styling for richly styled & keyframed RGBA captions."""
+
+    font_name: str = "Arial Black"
+    font_size: int = 76
+    primary_color_hex: str = "#FFFFFF"
+    highlight_color_hex: str = "#FFFF00"
+    outline_color_hex: str = "#000000"
+    shadow_color_hex: str = "#000000"
+    outline_width: float = 7.0
+    shadow_depth: float = 3.0
+    bold: bool = True
+    italic: bool = False
+    text_case: str = "upper"  # "upper" | "normal" | "lower"
+    active_word_highlight: bool = True
+    box_enabled: bool = False
+    box_color_hex: str = "#111111"
+    box_opacity: float = 0.0
+    box_radius: int = 18
+    letter_spacing: float = 0.0
+
+
+@dataclass(frozen=True)
+class CaptionOverlaySpec:
+    """A timed, optionally keyframed Caption phrase block rendered in the unified RGBA overlay pass."""
+
+    text: str
+    start_seconds: float
+    end_seconds: float
+    words: tuple[CaptionWordCueSpec, ...] = field(default_factory=tuple)
+    x: float = 0.5
+    y: float = 0.78
+    scale: float = 1.0
+    keyframes: tuple[OverlayKeyframe, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
 class TrackResult:
-    """Result of lightweight ZNCC region tracking."""
+    """Result of lightweight ZNCC region or head tracking."""
 
     keyframes: list[ShapeKeyframe]
     sampled_frames: int
     confidence: float
     elapsed_ms: int
+    detected_box: tuple[float, float, float, float] | None = None
 
 
 def parse_hex_rgba(hex_color: str, opacity: float = 1.0) -> tuple[int, int, int, int]:
@@ -130,6 +204,191 @@ def interpolate_shape_at_time(
         a.width + (b.width - a.width) * u,
         a.height + (b.height - a.height) * u,
     )
+
+
+def interpolate_overlay_at_time(
+    *,
+    start_seconds: float,
+    end_seconds: float,
+    default_x: float,
+    default_y: float,
+    default_scale: float,
+    keyframes: Sequence[OverlayKeyframe],
+    t: float,
+) -> tuple[float, float, float] | None:
+    """Return `(x, y, scale)` for a timed hook banner or caption at second `t`, or None if inactive."""
+    if t < start_seconds - 1e-4 or t > end_seconds + 1e-4:
+        return None
+    if not keyframes:
+        return (default_x, default_y, default_scale)
+    if len(keyframes) == 1 or t <= keyframes[0].t:
+        k = keyframes[0]
+        return (k.x, k.y, k.scale)
+    if t >= keyframes[-1].t:
+        k = keyframes[-1]
+        return (k.x, k.y, k.scale)
+
+    lo = 0
+    hi = len(keyframes) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if keyframes[mid].t <= t:
+            lo = mid
+        else:
+            hi = mid
+    a = keyframes[lo]
+    b = keyframes[hi]
+    span = max(1e-6, b.t - a.t)
+    u = max(0.0, min(1.0, (t - a.t) / span))
+    return (
+        a.x + (b.x - a.x) * u,
+        a.y + (b.y - a.y) * u,
+        a.scale + (b.scale - a.scale) * u,
+    )
+
+
+def _compute_skin_probability_map(rgb_frame: np.ndarray) -> np.ndarray:
+    """
+    Compute a smooth [0..1] human skin/face probability map from an RGB uint8 frame
+    using BT.601 YCbCr chromaticity (covers light, olive, tan, and deep skin tones).
+    """
+    r = rgb_frame[:, :, 0].astype(np.float32)
+    g = rgb_frame[:, :, 1].astype(np.float32)
+    b = rgb_frame[:, :, 2].astype(np.float32)
+
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+    cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+
+    # Soft elliptical Gaussian in YCbCr skin cluster (Chai & Ngan broad skin range)
+    d_cb = (cb - 103.0) / 19.0
+    d_cr = (cr - 153.0) / 19.0
+    prob = np.exp(-0.5 * (d_cb * d_cb + d_cr * d_cr))
+
+    # Luminance + warm-channel validity gate (rejects pitch black, pure white, or blue/green backgrounds)
+    valid = (y > 32.0) & (y < 245.0) & (r > b - 6.0) & (cr > 130.0) & (cb < 132.0)
+    return (prob * valid.astype(np.float32)).astype(np.float32)
+
+
+def detect_head_in_frame(rgb_frame: np.ndarray) -> tuple[float, float, float, float]:
+    """
+    Lightweight pure-NumPy head/face detector on a `9:16` RGB frame (`H, W, 3`).
+
+    Combines YCbCr skin-tone likelihood + local facial feature edge contrast (eyes/brows/mouth)
+    + natural upper-frame portrait prior via O(H*W) integral images.
+    Returns normalized `(cx, cy, width, height)`.
+    """
+    fh, fw, _ = rgb_frame.shape
+    if fh < 24 or fw < 24:
+        return (0.5, 0.28, 0.28, 0.18)
+
+    skin = _compute_skin_probability_map(rgb_frame)
+    gray = (
+        0.299 * rgb_frame[:, :, 0].astype(np.float32)
+        + 0.587 * rgb_frame[:, :, 1].astype(np.float32)
+        + 0.114 * rgb_frame[:, :, 2].astype(np.float32)
+    ) / 255.0
+
+    # Local gradient magnitude highlights facial features (eyes, nose, lips, hairline) vs flat beige walls
+    gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    edge = np.clip((gx + gy) * 4.0, 0.0, 1.0)
+
+    # Integral images for O(1) multi-scale box sums
+    skin_ii = np.pad(skin, ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(axis=1)
+    edge_ii = np.pad(edge, ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(axis=1)
+
+    best_score = 0.06  # minimum skin+feature evidence before overriding default portrait zone
+    best_box = (0.5, 0.28, 0.28, 0.18)
+
+    for w_frac in (0.20, 0.28, 0.38):
+        bw = max(18, int(round(fw * w_frac)))
+        bh = max(20, int(round(bw * 1.18)))
+        if bw >= fw - 2 or bh >= fh - 2:
+            continue
+        out_h = fh - bh + 1
+        out_w = fw - bw + 1
+        area = float(bw * bh)
+
+        skin_mean = (
+            skin_ii[bh:, bw:] - skin_ii[:-bh, bw:] - skin_ii[bh:, :-bw] + skin_ii[:-bh, :-bw]
+        ) / area
+        edge_mean = (
+            edge_ii[bh:, bw:] - edge_ii[:-bh, bw:] - edge_ii[bh:, :-bw] + edge_ii[:-bh, :-bw]
+        ) / area
+
+        # Soft upper-center head prior (heads typically sit in the top 10%..65% of 9:16 frames)
+        cy_norm = (np.arange(out_h, dtype=np.float32)[:, None] + bh * 0.5) / float(fh)
+        cx_norm = (np.arange(out_w, dtype=np.float32)[None, :] + bw * 0.5) / float(fw)
+        y_prior = np.exp(-0.5 * ((cy_norm - 0.30) / 0.26) ** 2)
+        x_prior = np.exp(-0.5 * ((cx_norm - 0.50) / 0.38) ** 2)
+        prior = 0.45 + 0.55 * (y_prior * x_prior)
+
+        score_map = skin_mean * (0.55 + 0.45 * np.minimum(1.0, edge_mean * 3.0)) * prior
+        flat_idx = int(np.argmax(score_map))
+        by, bx = divmod(flat_idx, out_w)
+        sc = float(score_map[by, bx])
+        if sc > best_score:
+            best_score = sc
+            best_box = (
+                round(max(0.08, min(0.92, (bx + bw * 0.5) / fw)), 4),
+                round(max(0.08, min(0.88, (by + bh * 0.5) / fh)), 4),
+                round(bw / float(fw), 4),
+                round(bh / float(fh), 4),
+            )
+
+    return best_box
+
+
+def build_head_tracking_features(rgb_frames: np.ndarray) -> np.ndarray:
+    """
+    Build a hybrid `(N, H, W)` uint8 feature stack combining luminance structure (68%)
+    with YCbCr skin-tone likelihood (32%) so head tracking stays locked through head turns & speech.
+    """
+    n_frames, fh, fw, _ = rgb_frames.shape
+    out = np.empty((n_frames, fh, fw), dtype=np.uint8)
+    for i in range(n_frames):
+        rgb = rgb_frames[i]
+        gray = (
+            0.299 * rgb[:, :, 0].astype(np.float32)
+            + 0.587 * rgb[:, :, 1].astype(np.float32)
+            + 0.114 * rgb[:, :, 2].astype(np.float32)
+        )
+        skin = _compute_skin_probability_map(rgb) * 255.0
+        out[i] = np.clip(0.68 * gray + 0.32 * skin, 0.0, 255.0).astype(np.uint8)
+    return out
+
+
+def _apply_anchor_offset_to_keyframes(
+    kfs: Sequence[ShapeKeyframe],
+    *,
+    anchor: str,
+    head_box: tuple[float, float, float, float],
+    elem_x: float,
+    elem_y: float,
+) -> list[ShapeKeyframe]:
+    """Shift tracked head/object center keyframes by the chosen attachment offset (`center|above|below|keep`)."""
+    a = (anchor or "center").strip().lower()
+    hx, hy, _hw, hh = head_box
+    if a == "above":
+        dx, dy = 0.0, -max(0.08, hh * 0.72)
+    elif a == "below":
+        dx, dy = 0.0, max(0.08, hh * 0.78)
+    elif a == "keep":
+        dx, dy = elem_x - hx, elem_y - hy
+    else:
+        return list(kfs)
+
+    return [
+        ShapeKeyframe(
+            t=k.t,
+            x=round(max(0.04, min(0.96, k.x + dx)), 4),
+            y=round(max(0.04, min(0.96, k.y + dy)), 4),
+            width=k.width,
+            height=k.height,
+        )
+        for k in kfs
+    ]
 
 
 def _zncc_match_in_window(
@@ -412,6 +671,7 @@ def _build_tracking_vf_filter(
     game_y: float,
     game_zoom: float,
     sample_fps: float,
+    pix_fmt: str = "gray",
 ) -> tuple[str | None, str | None]:
     """
     Build an FFmpeg filter producing the exact 9:16 preview view downscaled to `TRACK_W x TRACK_H`
@@ -450,7 +710,7 @@ def _build_tracking_vf_filter(
                 f"[0:v]fps={sample_fps:.3f},split=2[tf][tg];"
                 f"[tf]{top_chain}[tt];"
                 f"[tg]{bot_chain}[tb];"
-                f"[tt][tb]vstack=inputs=2,format=gray[outv]"
+                f"[tt][tb]vstack=inputs=2,format={pix_fmt}[outv]"
             )
             return None, fc
         if mode in ("wide", "uncropped") or float(crop_zoom) < 0.995:
@@ -465,7 +725,7 @@ def _build_tracking_vf_filter(
                 f"[0:v]fps={sample_fps:.3f},split=2[bg][fg];"
                 f"[bg]scale={TRACK_W}:{TRACK_H}:force_original_aspect_ratio=increase,crop={TRACK_W}:{TRACK_H}[bgo];"
                 f"[fg]{fg}[fgo];"
-                f"[bgo][fgo]overlay=(W-w)/2:'{ov_y}',format=gray[outv]"
+                f"[bgo][fgo]overlay=(W-w)/2:'{ov_y}',format={pix_fmt}[outv]"
             )
             return None, fc
         z = max(1.0, min(2.2, float(crop_zoom)))
@@ -477,7 +737,7 @@ def _build_tracking_vf_filter(
             f"fps={sample_fps:.3f},"
             f"crop='{cw}':'{ch}':'max(0,min(iw-out_w,(iw-out_w)*{x_f:.4f}))':"
             f"'max(0,min(ih-out_h,(ih-out_h)*{y_f:.4f}))',"
-            f"scale={TRACK_W}:{TRACK_H}:flags=fast_bilinear,format=gray"
+            f"scale={TRACK_W}:{TRACK_H}:flags=fast_bilinear,format={pix_fmt}"
         )
         return vf, None
 
@@ -494,7 +754,7 @@ def _build_tracking_vf_filter(
             f"[0:v]fps={sample_fps:.3f},split=2[bg][fg];"
             f"[bg]scale={TRACK_W}:{TRACK_H}:force_original_aspect_ratio=increase,crop={TRACK_W}:{TRACK_H}[bgo];"
             f"[fg]{fg}[fgo];"
-            f"[bgo][fgo]overlay=(W-w)/2:'{ov_y}',format=gray[outv]"
+            f"[bgo][fgo]overlay=(W-w)/2:'{ov_y}',format={pix_fmt}[outv]"
         )
         return None, fc
     cw = f"min(iw,ih*9/16)/{ins_z:.4f}"
@@ -503,7 +763,7 @@ def _build_tracking_vf_filter(
         f"fps={sample_fps:.3f},"
         f"crop='{cw}':'{ch}':'max(0,min(iw-out_w,(iw-out_w)*{x_f:.4f}))':"
         f"'max(0,min(ih-out_h,(ih-out_h)*{y_f:.4f}))',"
-        f"scale={TRACK_W}:{TRACK_H}:flags=fast_bilinear,format=gray"
+        f"scale={TRACK_W}:{TRACK_H}:flags=fast_bilinear,format={pix_fmt}"
     )
     return vf, None
 
@@ -533,10 +793,14 @@ def track_region_in_video(
     game_y: float = 0.0,
     game_zoom: float = 1.1,
     max_frames: int = 150,
+    track_mode: str = "object",
+    auto_detect_head: bool = False,
+    anchor_offset: str = "center",
 ) -> TrackResult:
     """
-    Decode a lightweight `270x480` grayscale frame strip from `video_path` matching the
-    exact 9:16 studio preview framing and run bidirectional ZNCC object tracking.
+    Decode a lightweight `270x480` frame strip from `video_path` matching the exact 9:16
+    studio preview framing and run bidirectional object tracking (`track_mode="object"`)
+    or hybrid skin+ZNCC head tracking (`track_mode="head"`).
     """
     t0 = time.monotonic()
     hw = detect_hardware()
@@ -547,6 +811,8 @@ def track_region_in_video(
     if not vid_abs.exists():
         raise FileNotFoundError(f"Video file not found for tracking: {vid_abs}")
 
+    use_head = (track_mode or "object").strip().lower() == "head"
+    pix_fmt = "rgb24" if use_head else "gray"
     span_dur = max(0.2, float(local_end) - float(local_start))
     sample_fps = min(6.0, max(2.0, max_frames / max(1.0, span_dur)))
 
@@ -565,6 +831,7 @@ def track_region_in_video(
         game_y=game_y,
         game_zoom=game_zoom,
         sample_fps=sample_fps,
+        pix_fmt=pix_fmt,
     )
 
     cmd = [
@@ -583,7 +850,7 @@ def track_region_in_video(
         cmd.extend(["-filter_complex", fc, "-map", "[outv]"])
     elif vf:
         cmd.extend(["-vf", vf])
-    cmd.extend(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
 
     proc = subprocess.run(
         cmd,
@@ -596,33 +863,60 @@ def track_region_in_video(
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"FFmpeg tracking decode failed: {err[:300]}")
 
-    frame_bytes = TRACK_W * TRACK_H
+    channels = 3 if use_head else 1
+    frame_bytes = TRACK_W * TRACK_H * channels
     raw = proc.stdout
     n_frames = len(raw) // frame_bytes
     if n_frames <= 0:
         raise RuntimeError("No video frames could be decoded in the selected range.")
 
-    frames = np.frombuffer(raw[: n_frames * frame_bytes], dtype=np.uint8).reshape(
-        (n_frames, TRACK_H, TRACK_W)
-    )
     dt = span_dur / max(1, n_frames - 1) if n_frames > 1 else 0.0
     timestamps = [timeline_offset + i * dt for i in range(n_frames)]
     anchor_idx = int(
         np.argmin([abs(ts - float(anchor_time_timeline)) for ts in timestamps])
     )
 
+    detected_box: tuple[float, float, float, float] | None = None
+    track_x, track_y, track_w, track_h = init_x, init_y, init_w, init_h
+
+    if use_head:
+        rgb_frames = np.frombuffer(
+            raw[: n_frames * frame_bytes], dtype=np.uint8
+        ).reshape((n_frames, TRACK_H, TRACK_W, 3))
+        if auto_detect_head:
+            detected_box = detect_head_in_frame(rgb_frames[anchor_idx])
+            track_x, track_y, track_w, track_h = detected_box
+        else:
+            detected_box = (init_x, init_y, init_w, init_h)
+        frames = build_head_tracking_features(rgb_frames)
+    else:
+        frames = np.frombuffer(raw[: n_frames * frame_bytes], dtype=np.uint8).reshape(
+            (n_frames, TRACK_H, TRACK_W)
+        )
+
     keyframes, conf = track_region_in_frames(
         frames=frames,
         timestamps=timestamps,
         anchor_index=anchor_idx,
-        init_x=init_x,
-        init_y=init_y,
-        init_w=init_w,
-        init_h=init_h,
+        init_x=track_x,
+        init_y=track_y,
+        init_w=track_w,
+        init_h=track_h,
     )
+
+    if use_head and detected_box is not None and anchor_offset != "center":
+        keyframes = _apply_anchor_offset_to_keyframes(
+            keyframes,
+            anchor=anchor_offset,
+            head_box=detected_box,
+            elem_x=init_x,
+            elem_y=init_y,
+        )
+
     elapsed_ms = int(round((time.monotonic() - t0) * 1000))
     logger.info(
-        "Tracked shape across %d frames -> %d keyframes (conf=%.2f) in %dms",
+        "Tracked %s across %d frames -> %d keyframes (conf=%.2f) in %dms",
+        "head" if use_head else "object",
         n_frames,
         len(keyframes),
         conf,
@@ -633,6 +927,7 @@ def track_region_in_video(
         sampled_frames=n_frames,
         confidence=conf,
         elapsed_ms=elapsed_ms,
+        detected_box=detected_box,
     )
 
 
@@ -785,5 +1080,548 @@ def render_shapes_overlay_video(
     if proc.returncode != 0:
         err = stderr_bytes.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"FFmpeg shape overlay encoding failed: {err[:300]}")
+
+    return output_mov
+
+
+@lru_cache(maxsize=64)
+def _load_overlay_font(
+    font_name: str,
+    size_px: int,
+    bold: bool = True,
+    italic: bool = False,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Resolve a crisp TrueType font on Windows (cached) with safe fallback."""
+    size_px = max(14, min(260, int(size_px)))
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    user_fonts = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Fonts"
+    fn = (font_name or "Arial Black").strip().lower()
+
+    candidates: list[str] = []
+    if "impact" in fn:
+        candidates.extend(["impact.ttf", "ariblk.ttf"])
+    elif "montserrat" in fn:
+        candidates.extend(["Montserrat-ExtraBold.ttf", "Montserrat-Bold.ttf", "ariblk.ttf"])
+    elif "georgia" in fn or "serif" in fn:
+        if bold and italic:
+            candidates.extend(["georgiaz.ttf", "georgiab.ttf", "georgiai.ttf", "georgia.ttf"])
+        elif italic:
+            candidates.extend(["georgiai.ttf", "georgia.ttf"])
+        elif bold:
+            candidates.extend(["georgiab.ttf", "georgia.ttf"])
+        else:
+            candidates.extend(["georgia.ttf"])
+    elif "consolas" in fn or "mono" in fn or "jetbrains" in fn:
+        if bold and italic:
+            candidates.extend(["consolaz.ttf", "consolab.ttf", "consola.ttf"])
+        elif bold:
+            candidates.extend(["consolab.ttf", "consola.ttf"])
+        elif italic:
+            candidates.extend(["consolai.ttf", "consola.ttf"])
+        else:
+            candidates.extend(["consola.ttf"])
+    elif "trebuchet" in fn:
+        if bold and italic:
+            candidates.extend(["trebucbi.ttf", "trebucbd.ttf", "trebuc.ttf"])
+        elif bold:
+            candidates.extend(["trebucbd.ttf", "trebuc.ttf"])
+        elif italic:
+            candidates.extend(["trebucit.ttf", "trebuc.ttf"])
+        else:
+            candidates.extend(["trebuc.ttf"])
+    elif "arial black" in fn:
+        candidates.extend(["ariblk.ttf", "arialbd.ttf"])
+    else:
+        if bold and italic:
+            candidates.extend(["arialbi.ttf", "arialbd.ttf", "segoeuib.ttf"])
+        elif bold:
+            candidates.extend(["arialbd.ttf", "segoeuib.ttf", "ariblk.ttf"])
+        elif italic:
+            candidates.extend(["ariali.ttf", "segoeuii.ttf", "arial.ttf"])
+        else:
+            candidates.extend(["arial.ttf", "segoeui.ttf"])
+
+    candidates.extend(["ariblk.ttf", "arialbd.ttf", "arial.ttf"])
+    for fname in candidates:
+        for folder in (user_fonts, win_fonts):
+            path = folder / fname
+            if path.is_file():
+                try:
+                    return ImageFont.truetype(str(path), size=size_px)
+                except OSError:
+                    continue
+    return ImageFont.load_default()
+
+
+def _apply_text_case(text: str, text_case: str) -> str:
+    tc = (text_case or "upper").strip().lower()
+    if tc == "upper":
+        return text.upper()
+    if tc == "lower":
+        return text.lower()
+    return text
+
+
+def _draw_spaced_word(
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    fill: tuple[int, int, int, int],
+    stroke_width: int,
+    stroke_fill: tuple[int, int, int, int] | None,
+    shadow_depth: int,
+    shadow_fill: tuple[int, int, int, int] | None,
+    letter_spacing: float,
+) -> float:
+    """Draw a single word with optional letter spacing, shadow, and stroke; return drawn width."""
+    if letter_spacing <= 0.4:
+        if shadow_depth > 0 and shadow_fill is not None:
+            draw.text(
+                (x + shadow_depth, y + shadow_depth),
+                text,
+                font=font,
+                fill=shadow_fill,
+                stroke_width=stroke_width,
+                stroke_fill=shadow_fill if stroke_width > 0 else None,
+            )
+        draw.text(
+            (x, y),
+            text,
+            font=font,
+            fill=fill,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill if stroke_width > 0 else None,
+        )
+        return float(draw.textlength(text, font=font))
+
+    cursor = x
+    for idx, ch in enumerate(text):
+        if shadow_depth > 0 and shadow_fill is not None:
+            draw.text(
+                (cursor + shadow_depth, y + shadow_depth),
+                ch,
+                font=font,
+                fill=shadow_fill,
+                stroke_width=stroke_width,
+                stroke_fill=shadow_fill if stroke_width > 0 else None,
+            )
+        draw.text(
+            (cursor, y),
+            ch,
+            font=font,
+            fill=fill,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill if stroke_width > 0 else None,
+        )
+        cursor += float(draw.textlength(ch, font=font))
+        if idx < len(text) - 1:
+            cursor += letter_spacing
+    return cursor - x
+
+
+def _measure_spaced_word(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    letter_spacing: float,
+) -> float:
+    if letter_spacing <= 0.4:
+        return float(draw.textlength(text, font=font))
+    total = 0.0
+    for idx, ch in enumerate(text):
+        total += float(draw.textlength(ch, font=font))
+        if idx < len(text) - 1:
+            total += letter_spacing
+    return total
+
+
+def render_overlays_video(
+    *,
+    shapes: Sequence[ShapeTrackSpec] = (),
+    hooks: Sequence[HookOverlaySpec] = (),
+    captions: Sequence[CaptionOverlaySpec] = (),
+    caption_style: CaptionRenderStyle | None = None,
+    total_duration: float,
+    output_mov: Path,
+    fps: int = 30,
+    cancel_event: threading.Event | None = None,
+) -> Path | None:
+    """
+    Render Shapes + keyframed/styled Hook Banners + keyframed/styled Captions into a single
+    transparent RGBA `.mov` (PNG codec) with aggressive frame deduplication.
+
+    Uses full `1080x1920` when text overlays are present (razor-sharp typography) and
+    `540x960` when rendering shapes only.
+    """
+    if (not shapes and not hooks and not captions) or total_duration <= 0.05:
+        return None
+
+    has_text = bool(hooks or captions)
+    if not has_text:
+        return render_shapes_overlay_video(
+            shapes=shapes,
+            total_duration=total_duration,
+            output_mov=output_mov,
+            fps=fps,
+            cancel_event=cancel_event,
+        )
+
+    hw = detect_hardware()
+    if not hw.ffmpeg_path:
+        raise RuntimeError("FFmpeg not found for overlay rendering.")
+
+    width, height = OUTPUT_WIDTH, OUTPUT_HEIGHT
+    output_mov = output_mov.resolve()
+    output_mov.parent.mkdir(parents=True, exist_ok=True)
+    n_frames = max(1, int(math.ceil(float(total_duration) * fps)))
+    cstyle = caption_style or CaptionRenderStyle()
+
+    cmd = [
+        hw.ffmpeg_path,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "png",
+        "-pix_fmt",
+        "rgba",
+        str(output_mov),
+    ]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    assert proc.stdin is not None
+
+    empty_bytes = bytes(width * height * 4)
+    last_sig: tuple | None = None
+    last_bytes: bytes = empty_bytes
+    shape_border_scale = width / 360.0
+
+    try:
+        for frame_idx in range(n_frames):
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                raise RuntimeError("Overlay render cancelled.")
+
+            t = frame_idx / float(fps)
+
+            # 1. Active shapes signature
+            shape_draws: list[tuple] = []
+            for sp in shapes:
+                geom = interpolate_shape_at_time(sp, t)
+                if geom is None:
+                    continue
+                cx, cy, sw, sh = geom
+                px_w = max(2, int(round(sw * width)))
+                px_h = max(2, int(round(sh * height)))
+                x0 = int(round(cx * width - px_w * 0.5))
+                y0 = int(round(cy * height - px_h * 0.5))
+                bw = max(0, int(round(sp.border_width * shape_border_scale)))
+                shape_draws.append(
+                    (
+                        sp.shape,
+                        x0,
+                        y0,
+                        x0 + px_w,
+                        y0 + px_h,
+                        sp.color,
+                        round(sp.opacity, 3),
+                        sp.border_color,
+                        bw,
+                        round(sp.corner_radius, 3),
+                    )
+                )
+
+            # 2. Active hook banners signature
+            hook_draws: list[tuple] = []
+            for hk in hooks:
+                if not hk.text.strip():
+                    continue
+                pos = interpolate_overlay_at_time(
+                    start_seconds=hk.start_seconds,
+                    end_seconds=hk.end_seconds,
+                    default_x=hk.x,
+                    default_y=hk.y,
+                    default_scale=hk.scale,
+                    keyframes=hk.keyframes,
+                    t=t,
+                )
+                if pos is None:
+                    continue
+                hx, hy, hsc = pos
+                hook_draws.append(
+                    (
+                        hk.text.strip(),
+                        hk.style,
+                        int(round(hx * width)),
+                        int(round(hy * height)),
+                        round(max(0.5, min(2.0, hsc)), 3),
+                    )
+                )
+
+            # 3. Active captions signature
+            cap_draws: list[tuple] = []
+            for cp in captions:
+                if not cp.text.strip():
+                    continue
+                pos = interpolate_overlay_at_time(
+                    start_seconds=cp.start_seconds,
+                    end_seconds=cp.end_seconds,
+                    default_x=cp.x,
+                    default_y=cp.y,
+                    default_scale=cp.scale,
+                    keyframes=cp.keyframes,
+                    t=t,
+                )
+                if pos is None:
+                    continue
+                cx, cy, csc = pos
+                # Resolve active spoken word index at timestamp t
+                active_wi = -1
+                if cp.words:
+                    for wi, w in enumerate(cp.words):
+                        if w.start - 0.02 <= t <= w.end + 0.04:
+                            active_wi = wi
+                            break
+                    if active_wi < 0:
+                        for wi, w in enumerate(cp.words):
+                            if t >= w.start - 0.02:
+                                active_wi = wi
+                    word_texts = tuple(w.word for w in cp.words)
+                else:
+                    toks = tuple(cp.text.strip().split())
+                    if toks:
+                        span_len = max(0.05, cp.end_seconds - cp.start_seconds)
+                        frac = max(0.0, min(0.999, (t - cp.start_seconds) / span_len))
+                        active_wi = min(len(toks) - 1, int(frac * len(toks)))
+                    word_texts = toks
+                if not word_texts:
+                    continue
+                cap_draws.append(
+                    (
+                        word_texts,
+                        active_wi if cstyle.active_word_highlight else -1,
+                        int(round(cx * width)),
+                        int(round(cy * height)),
+                        round(max(0.5, min(2.0, csc)), 3),
+                    )
+                )
+
+            sig = (tuple(shape_draws), tuple(hook_draws), tuple(cap_draws))
+            if not shape_draws and not hook_draws and not cap_draws:
+                frame_buf = empty_bytes
+            elif sig == last_sig:
+                frame_buf = last_bytes
+            else:
+                img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                draw = ImageDraw.Draw(img, "RGBA")
+
+                # Draw Shapes
+                for (
+                    shape_kind,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    color_hex,
+                    opacity,
+                    border_hex,
+                    bw,
+                    corner_r,
+                ) in shape_draws:
+                    fill_rgba = parse_hex_rgba(color_hex, opacity)
+                    outline_rgba = (
+                        parse_hex_rgba(border_hex, min(1.0, opacity + 0.1)) if bw > 0 else None
+                    )
+                    box = [x0, y0, x1, y1]
+                    if shape_kind == "ellipse":
+                        draw.ellipse(box, fill=fill_rgba, outline=outline_rgba, width=bw)
+                    elif shape_kind == "rounded":
+                        rad = max(2, int(round(min(x1 - x0, y1 - y0) * max(0.0, min(0.5, corner_r)))))
+                        draw.rounded_rectangle(box, radius=rad, fill=fill_rgba, outline=outline_rgba, width=bw)
+                    else:
+                        draw.rectangle(box, fill=fill_rgba, outline=outline_rgba, width=bw)
+
+                # Draw Hook Banners
+                for text_val, style_name, px_x, px_y, hsc in hook_draws:
+                    st = (style_name or "pill").strip().lower()
+                    fsize = max(28, int(round(52 * hsc)))
+                    hfont = _load_overlay_font("Arial Black", fsize, bold=True, italic=False)
+                    wrapped = textwrap.wrap(text_val, width=22, break_long_words=False)[:3]
+                    if not wrapped:
+                        continue
+                    line_h = int(round(fsize * 1.24))
+                    line_ws = [float(draw.textlength(ln, font=hfont)) for ln in wrapped]
+                    block_w = max(line_ws)
+                    block_h = line_h * len(wrapped)
+                    pad_x = int(round(36 * hsc))
+                    pad_y = int(round(20 * hsc))
+
+                    if st in ("pill", "dark", "highlight"):
+                        bg_hex = "#FFFFFF" if st == "pill" else ("#161513" if st == "dark" else "#FDE047")
+                        bg_op = 0.96 if st != "dark" else 0.90
+                        fg_hex = "#FFFFFF" if st == "dark" else "#111111"
+                        bx0 = int(round(px_x - block_w * 0.5 - pad_x))
+                        by0 = int(round(px_y - block_h * 0.5 - pad_y))
+                        bx1 = int(round(px_x + block_w * 0.5 + pad_x))
+                        by1 = int(round(px_y + block_h * 0.5 + pad_y))
+                        rad = max(14, int(round(28 * hsc)))
+                        # Subtle drop shadow behind pill
+                        draw.rounded_rectangle(
+                            [bx0, by0 + 6, bx1, by1 + 6],
+                            radius=rad,
+                            fill=(0, 0, 0, 95),
+                        )
+                        draw.rounded_rectangle(
+                            [bx0, by0, bx1, by1],
+                            radius=rad,
+                            fill=parse_hex_rgba(bg_hex, bg_op),
+                        )
+                        fg_rgba = parse_hex_rgba(fg_hex, 1.0)
+                        for li, ln in enumerate(wrapped):
+                            lx = px_x - line_ws[li] * 0.5
+                            ly = px_y - block_h * 0.5 + li * line_h
+                            draw.text((lx, ly), ln, font=hfont, fill=fg_rgba)
+                    else:
+                        # "bold" outlined white hook text
+                        fg_rgba = (255, 255, 255, 255)
+                        out_rgba = (0, 0, 0, 255)
+                        sw = max(3, int(round(6 * hsc)))
+                        for li, ln in enumerate(wrapped):
+                            lx = px_x - line_ws[li] * 0.5
+                            ly = px_y - block_h * 0.5 + li * line_h
+                            draw.text(
+                                (lx + 3, ly + 4),
+                                ln,
+                                font=hfont,
+                                fill=(0, 0, 0, 175),
+                                stroke_width=sw,
+                                stroke_fill=(0, 0, 0, 175),
+                            )
+                            draw.text(
+                                (lx, ly),
+                                ln,
+                                font=hfont,
+                                fill=fg_rgba,
+                                stroke_width=sw,
+                                stroke_fill=out_rgba,
+                            )
+
+                # Draw Captions (word-by-word karaoke highlight + full custom style + keyframes!)
+                for word_texts, active_wi, px_x, px_y, csc in cap_draws:
+                    base_sz = max(24, int(round(cstyle.font_size * csc)))
+                    pop_sz = max(base_sz + 2, int(round(base_sz * 1.08)))
+                    base_font = _load_overlay_font(cstyle.font_name, base_sz, cstyle.bold, cstyle.italic)
+                    pop_font = _load_overlay_font(cstyle.font_name, pop_sz, cstyle.bold, cstyle.italic)
+                    l_space = max(0.0, float(cstyle.letter_spacing) * csc * 1.8)
+                    word_gap = max(14.0, base_sz * 0.28)
+                    max_line_w = width * 0.86
+
+                    cased_words = [_apply_text_case(w, cstyle.text_case) for w in word_texts]
+                    # Wrap into balanced lines respecting max_line_w
+                    lines: list[list[tuple[int, str, float, bool]]] = []
+                    cur_line: list[tuple[int, str, float, bool]] = []
+                    cur_w = 0.0
+                    for wi, cw in enumerate(cased_words):
+                        is_act = wi == active_wi
+                        f_use = pop_font if is_act else base_font
+                        w_len = _measure_spaced_word(draw, cw, f_use, l_space)
+                        next_w = cur_w + (word_gap if cur_line else 0.0) + w_len
+                        if cur_line and next_w > max_line_w:
+                            lines.append(cur_line)
+                            cur_line = [(wi, cw, w_len, is_act)]
+                            cur_w = w_len
+                        else:
+                            cur_line.append((wi, cw, w_len, is_act))
+                            cur_w = next_w
+                    if cur_line:
+                        lines.append(cur_line)
+
+                    line_h = int(round(base_sz * 1.26))
+                    line_widths = [
+                        sum(item[2] for item in ln) + word_gap * max(0, len(ln) - 1)
+                        for ln in lines
+                    ]
+                    total_w = max(line_widths) if line_widths else 0.0
+                    total_h = line_h * len(lines)
+
+                    # Optional rounded pill / box backdrop
+                    if cstyle.box_enabled and cstyle.box_opacity > 0.01:
+                        pad_x = int(round(30 * csc))
+                        pad_y = int(round(16 * csc))
+                        bx0 = int(round(px_x - total_w * 0.5 - pad_x))
+                        by0 = int(round(px_y - total_h * 0.5 - pad_y))
+                        bx1 = int(round(px_x + total_w * 0.5 + pad_x))
+                        by1 = int(round(px_y + total_h * 0.5 + pad_y))
+                        rad = max(0, int(round(cstyle.box_radius * csc)))
+                        draw.rounded_rectangle(
+                            [bx0, by0, bx1, by1],
+                            radius=rad,
+                            fill=parse_hex_rgba(cstyle.box_color_hex, cstyle.box_opacity),
+                        )
+
+                    prim_rgba = parse_hex_rgba(cstyle.primary_color_hex, 1.0)
+                    high_rgba = parse_hex_rgba(cstyle.highlight_color_hex, 1.0)
+                    out_rgba = parse_hex_rgba(cstyle.outline_color_hex, 1.0)
+                    sh_rgba = parse_hex_rgba(cstyle.shadow_color_hex, 0.85)
+                    sw = max(0, int(round(cstyle.outline_width * csc)))
+                    sh_d = max(0, int(round(cstyle.shadow_depth * csc * 1.5)))
+
+                    start_y = px_y - total_h * 0.5
+                    for li, ln in enumerate(lines):
+                        cursor_x = px_x - line_widths[li] * 0.5
+                        line_y = start_y + li * line_h
+                        for _wi, cw, w_len, is_act in ln:
+                            f_use = pop_font if is_act else base_font
+                            y_adj = line_y - (pop_sz - base_sz) * 0.5 if is_act else line_y
+                            _draw_spaced_word(
+                                draw=draw,
+                                x=cursor_x,
+                                y=y_adj,
+                                text=cw,
+                                font=f_use,
+                                fill=high_rgba if is_act else prim_rgba,
+                                stroke_width=sw,
+                                stroke_fill=out_rgba if sw > 0 else None,
+                                shadow_depth=sh_d,
+                                shadow_fill=sh_rgba if sh_d > 0 else None,
+                                letter_spacing=l_space,
+                            )
+                            cursor_x += w_len + word_gap
+
+                frame_buf = img.tobytes()
+                last_sig = sig
+                last_bytes = frame_buf
+
+            proc.stdin.write(frame_buf)
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    stderr_bytes = proc.stderr.read() if proc.stderr else b""
+    proc.wait(timeout=60)
+    if proc.returncode != 0:
+        err = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg overlay encoding failed: {err[:300]}")
 
     return output_mov

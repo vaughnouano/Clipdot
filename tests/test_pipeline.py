@@ -3011,6 +3011,626 @@ def test_fastapi_manual_studio_instant_short_video_import_and_export(
     )
 
 
+def test_fastapi_transcribe_added_segment_and_sticky_caption_segment_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Added clips (Full Video / Upload / Library) transcribe identically to generated clips and persist segment_id."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    import server
+
+    hw = config.detect_hardware()
+    if not hw.ffmpeg_available:
+        pytest.skip("FFmpeg not installed")
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "added_caps_demo_777"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    att_dir = ws_dir / "attachments"
+    att_dir.mkdir(parents=True)
+    fake_temp.mkdir(parents=True)
+
+    sample_mp4 = ws_dir / "raw_clip.mp4"
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4.0:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(sample_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    att_mp4 = att_dir / "added_broll.mp4"
+    att_mp4.write_bytes(sample_mp4.read_bytes())
+    out_mp4 = slug_dir / "01_main_clip.mp4"
+    out_mp4.write_bytes(sample_mp4.read_bytes())
+    (ws_dir / "words.json").write_text(
+        json.dumps([{"word": "Main", "start": 0.2, "end": 0.8, "probability": 0.99}]),
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "video_title": "Added Caps Demo",
+        "video_url": "https://www.youtube.com/watch?v=caps777",
+        "video_duration": 30.0,
+        "caption_preset": "Clean Bold White",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Main Clip",
+                "start_seconds": 0.0,
+                "end_seconds": 4.0,
+                "virality_score": 9,
+                "reason": "Testing added clip auto-captions.",
+                "file_path": str(out_mp4),
+                "word_count": 1,
+                "encoder_used": "libx264",
+                "whisper_device_used": "cpu",
+                "layout_mode": "fill",
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_transcribe(
+        clip_path: Path,
+        model_size: str = "base",
+        cancel_event=None,
+        start_seconds: float | None = None,
+        duration_seconds: float | None = None,
+    ):
+        captured_calls.append(
+            {
+                "path": clip_path.name,
+                "start": start_seconds,
+                "dur": duration_seconds,
+            }
+        )
+        return (
+            [
+                transcriber.WordTimestamp("Added", 0.15, 0.55, 0.98),
+                transcriber.WordTimestamp("Clip", 0.6, 1.05, 0.99),
+            ],
+            "cpu",
+        )
+
+    monkeypatch.setattr(server, "transcribe_clip_words", _fake_transcribe)
+
+    client = TestClient(server.app)
+
+    # 1. Transcribe trimmed slice [1.0, 3.0] of an added attachment clip
+    tr_resp = client.post(
+        "/api/clips/added_caps_demo_777/1/transcribe-segment",
+        json={
+            "segment_id": "att_1",
+            "segment_kind": "attachment",
+            "segment_source_filename": "added_broll.mp4",
+            "trim_start": 1.0,
+            "trim_end": 3.0,
+        },
+    )
+    assert tr_resp.status_code == 200, tr_resp.text
+    tbody = tr_resp.json()
+    assert tbody["segment_id"] == "att_1"
+    assert [w["word"] for w in tbody["words"]] == ["Added", "Clip"]
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["path"] == "added_broll.mp4"
+    assert captured_calls[0]["start"] == 1.0
+    assert captured_calls[0]["dur"] == 2.0
+
+    # 2. Library clip reuses cached words.json in 0ms without invoking Whisper!
+    lib_resp = client.post(
+        "/api/clips/added_caps_demo_777/1/transcribe-segment",
+        json={
+            "segment_id": "lib_1",
+            "segment_kind": "library_clip",
+            "segment_source_video_slug": "added_caps_demo_777",
+            "segment_source_clip_index": 1,
+            "trim_start": 0.0,
+            "trim_end": 4.0,
+        },
+    )
+    assert lib_resp.status_code == 200, lib_resp.text
+    assert lib_resp.json()["device"] == "cached"
+    assert [w["word"] for w in lib_resp.json()["words"]] == ["Main"]
+    assert len(captured_calls) == 1  # Whisper was NOT called!
+
+    # 3. Save sticky captions carrying `segment_id` -> persists cleanly on reload
+    save_resp = client.patch(
+        "/api/clips/added_caps_demo_777/1",
+        json={
+            "clip_title": "Main Clip",
+            "reason": "Testing added clip auto-captions.",
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "layout_mode": "fill",
+            "caption_items": [
+                {
+                    "id": "cap_att_1",
+                    "text": "Added Clip",
+                    "start_seconds": 0.15,
+                    "end_seconds": 1.05,
+                    "segment_id": "att_1",
+                }
+            ],
+        },
+    )
+    assert save_resp.status_code == 200, save_resp.text
+    saved_caps = save_resp.json()["clip"]["caption_items"]
+    assert saved_caps[0]["segment_id"] == "att_1"
+
+
+def test_transcriber_defaults_to_english_and_filters_nonspeech_hallucinations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whisper defaults to English ('en') and drops high no_speech_prob / low-logprob gibberish."""
+    from types import SimpleNamespace
+    import numpy as np
+
+    captured: dict[str, object] = {}
+
+    class _FakeWhisperModel:
+        def transcribe(self, audio_array, **kwargs):
+            captured.update(kwargs)
+            fake_segments = [
+                # Hallucinated Lithuanian gibberish on engine noise -> must be filtered out!
+                SimpleNamespace(
+                    text="Sūrtynius, nūlis",
+                    start=0.0,
+                    end=1.4,
+                    no_speech_prob=0.82,
+                    avg_logprob=-1.5,
+                    words=[SimpleNamespace(word="Sūrtynius,", start=0.1, end=0.7, probability=0.2)],
+                ),
+                # Real clear English speech -> kept!
+                SimpleNamespace(
+                    text="Hello world",
+                    start=1.6,
+                    end=2.6,
+                    no_speech_prob=0.05,
+                    avg_logprob=-0.22,
+                    words=[
+                        SimpleNamespace(word="Hello", start=1.6, end=2.0, probability=0.97),
+                        SimpleNamespace(word="world", start=2.1, end=2.6, probability=0.98),
+                    ],
+                ),
+            ]
+            return iter(fake_segments), SimpleNamespace(language=kwargs.get("language") or "en")
+
+    monkeypatch.setattr(transcriber, "_get_whisper_model", lambda **_kw: _FakeWhisperModel())
+
+    words = transcriber._run_word_transcription(
+        audio_array=np.zeros(16000, dtype=np.float32),
+        model_size="base",
+        device="cpu",
+        compute_type="int8",
+    )
+    assert captured["language"] == "en"
+    assert captured["vad_filter"] is True
+    assert captured["condition_on_previous_text"] is False
+    assert [w.word for w in words] == ["Hello", "world"]
+
+    # Explicit "auto" maps cleanly to language=None
+    transcriber._run_word_transcription(
+        audio_array=np.zeros(16000, dtype=np.float32),
+        model_size="base",
+        device="cpu",
+        compute_type="int8",
+        language="auto",
+    )
+    assert captured["language"] is None
+
+
+def test_dead_air_gap_before_and_audio_beats_persistence_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dragging a clip forward creates black dead air (`gap_before`) and audio beat points
+    persist instantly (zero re-render) and bake cleanly into the exported 1080x1920 MP4."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "dead_air_beats_101"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_dead_air.mp4"
+    music_wav = tmp_path / "beat_track.wav"
+
+    # Generate a 2.0s test clip and a 4.0s test audio file
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=4",
+            str(music_wav),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    manifest = {
+        "video_title": "Dead Air & Beats Demo",
+        "video_url": "local://demo",
+        "video_duration": 2.0,
+        "caption_preset": "TikTok Classic (Yellow Highlight)",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Dead Air Intro",
+                "start_seconds": 0.0,
+                "end_seconds": 2.0,
+                "virality_score": 9,
+                "reason": "Test beat alignment",
+                "file_path": str(out_mp4),
+                "layout_mode": "fill",
+                "crop_zoom": 1.0,
+                "hook_enabled": False,
+                "caption_enabled": False,
+                "render_dirty": False,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    client = TestClient(server.app)
+
+    # 1. Upload external music track
+    with music_wav.open("rb") as fh:
+        up_resp = client.post(
+            "/api/clips/dead_air_beats_101/1/audio",
+            files={"file": ("beat_track.wav", fh, "audio/wav")},
+        )
+    assert up_resp.status_code == 200, up_resp.text
+    audio_obj = up_resp.json()["audio"]
+
+    # 2. Save clip pushed forward by 1.2s of pure black dead air + 3 beat points (instant 0s save!)
+    patch_resp = client.patch(
+        "/api/clips/dead_air_beats_101/1",
+        json={
+            "clip_title": "Dead Air Intro",
+            "reason": "Aligned to beat 1.2s",
+            "start_seconds": 0.0,
+            "end_seconds": 2.0,
+            "layout_mode": "fill",
+            "crop_zoom": 1.0,
+            "hook_enabled": False,
+            "caption_enabled": False,
+            "timeline_segments": [
+                {
+                    "id": "main",
+                    "kind": "main",
+                    "label": "Dead Air Intro",
+                    "duration": 2.0,
+                    "trim_start": 0.0,
+                    "trim_end": 2.0,
+                    "fit_mode": "cover",
+                    "muted": False,
+                    "volume": 1.0,
+                    "crop_zoom": 1.0,
+                    "crop_x": 0.0,
+                    "crop_y": 0.0,
+                    "gap_before": 1.2,
+                    "transition_type": "none",
+                    "transition_duration": 0.4,
+                }
+            ],
+            "audio_items": [
+                {
+                    "id": audio_obj["id"],
+                    "label": "Beat Track",
+                    "source_filename": audio_obj["source_filename"],
+                    "duration": audio_obj["duration"],
+                    "start_seconds": 0.0,
+                    "end_seconds": 3.2,
+                    "trim_start": 0.0,
+                    "volume": 0.6,
+                    "fade_in": 0.0,
+                    "fade_out": 0.0,
+                    "muted": False,
+                    "beats": [0.4, 1.2, 2.0],
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    pbody = patch_resp.json()
+    assert pbody["instant_saved"] is True
+    assert pbody["rerendered"] is False
+    assert abs(pbody["clip"]["timeline_segments"][0]["gap_before"] - 1.2) < 0.01
+    assert abs(pbody["clip"]["total_timeline_duration"] - 3.2) < 0.05
+    assert pbody["clip"]["audio_items"][0]["beats"] == [0.4, 1.2, 2.0]
+
+    # 3. Export MP4 bakes 1.2s pure black screen + 2.0s video = ~3.2s 1080x1920 MP4!
+    exp_resp = client.post("/api/clips/dead_air_beats_101/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    baked_info = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert baked_info.width == 1080 and baked_info.height == 1920
+    assert 2.9 <= baked_info.duration <= 3.5
+
+
+def test_head_detector_and_hybrid_head_tracker_follows_moving_face() -> None:
+    """Verify pure-NumPy YCbCr+edge head detection and hybrid head tracking with anchor offset."""
+    import numpy as np
+    from src import tracker
+
+    h, w = 240, 135
+    n_frames = 10
+    rgb_frames = np.full((n_frames, h, w, 3), 24, dtype=np.uint8)
+
+    yy, xx = np.ogrid[:h, :w]
+    for i in range(n_frames):
+        cx = 36 + i * 6  # head moves rightward from x=36 to x=90
+        cy = 68 + i * 2  # head moves slightly downward
+        rx, ry = 18, 22
+        head_mask = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0
+        # Warm skin tone inside oval face
+        rgb_frames[i, head_mask] = (218, 168, 134)
+        # Add eyes + mouth contrast features inside the face
+        rgb_frames[i, cy - 5 : cy - 1, cx - 8 : cx - 3] = (30, 26, 24)
+        rgb_frames[i, cy - 5 : cy - 1, cx + 3 : cx + 8] = (30, 26, 24)
+        rgb_frames[i, cy + 7 : cy + 10, cx - 6 : cx + 6] = (90, 48, 44)
+
+    det_cx, det_cy, det_w, det_h = tracker.detect_head_in_frame(rgb_frames[0])
+    assert abs(det_cx - 36 / w) < 0.12
+    assert abs(det_cy - 68 / h) < 0.12
+    assert det_w > 0.15 and det_h > 0.10
+
+    feats = tracker.build_head_tracking_features(rgb_frames)
+    ts = [i * 0.2 for i in range(n_frames)]
+    kfs, conf = tracker.track_region_in_frames(
+        frames=feats,
+        timestamps=ts,
+        anchor_index=0,
+        init_x=det_cx,
+        init_y=det_cy,
+        init_w=det_w,
+        init_h=det_h,
+    )
+    assert len(kfs) >= 2
+    assert conf >= 0.70
+    assert kfs[-1].x > kfs[0].x + 0.25
+
+    above_kfs = tracker._apply_anchor_offset_to_keyframes(
+        kfs,
+        anchor="above",
+        head_box=(det_cx, det_cy, det_w, det_h),
+        elem_x=det_cx,
+        elem_y=det_cy,
+    )
+    assert above_kfs[0].y < kfs[0].y - 0.05
+
+
+def test_bg_color_blur_custom_caption_style_and_keyframed_overlay_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify instant save & 1080x1920 export with custom solid background color, adjustable blur,
+    rich custom caption style, and keyframed Hook + Caption overlays."""
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+
+    import server
+
+    hw = config.detect_hardware()
+    assert hw.ffmpeg_path is not None
+
+    fake_out = tmp_path / "output"
+    fake_temp = tmp_path / "temp"
+    slug_dir = fake_out / "rich_studio_202"
+    ws_dir = slug_dir / ".workspace" / "clip_01"
+    ws_dir.mkdir(parents=True)
+
+    raw_clip = ws_dir / "raw_clip.mp4"
+    out_mp4 = slug_dir / "01_styled.mp4"
+
+    subprocess.run(
+        [
+            hw.ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_clip),
+        ],
+        check=True,
+    )
+    out_mp4.write_bytes(raw_clip.read_bytes())
+
+    manifest = {
+        "video_title": "Styled Studio Demo",
+        "video_url": "local://styled",
+        "video_duration": 2.0,
+        "caption_preset": "Hormozi Box (Amber Pill)",
+        "whisper_model": "base",
+        "clips": [
+            {
+                "index": 1,
+                "clip_title": "Styled Clip",
+                "start_seconds": 0.0,
+                "end_seconds": 2.0,
+                "virality_score": 9,
+                "reason": "Test rich styling",
+                "file_path": str(out_mp4),
+                "layout_mode": "wide",
+                "crop_zoom": 0.45,
+                "hook_enabled": True,
+                "caption_enabled": True,
+                "render_dirty": False,
+            }
+        ],
+    }
+    (slug_dir / "clips_metadata.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(server, "OUTPUT_DIR", fake_out)
+    monkeypatch.setattr(server, "TEMP_DIR", fake_temp)
+
+    client = TestClient(server.app)
+
+    patch_resp = client.patch(
+        "/api/clips/rich_studio_202/1",
+        json={
+            "clip_title": "Styled Clip",
+            "reason": "Custom bg + styled keyframed captions",
+            "start_seconds": 0.0,
+            "end_seconds": 2.0,
+            "layout_mode": "wide",
+            "crop_zoom": 0.45,
+            "bg_mode": "color",
+            "bg_color": "#1E1B4B",
+            "bg_blur": 12.0,
+            "hook_enabled": True,
+            "hook_text": "Watch This",
+            "caption_enabled": True,
+            "caption_preset": "Hormozi Box (Amber Pill)",
+            "caption_style": {
+                "font_name": "Impact",
+                "primary_color_hex": "#FFFFFF",
+                "highlight_color_hex": "#FF2E93",
+                "box_enabled": True,
+                "box_color_hex": "#111111",
+                "box_opacity": 0.85,
+                "box_radius": 24,
+                "letter_spacing": 2.0,
+            },
+            "hook_items": [
+                {
+                    "id": "hk_1",
+                    "text": "Watch This",
+                    "start_seconds": 0.0,
+                    "end_seconds": 1.8,
+                    "style": "pill",
+                    "x": 0.5,
+                    "y": 0.16,
+                    "scale": 1.05,
+                    "keyframes": [
+                        {"t": 0.0, "x": 0.35, "y": 0.16, "scale": 1.0},
+                        {"t": 1.5, "x": 0.65, "y": 0.20, "scale": 1.1},
+                    ],
+                }
+            ],
+            "caption_items": [
+                {
+                    "id": "cp_1",
+                    "text": "FOLLOW MY HEAD",
+                    "start_seconds": 0.1,
+                    "end_seconds": 1.9,
+                    "x": 0.5,
+                    "y": 0.72,
+                    "scale": 1.0,
+                    "keyframes": [
+                        {"t": 0.1, "x": 0.40, "y": 0.70, "scale": 1.0},
+                        {"t": 1.8, "x": 0.62, "y": 0.66, "scale": 1.05},
+                    ],
+                }
+            ],
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    saved = patch_resp.json()
+    assert saved["instant_saved"] is True
+    assert saved["clip"]["bg_mode"] == "color"
+    assert saved["clip"]["bg_color"] == "#1E1B4B"
+    assert saved["clip"]["caption_style"]["highlight_color_hex"] == "#FF2E93"
+    assert len(saved["clip"]["caption_items"][0]["keyframes"]) == 2
+
+    # Export renders solid indigo background + unified 1080x1920 RGBA keyframed Hook & Caption overlay!
+    exp_resp = client.post("/api/clips/rich_studio_202/1/export")
+    assert exp_resp.status_code == 200, exp_resp.text
+    assert exp_resp.json()["baked"] is True
+    out_info = renderer.probe_video(Path(exp_resp.json()["clip"]["file_path"]))
+    assert out_info.width == 1080 and out_info.height == 1920
+    assert 1.7 <= out_info.duration <= 2.3
+
+
+
+
+
+
 
 
 

@@ -17,11 +17,14 @@ import {
   Layers,
   Loader2,
   Music,
+  Palette,
   Pause,
   Play,
   Plus,
+  Redo2,
   RotateCcw,
   Save,
+  ScanFace,
   Scissors,
   Shapes,
   SkipBack,
@@ -29,6 +32,7 @@ import {
   Square,
   Trash2,
   Type,
+  Undo2,
   Upload,
   Volume2,
   VolumeX,
@@ -37,6 +41,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { AudioWaveformCanvas } from "@/components/AudioWaveformCanvas";
 import { FACE_CORNER_COORDS, type FaceCornerPreset } from "@/components/Sidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -52,33 +57,54 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import {
+  detectBeatPoints,
+  loadAudioWaveform,
+  type AudioWaveformData,
+} from "@/lib/audioWaveform";
+import {
+  applyCaptionTextCase,
   buildAutoCaptionItemsFromWords,
+  buildCaptionItemsFromSegmentWords,
+  buildCaptionTextShadowCss,
+  captionFontFamilyCss,
   computeTimelineSpans,
   findActiveCaptionItem,
   findActiveHookItems,
   findActiveShapes,
   getHookBannerStyle,
+  getTimelineBeatPoints,
   getWidePreviewStyle,
+  hexToRgbaCss,
   HOOK_STYLE_OPTIONS,
+  interpolateOverlayAtTime,
   interpolateShapeAtTime,
+  realignCaptionsForSegmentChange,
   remapCaptionItemWords,
   resolveCaptionPreset,
+  resolveEffectiveCaptionStyle,
+  upsertOverlayKeyframe,
   upsertShapeKeyframe,
   type ComputedTimelineSpan,
 } from "@/lib/overlays";
 import type {
   AudioTrackItem,
+  BgMode,
   CaptionPresetInfo,
+  CaptionStyleOverride,
   CaptionTrackItem,
   ClipJobGroup,
   HookStyle,
   HookTrackItem,
   LayoutMode,
+  OverlayKeyframe,
   RenderedClip,
   ShapeKeyframe,
   ShapeKind,
   ShapeTrackItem,
+  TextCase,
   TimelineSegment,
+  TrackAnchorOffset,
+  TrackMode,
   TransitionType,
   WordCue,
 } from "@/types";
@@ -92,6 +118,38 @@ const SHAPE_COLOR_SWATCHES = [
   "#3B82F6",
   "#8B5CF6",
   "#EC4899",
+];
+
+const BG_COLOR_SWATCHES = [
+  "#000000",
+  "#181715",
+  "#FFFFFF",
+  "#F5F2E9",
+  "#0F172A",
+  "#1E1B4B",
+  "#14532D",
+  "#7F1D1D",
+];
+
+const CAPTION_COLOR_SWATCHES = [
+  "#FFFFFF",
+  "#FFFF00",
+  "#00F0FF",
+  "#39FF14",
+  "#FBBF24",
+  "#FF2E93",
+  "#EF4444",
+  "#181715",
+];
+
+const CAPTION_FONT_OPTIONS = [
+  "Arial Black",
+  "Impact",
+  "Montserrat ExtraBold",
+  "Arial",
+  "Georgia",
+  "Trebuchet MS",
+  "Consolas",
 ];
 
 const TRANSITION_OPTIONS: { id: TransitionType; label: string; desc: string }[] = [
@@ -114,6 +172,9 @@ export interface ClipEditPayload {
   crop_zoom: number;
   crop_x: number;
   crop_y: number;
+  bg_mode?: BgMode;
+  bg_color?: string;
+  bg_blur?: number;
   split_ratio: number;
   face_x: number;
   face_y: number;
@@ -130,6 +191,8 @@ export interface ClipEditPayload {
   caption_preset: string;
   caption_position_y: number;
   caption_scale: number;
+  caption_style?: CaptionStyleOverride | null;
+  clear_caption_style?: boolean;
   timeline_segments: {
     id: string;
     kind: "main" | "attachment" | "library_clip" | "source_range";
@@ -146,6 +209,7 @@ export interface ClipEditPayload {
     crop_zoom: number;
     crop_x: number;
     crop_y: number;
+    gap_before: number;
     transition_type: TransitionType;
     transition_duration: number;
   }[];
@@ -168,6 +232,9 @@ export interface ThumbnailGeneratePayload {
   crop_zoom: number;
   crop_x: number;
   crop_y: number;
+  bg_mode?: BgMode;
+  bg_color?: string;
+  bg_blur?: number;
   split_ratio: number;
   face_x: number;
   face_y: number;
@@ -215,8 +282,17 @@ function serializeHookItemsForCompare(items: HookTrackItem[]) {
     start_seconds: Number(h.start_seconds.toFixed(2)),
     end_seconds: Number(h.end_seconds.toFixed(2)),
     style: h.style,
+    x: Number((h.x ?? 0.5).toFixed(3)),
     y: Number(h.y.toFixed(3)),
     scale: Number(h.scale.toFixed(3)),
+    keyframes: [...(h.keyframes || [])]
+      .sort((a, b) => a.t - b.t)
+      .map((k) => ({
+        t: Number(k.t.toFixed(3)),
+        x: Number(k.x.toFixed(4)),
+        y: Number(k.y.toFixed(4)),
+        scale: Number(k.scale.toFixed(3)),
+      })),
   }));
 }
 
@@ -231,9 +307,60 @@ function serializeCaptionItemsForCompare(items: CaptionTrackItem[]) {
       start: Number(w.start.toFixed(3)),
       end: Number(w.end.toFixed(3)),
     })),
+    x: c.x != null ? Number(c.x.toFixed(3)) : null,
     y: c.y != null ? Number(c.y.toFixed(3)) : null,
     scale: c.scale != null ? Number(c.scale.toFixed(3)) : null,
+    segment_id: c.segment_id ?? null,
+    keyframes: [...(c.keyframes || [])]
+      .sort((a, b) => a.t - b.t)
+      .map((k) => ({
+        t: Number(k.t.toFixed(3)),
+        x: Number(k.x.toFixed(4)),
+        y: Number(k.y.toFixed(4)),
+        scale: Number(k.scale.toFixed(3)),
+      })),
   }));
+}
+
+interface StudioHistorySnapshot {
+  title: string;
+  reason: string;
+  startSec: number;
+  endSec: number;
+  layoutMode: LayoutMode;
+  cropZoom: number;
+  cropX: number;
+  cropY: number;
+  bgMode: BgMode;
+  bgColor: string;
+  bgBlur: number;
+  splitRatio: number;
+  faceX: number;
+  faceY: number;
+  faceZoom: number;
+  gameX: number;
+  gameY: number;
+  gameZoom: number;
+  hookEnabled: boolean;
+  hookText: string;
+  hookStyle: HookStyle;
+  hookY: number;
+  hookScale: number;
+  captionEnabled: boolean;
+  captionPreset: string;
+  captionY: number;
+  captionScale: number;
+  captionStyleOverride: CaptionStyleOverride;
+  segments: TimelineSegment[];
+  hookItems: HookTrackItem[];
+  captionItems: CaptionTrackItem[];
+  captionsCustomized: boolean;
+  audioItems: AudioTrackItem[];
+  shapeItems: ShapeTrackItem[];
+}
+
+function cloneStudioSnapshot(s: StudioHistorySnapshot): StudioHistorySnapshot {
+  return JSON.parse(JSON.stringify(s)) as StudioHistorySnapshot;
 }
 
 function serializeAudioItemsForCompare(items: AudioTrackItem[]) {
@@ -249,6 +376,10 @@ function serializeAudioItemsForCompare(items: AudioTrackItem[]) {
     fade_in: Number(a.fade_in.toFixed(2)),
     fade_out: Number(a.fade_out.toFixed(2)),
     muted: Boolean(a.muted),
+    beats: [...(a.beats || [])]
+      .filter((b) => Number.isFinite(b) && b >= 0)
+      .sort((x, y) => x - y)
+      .map((b) => Number(b.toFixed(3))),
   }));
 }
 
@@ -297,6 +428,7 @@ function serializeSegmentsForCompare(segs: TimelineSegment[]) {
     crop_zoom: Number((s.crop_zoom ?? (s.fit_mode === "contain" ? 0.32 : 1.0)).toFixed(3)),
     crop_x: Number((s.crop_x ?? 0).toFixed(3)),
     crop_y: Number((s.crop_y ?? 0).toFixed(3)),
+    gap_before: Number(Math.max(0, s.gap_before ?? 0).toFixed(2)),
     transition_type: (s.transition_type || "none") as TransitionType,
     transition_duration: Number((s.transition_duration ?? 0.4).toFixed(2)),
   }));
@@ -333,11 +465,14 @@ export function ClipEditorDialog({
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(30);
 
-  // Framing & Split-screen
+  // Framing, Canvas Background & Split-screen
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("fill");
   const [cropZoom, setCropZoom] = useState(1.0);
   const [cropX, setCropX] = useState(0.0);
   const [cropY, setCropY] = useState(0.0);
+  const [bgMode, setBgMode] = useState<BgMode>("blur");
+  const [bgColor, setBgColor] = useState<string>("#000000");
+  const [bgBlur, setBgBlur] = useState<number>(20);
   const [splitRatio, setSplitRatio] = useState(0.36);
   const [faceX, setFaceX] = useState(0.78);
   const [faceY, setFaceY] = useState(-0.75);
@@ -356,6 +491,22 @@ export function ClipEditorDialog({
   const [captionPreset, setCaptionPreset] = useState("TikTok Classic (Yellow Highlight)");
   const [captionY, setCaptionY] = useState(0.78);
   const [captionScale, setCaptionScale] = useState(1.0);
+  const [captionStyleOverride, setCaptionStyleOverride] = useState<CaptionStyleOverride>({});
+  const [initialCaptionStyleJson, setInitialCaptionStyleJson] = useState("{}");
+  const [headTrackAnchor, setHeadTrackAnchor] = useState<TrackAnchorOffset>("above");
+  const [trackingOverlayKey, setTrackingOverlayKey] = useState<string | null>(null);
+  const [overlayTrackStatusMsg, setOverlayTrackStatusMsg] = useState<string | null>(null);
+
+  // Full Studio Undo / Redo / Revert History Engine
+  const historyStackRef = useRef<StudioHistorySnapshot[]>([]);
+  const historyIndexRef = useRef<number>(-1);
+  const historyLastJsonRef = useRef<string>("");
+  const suppressHistoryRef = useRef<boolean>(false);
+  const [historyMeta, setHistoryMeta] = useState<{
+    canUndo: boolean;
+    canRedo: boolean;
+    canRevert: boolean;
+  }>({ canUndo: false, canRedo: false, canRevert: false });
 
   // Thumbnail Studio
   const [thumbTime, setThumbTime] = useState(1.2);
@@ -392,12 +543,22 @@ export function ClipEditorDialog({
   const [bottomPaneHeight, setBottomPaneHeight] = useState<number>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
-      return Math.max(176, Math.min(520, Number(saved.bottom) || 256));
+      return Math.max(176, Math.min(540, Number(saved.bottom) || 276));
     } catch {
-      return 256;
+      return 276;
     }
   });
-  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | "bottom" | null>(null);
+  const [musicTrackHeight, setMusicTrackHeight] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("clipdot_studio_layout_v1") || "{}");
+      return Math.max(36, Math.min(144, Number(saved.musicH) || 56));
+    } catch {
+      return 56;
+    }
+  });
+  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | "bottom" | "music" | null>(null);
+  const [waveformsByUrl, setWaveformsByUrl] = useState<Record<string, AudioWaveformData>>({});
+  const [detectingBeatsId, setDetectingBeatsId] = useState<string | null>(null);
 
   // CapCut Multi-Segment Timeline State
   const [segments, setSegments] = useState<TimelineSegment[]>([]);
@@ -415,6 +576,9 @@ export function ClipEditorDialog({
   const [captionsCustomized, setCaptionsCustomized] = useState(false);
   const [initialCaptionItemsJson, setInitialCaptionItemsJson] = useState("null");
   const [selectedCaptionId, setSelectedCaptionId] = useState<string | null>(null);
+  const [transcribingSegId, setTranscribingSegId] = useState<string | null>(null);
+  const [captionStatusMsg, setCaptionStatusMsg] = useState<string | null>(null);
+  const [captionLanguage, setCaptionLanguage] = useState<string>("en");
 
   // External Music / Audio Tracks (instant zero-render save + live synced preview + FFmpeg amix on export)
   const [audioItems, setAudioItems] = useState<AudioTrackItem[]>([]);
@@ -462,18 +626,47 @@ export function ClipEditorDialog({
   const timelineCanvasRef = useRef<HTMLDivElement | null>(null);
   const desiredLocalSeekRef = useRef<number | null>(null);
   const hydratedClipKeyRef = useRef<string | null>(null);
+  const segmentsRef = useRef<TimelineSegment[]>(segments);
+  segmentsRef.current = segments;
+  const displayedCaptionsRef = useRef<CaptionTrackItem[]>([]);
+  const playheadRef = useRef<number>(playhead);
+  playheadRef.current = playhead;
 
   // Persist resizable studio panel dimensions cleanly across sessions
   useEffect(() => {
     try {
       localStorage.setItem(
         "clipdot_studio_layout_v1",
-        JSON.stringify({ left: leftPaneWidth, right: rightPaneWidth, bottom: bottomPaneHeight })
+        JSON.stringify({
+          left: leftPaneWidth,
+          right: rightPaneWidth,
+          bottom: bottomPaneHeight,
+          musicH: musicTrackHeight,
+        })
       );
     } catch {
       // ignore storage quota errors
     }
-  }, [leftPaneWidth, rightPaneWidth, bottomPaneHeight]);
+  }, [leftPaneWidth, rightPaneWidth, bottomPaneHeight, musicTrackHeight]);
+
+  // Decode visual audio waveforms asynchronously for every loaded music track (cached in memory)
+  useEffect(() => {
+    if (!open || audioItems.length === 0) return;
+    let cancelled = false;
+    for (const item of audioItems) {
+      const url = item.media_url;
+      if (!url || waveformsByUrl[url]) continue;
+      void loadAudioWaveform(url)
+        .then((wf) => {
+          if (cancelled || !wf) return;
+          setWaveformsByUrl((prev) => (prev[url] ? prev : { ...prev, [url]: wf }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [open, audioItems, waveformsByUrl]);
 
   // Initialize studio state ONLY when opening a clip (never wipe unsaved Title or edits on thumbnail/bootstrap refresh!)
   useEffect(() => {
@@ -497,6 +690,12 @@ export function ClipEditorDialog({
     setCropZoom(Number((clip.crop_zoom ?? 1.0).toFixed(2)));
     setCropX(Number((clip.crop_x ?? 0.0).toFixed(2)));
     setCropY(Number((clip.crop_y ?? 0.0).toFixed(2)));
+    const initBgMode: BgMode = clip.bg_mode === "color" ? "color" : "blur";
+    const initBgColor = clip.bg_color || "#000000";
+    const initBgBlur = Number((clip.bg_blur ?? 20).toFixed(1));
+    setBgMode(initBgMode);
+    setBgColor(initBgColor);
+    setBgBlur(initBgBlur);
     setSplitRatio(Number((clip.split_ratio ?? 0.36).toFixed(2)));
     setFaceX(Number((clip.face_x ?? 0.78).toFixed(2)));
     setFaceY(Number((clip.face_y ?? -0.75).toFixed(2)));
@@ -516,6 +715,14 @@ export function ClipEditorDialog({
     );
     setCaptionY(Number((clip.caption_position_y ?? 0.78).toFixed(2)));
     setCaptionScale(Number((clip.caption_scale ?? 1.0).toFixed(2)));
+    const initCapStyle: CaptionStyleOverride =
+      clip.caption_style && typeof clip.caption_style === "object"
+        ? { ...clip.caption_style }
+        : {};
+    setCaptionStyleOverride(initCapStyle);
+    setInitialCaptionStyleJson(JSON.stringify(initCapStyle));
+    setTrackingOverlayKey(null);
+    setOverlayTrackStatusMsg(null);
 
     const mainDur = Math.max(0.5, Number((clip.end_seconds - clip.start_seconds).toFixed(2)));
     const initThumbT = Number(
@@ -538,7 +745,11 @@ export function ClipEditorDialog({
 
     const initSegs: TimelineSegment[] =
       clip.timeline_segments && clip.timeline_segments.length > 0
-        ? clip.timeline_segments.map((s) => ({ ...s, volume: s.volume ?? 1.0 }))
+        ? clip.timeline_segments.map((s) => ({
+            ...s,
+            volume: s.volume ?? 1.0,
+            gap_before: Math.max(0, s.gap_before ?? 0),
+          }))
         : [
             {
               id: "main",
@@ -550,6 +761,7 @@ export function ClipEditorDialog({
               fit_mode: "cover",
               muted: false,
               volume: 1.0,
+              gap_before: 0,
               transition_type: "none",
               transition_duration: 0.4,
               media_url: clip.raw_video_url || clip.media_url,
@@ -601,8 +813,13 @@ export function ClipEditorDialog({
       setInitialCaptionItemsJson("null");
     }
     setSelectedCaptionId(null);
+    setTranscribingSegId(null);
+    setCaptionStatusMsg(null);
     const initAudios: AudioTrackItem[] = Array.isArray(clip.audio_items)
-      ? clip.audio_items.map((a) => ({ ...a }))
+      ? clip.audio_items.map((a) => ({
+          ...a,
+          beats: Array.isArray(a.beats) ? [...a.beats] : [],
+        }))
       : [];
     setAudioItems(initAudios);
     setInitialAudioItemsJson(JSON.stringify(serializeAudioItemsForCompare(initAudios)));
@@ -628,7 +845,154 @@ export function ClipEditorDialog({
     setIsPlaying(false);
     setCancellingEdit(false);
     setError(null);
+
+    // Seed Undo / Redo / Revert history stack with initial saved state
+    const seedSnap: StudioHistorySnapshot = cloneStudioSnapshot({
+      title: clip.clip_title,
+      reason: clip.reason,
+      startSec: clip.start_seconds,
+      endSec: clip.end_seconds,
+      layoutMode: clip.layout_mode || "fill",
+      cropZoom: Number((clip.crop_zoom ?? 1.0).toFixed(2)),
+      cropX: Number((clip.crop_x ?? 0.0).toFixed(2)),
+      cropY: Number((clip.crop_y ?? 0.0).toFixed(2)),
+      bgMode: initBgMode,
+      bgColor: initBgColor,
+      bgBlur: initBgBlur,
+      splitRatio: Number((clip.split_ratio ?? 0.36).toFixed(2)),
+      faceX: Number((clip.face_x ?? 0.78).toFixed(2)),
+      faceY: Number((clip.face_y ?? -0.75).toFixed(2)),
+      faceZoom: Number((clip.face_zoom ?? 2.4).toFixed(2)),
+      gameX: Number((clip.game_x ?? 0.0).toFixed(2)),
+      gameY: Number((clip.game_y ?? 0.0).toFixed(2)),
+      gameZoom: Number((clip.game_zoom ?? 1.1).toFixed(2)),
+      hookEnabled: clip.hook_enabled ?? true,
+      hookText: clip.hook_text ?? clip.clip_title ?? "",
+      hookStyle: clip.hook_style || "pill",
+      hookY: Number((clip.hook_y ?? 0.14).toFixed(2)),
+      hookScale: Number((clip.hook_scale ?? 1.0).toFixed(2)),
+      captionEnabled: clip.caption_enabled ?? true,
+      captionPreset:
+        clip.caption_preset || captionPresets[0]?.name || "TikTok Classic (Yellow Highlight)",
+      captionY: Number((clip.caption_position_y ?? 0.78).toFixed(2)),
+      captionScale: Number((clip.caption_scale ?? 1.0).toFixed(2)),
+      captionStyleOverride: initCapStyle,
+      segments: initSegs,
+      hookItems: initHooks,
+      captionItems: Array.isArray(clip.caption_items) ? clip.caption_items.map((c) => ({ ...c })) : [],
+      captionsCustomized: Array.isArray(clip.caption_items),
+      audioItems: initAudios,
+      shapeItems: initShapes,
+    });
+    historyStackRef.current = [seedSnap];
+    historyIndexRef.current = 0;
+    historyLastJsonRef.current = JSON.stringify(seedSnap);
+    suppressHistoryRef.current = true;
+    setHistoryMeta({ canUndo: false, canRedo: false, canRevert: false });
+    window.setTimeout(() => {
+      suppressHistoryRef.current = false;
+    }, 60);
   }, [clip, open, initialTab, captionPresets]);
+
+  // Debounced Studio History Recorder (tracks EVERY edit cleanly for Undo / Redo / Revert All)
+  useEffect(() => {
+    if (!open || !clip || suppressHistoryRef.current || historyStackRef.current.length === 0) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (suppressHistoryRef.current) return;
+      const snap: StudioHistorySnapshot = {
+        title,
+        reason,
+        startSec,
+        endSec,
+        layoutMode,
+        cropZoom,
+        cropX,
+        cropY,
+        bgMode,
+        bgColor,
+        bgBlur,
+        splitRatio,
+        faceX,
+        faceY,
+        faceZoom,
+        gameX,
+        gameY,
+        gameZoom,
+        hookEnabled,
+        hookText,
+        hookStyle,
+        hookY,
+        hookScale,
+        captionEnabled,
+        captionPreset,
+        captionY,
+        captionScale,
+        captionStyleOverride,
+        segments,
+        hookItems,
+        captionItems,
+        captionsCustomized,
+        audioItems,
+        shapeItems,
+      };
+      const json = JSON.stringify(snap);
+      if (json === historyLastJsonRef.current) return;
+      const nextStack = historyStackRef.current.slice(0, historyIndexRef.current + 1);
+      nextStack.push(cloneStudioSnapshot(snap));
+      if (nextStack.length > 60) {
+        // Keep index 0 (initial saved state for Revert All) and drop index 1
+        nextStack.splice(1, 1);
+      }
+      historyStackRef.current = nextStack;
+      historyIndexRef.current = nextStack.length - 1;
+      historyLastJsonRef.current = json;
+      setHistoryMeta({
+        canUndo: historyIndexRef.current > 0,
+        canRedo: false,
+        canRevert: historyIndexRef.current > 0,
+      });
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [
+    open,
+    clip,
+    title,
+    reason,
+    startSec,
+    endSec,
+    layoutMode,
+    cropZoom,
+    cropX,
+    cropY,
+    bgMode,
+    bgColor,
+    bgBlur,
+    splitRatio,
+    faceX,
+    faceY,
+    faceZoom,
+    gameX,
+    gameY,
+    gameZoom,
+    hookEnabled,
+    hookText,
+    hookStyle,
+    hookY,
+    hookScale,
+    captionEnabled,
+    captionPreset,
+    captionY,
+    captionScale,
+    captionStyleOverride,
+    segments,
+    hookItems,
+    captionItems,
+    captionsCustomized,
+    audioItems,
+    shapeItems,
+  ]);
 
   // Check if full original source video is already cached locally for instant range clipping
   useEffect(() => {
@@ -683,10 +1047,16 @@ export function ClipEditorDialog({
     return () => window.clearTimeout(handle);
   }, [clip, open, activeTab, thumbTime]);
 
-  // Compute exact overlap-matched timeline spans (1:1 with FFmpeg xfade output!)
+  // Compute exact overlap-matched timeline spans (1:1 with FFmpeg xfade + dead-air gaps!)
   const { spans, totalDuration, mainSpans } = useMemo(
     () => computeTimelineSpans(segments),
     [segments]
+  );
+
+  // Project audio-local beat points onto timeline seconds for beat guide lines & magnetic snapping
+  const timelineBeats = useMemo(
+    () => getTimelineBeatPoints(audioItems),
+    [audioItems]
   );
 
   // Auto-synced Whisper caption blocks (recalculated live as MAIN slices move/split until user customizes)
@@ -695,15 +1065,22 @@ export function ClipEditorDialog({
     [words, spans]
   );
   const displayedCaptionItems = captionsCustomized ? captionItems : autoCaptionItems;
+  displayedCaptionsRef.current = displayedCaptionItems;
 
-  // Determine which segment is currently under the playhead
+  // Determine which segment is currently under the playhead (null = Dead Air / Black Screen!)
   const activeSpan = useMemo(() => {
     if (spans.length === 0) return null;
     for (const sp of spans) {
-      if (playhead < sp.timelineEnd - 0.005) return sp;
+      if (playhead >= sp.timelineStart - 0.005 && playhead < sp.timelineEnd - 0.005) {
+        return sp;
+      }
     }
-    return spans[spans.length - 1];
-  }, [spans, playhead]);
+    const last = spans[spans.length - 1];
+    if (last && playhead >= last.timelineStart - 0.005 && playhead >= totalDuration - 0.02) {
+      return last;
+    }
+    return null;
+  }, [spans, playhead, totalDuration]);
 
   const activeMediaUrl = activeSpan?.segment.media_url || clip?.raw_video_url || clip?.media_url || "";
   const activeSegId = activeSpan?.segment.id || "main";
@@ -823,12 +1200,44 @@ export function ClipEditorDialog({
     vid.muted = monitorMuted || Boolean(activeSpan.segment.muted) || segVol <= 0.005;
   }, [activeSpan?.segment.id, activeSpan?.segment.volume, activeSpan?.segment.muted, monitorMuted, activeMediaUrl]);
 
-  // Drive smooth playhead clock + auto-advance across stitched/split segments
+  // Drive smooth playhead clock + auto-advance across stitched/split segments AND dead-air black gaps
   useEffect(() => {
-    if (!isPlaying || !activeSpan || activeTab === "thumbnail") {
+    if (!isPlaying || activeTab === "thumbnail") {
       mainVideoRef.current?.pause();
       auxVideoRef.current?.pause();
       return;
+    }
+
+    // Playing through Dead Air (pure black screen gap) — run smooth real-time RAF clock so music & overlays keep playing!
+    if (!activeSpan) {
+      mainVideoRef.current?.pause();
+      auxVideoRef.current?.pause();
+      const startPh = playheadRef.current;
+      const startWall = performance.now();
+      const nextSpan = spans.find((sp) => sp.timelineStart > startPh + 0.005) ?? null;
+
+      let rafId = 0;
+      const tickGap = () => {
+        const elapsed = (performance.now() - startWall) / 1000;
+        const nextPh = startPh + elapsed;
+        if (nextSpan && nextPh >= nextSpan.timelineStart) {
+          const nextLocalStart =
+            (nextSpan.segment.trim_start ?? 0) +
+            Math.max(0, nextSpan.timelineStart - nextSpan.actualStart);
+          desiredLocalSeekRef.current = nextLocalStart;
+          setPlayhead(nextSpan.timelineStart + 0.005);
+          return;
+        }
+        if (nextPh >= totalDuration) {
+          setPlayhead(totalDuration);
+          setIsPlaying(false);
+          return;
+        }
+        setPlayhead(nextPh);
+        rafId = requestAnimationFrame(tickGap);
+      };
+      rafId = requestAnimationFrame(tickGap);
+      return () => cancelAnimationFrame(rafId);
     }
 
     const vid = mainVideoRef.current;
@@ -855,6 +1264,14 @@ export function ClipEditorDialog({
       if (cur >= slotEndLocal - 0.035 || v.ended) {
         const nextSpan = spans[activeSpan.index + 1];
         if (nextSpan) {
+          // If there is a dead-air black gap before nextSpan, step into the gap cleanly instead of skipping it!
+          if (nextSpan.timelineStart > activeSpan.timelineEnd + 0.03) {
+            v.pause();
+            auxVideoRef.current?.pause();
+            desiredLocalSeekRef.current = null;
+            setPlayhead(activeSpan.timelineEnd + 0.01);
+            return;
+          }
           const nextLocalStart =
             (nextSpan.segment.trim_start ?? 0) +
             Math.max(0, nextSpan.timelineStart - nextSpan.actualStart);
@@ -929,15 +1346,36 @@ export function ClipEditorDialog({
     }
   }, [audioItems, playhead, isPlaying, monitorMuted, activeTab]);
 
-  // Keyboard shortcuts: Space = Play/Pause, S = Split, Delete/Backspace = Delete selected, Left/Right = Nudge
+  // Keyboard shortcuts: Ctrl+Z = Undo, Ctrl+Y/Ctrl+Shift+Z = Redo, Space = Play/Pause, M = Beat, S = Split, Del = Delete
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== "INPUT" && tag !== "TEXTAREA") {
+          e.preventDefault();
+          if (e.shiftKey) handleRedo();
+          else handleUndo();
+          return;
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== "INPUT" && tag !== "TEXTAREA") {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+      }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "Space") {
         e.preventDefault();
         togglePlayPause();
+      } else if ((e.key === "m" || e.key === "M") && !e.ctrlKey && !e.metaKey) {
+        if (audioItems.length > 0) {
+          e.preventDefault();
+          toggleBeatAtPlayhead();
+        }
       } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         handleSplitAtPlayhead();
@@ -980,6 +1418,7 @@ export function ClipEditorDialog({
     selectedShapeId,
     selectedAudioId,
     selectedSegId,
+    audioItems,
   ]);
 
   const clipDurForThumb = clip ? Math.max(1, clip.end_seconds - clip.start_seconds) : 30;
@@ -1021,11 +1460,16 @@ export function ClipEditorDialog({
     JSON.stringify(serializeAudioItemsForCompare(audioItems)) !== initialAudioItemsJson;
   const shapeItemsChanged =
     JSON.stringify(serializeShapeItemsForCompare(shapeItems)) !== initialShapeItemsJson;
+  const captionStyleChanged =
+    JSON.stringify(captionStyleOverride) !== initialCaptionStyleJson;
   const visualChanged =
     layoutMode !== (clip.layout_mode || "fill") ||
     Math.abs(cropZoom - (clip.crop_zoom ?? 1.0)) > 0.005 ||
     Math.abs(cropX - (clip.crop_x ?? 0.0)) > 0.005 ||
     Math.abs(cropY - (clip.crop_y ?? 0.0)) > 0.005 ||
+    bgMode !== (clip.bg_mode || "blur") ||
+    bgColor.toLowerCase() !== (clip.bg_color || "#000000").toLowerCase() ||
+    Math.abs(bgBlur - (clip.bg_blur ?? 20)) > 0.2 ||
     Math.abs(splitRatio - (clip.split_ratio ?? 0.36)) > 0.005 ||
     Math.abs(faceX - (clip.face_x ?? 0.78)) > 0.005 ||
     Math.abs(faceY - (clip.face_y ?? -0.75)) > 0.005 ||
@@ -1042,6 +1486,7 @@ export function ClipEditorDialog({
     captionPreset !== (clip.caption_preset || captionPresets[0]?.name || "") ||
     Math.abs(captionY - (clip.caption_position_y ?? 0.78)) > 0.005 ||
     Math.abs(captionScale - (clip.caption_scale ?? 1.0)) > 0.005 ||
+    captionStyleChanged ||
     segmentsChanged ||
     hookItemsChanged ||
     captionItemsChanged ||
@@ -1052,7 +1497,106 @@ export function ClipEditorDialog({
   const instantSaveReady = !timingChanged && visualChanged;
   const isWideMode = layoutMode === "wide" || (layoutMode === "fill" && cropZoom < 0.995);
 
-  const activeCaptionStyle = resolveCaptionPreset(captionPresets, captionPreset);
+  const activeCaptionPresetObj = resolveCaptionPreset(captionPresets, captionPreset);
+  const activeCaptionStyle = resolveEffectiveCaptionStyle(
+    activeCaptionPresetObj,
+    captionStyleOverride
+  );
+  const captionFontChoices = useMemo(() => {
+    const set = new Set<string>(CAPTION_FONT_OPTIONS);
+    if (activeCaptionStyle.font_name) set.add(activeCaptionStyle.font_name);
+    return Array.from(set);
+  }, [activeCaptionStyle.font_name]);
+
+  function restoreStudioSnapshot(rawSnap: StudioHistorySnapshot) {
+    const snap = cloneStudioSnapshot(rawSnap);
+    suppressHistoryRef.current = true;
+    setIsPlaying(false);
+    setTitle(snap.title);
+    setReason(snap.reason);
+    setStartSec(snap.startSec);
+    setEndSec(snap.endSec);
+    setLayoutMode(snap.layoutMode);
+    setCropZoom(snap.cropZoom);
+    setCropX(snap.cropX);
+    setCropY(snap.cropY);
+    setBgMode(snap.bgMode);
+    setBgColor(snap.bgColor);
+    setBgBlur(snap.bgBlur);
+    setSplitRatio(snap.splitRatio);
+    setFaceX(snap.faceX);
+    setFaceY(snap.faceY);
+    setFaceZoom(snap.faceZoom);
+    setGameX(snap.gameX);
+    setGameY(snap.gameY);
+    setGameZoom(snap.gameZoom);
+    setHookEnabled(snap.hookEnabled);
+    setHookText(snap.hookText);
+    setHookStyle(snap.hookStyle);
+    setHookY(snap.hookY);
+    setHookScale(snap.hookScale);
+    setCaptionEnabled(snap.captionEnabled);
+    setCaptionPreset(snap.captionPreset);
+    setCaptionY(snap.captionY);
+    setCaptionScale(snap.captionScale);
+    setCaptionStyleOverride(snap.captionStyleOverride || {});
+    segmentsRef.current = snap.segments;
+    setSegments(snap.segments);
+    setHookItems(snap.hookItems);
+    setCaptionItems(snap.captionItems);
+    setCaptionsCustomized(snap.captionsCustomized);
+    setAudioItems(snap.audioItems);
+    setShapeItems(snap.shapeItems);
+    historyLastJsonRef.current = JSON.stringify(snap);
+    window.setTimeout(() => {
+      suppressHistoryRef.current = false;
+    }, 60);
+  }
+
+  function handleUndo() {
+    if (historyIndexRef.current <= 0) return;
+    historyIndexRef.current -= 1;
+    const snap = historyStackRef.current[historyIndexRef.current];
+    if (snap) restoreStudioSnapshot(snap);
+    setHistoryMeta({
+      canUndo: historyIndexRef.current > 0,
+      canRedo: historyIndexRef.current < historyStackRef.current.length - 1,
+      canRevert: historyIndexRef.current > 0,
+    });
+  }
+
+  function handleRedo() {
+    if (historyIndexRef.current >= historyStackRef.current.length - 1) return;
+    historyIndexRef.current += 1;
+    const snap = historyStackRef.current[historyIndexRef.current];
+    if (snap) restoreStudioSnapshot(snap);
+    setHistoryMeta({
+      canUndo: historyIndexRef.current > 0,
+      canRedo: historyIndexRef.current < historyStackRef.current.length - 1,
+      canRevert: historyIndexRef.current > 0,
+    });
+  }
+
+  function handleRevertAll() {
+    if (historyStackRef.current.length === 0) return;
+    const initial = historyStackRef.current[0];
+    historyIndexRef.current = 0;
+    restoreStudioSnapshot(initial);
+    setSelectedHookId(null);
+    setSelectedCaptionId(null);
+    setSelectedShapeId(null);
+    setSelectedAudioId(null);
+    setSelectedTransitionSegId(null);
+    setHistoryMeta({
+      canUndo: false,
+      canRedo: historyStackRef.current.length > 1,
+      canRevert: false,
+    });
+  }
+
+  function updateCaptionStyleField(patch: Partial<CaptionStyleOverride>) {
+    setCaptionStyleOverride((prev) => ({ ...prev, ...patch }));
+  }
   const thumbVisual = getHookBannerStyle(thumbStyle, thumbScale, 13);
 
   const objPosX = `${Math.round((0.5 + 0.5 * cropX) * 100)}%`;
@@ -1070,9 +1614,14 @@ export function ClipEditorDialog({
         : totalDuration;
     const clamped = Math.max(0, Math.min(Math.max(0.05, maxDur - 0.01), nextSec));
     setPlayhead(clamped);
+    const lastSp = activeList[activeList.length - 1] ?? null;
     const targetSpan =
-      activeList.find((sp) => clamped < sp.timelineEnd - 0.005) ??
-      activeList[activeList.length - 1];
+      activeList.find(
+        (sp) => clamped >= sp.timelineStart - 0.005 && clamped < sp.timelineEnd - 0.005
+      ) ??
+      (lastSp && clamped >= lastSp.timelineStart - 0.005 && clamped >= maxDur - 0.02
+        ? lastSp
+        : null);
     if (targetSpan) {
       const trimS = targetSpan.segment.trim_start ?? 0;
       const trimE = targetSpan.segment.trim_end ?? targetSpan.segment.duration;
@@ -1089,6 +1638,11 @@ export function ClipEditorDialog({
           // ignore
         }
       }
+    } else {
+      // Dead air / black screen region — pause video elements cleanly
+      desiredLocalSeekRef.current = null;
+      mainVideoRef.current?.pause();
+      auxVideoRef.current?.pause();
     }
   }
 
@@ -1100,6 +1654,20 @@ export function ClipEditorDialog({
       seekToPlayhead(0);
     }
     setIsPlaying((prev) => !prev);
+  }
+
+  function applySegmentsWithStickyCaptions(
+    nextSegs: TimelineSegment[],
+    splitInfo?: { oldId: string; leftId: string; rightId: string; splitTimelineT: number }
+  ) {
+    const prevSegs = segmentsRef.current;
+    segmentsRef.current = nextSegs;
+    setSegments(nextSegs);
+    if (captionsCustomized) {
+      setCaptionItems((prevCaps) =>
+        realignCaptionsForSegmentChange(prevSegs, nextSegs, prevCaps, splitInfo)
+      );
+    }
   }
 
   function insertSegmentAt(newSeg: TimelineSegment, position: "before" | "after") {
@@ -1117,7 +1685,7 @@ export function ClipEditorDialog({
     } else {
       next.splice(baseIdx + 1, 0, segWithTrans);
     }
-    setSegments(next);
+    applySegmentsWithStickyCaptions(next);
     setSelectedSegId(segWithTrans.id);
     setSelectedTransitionSegId(null);
     setSelectedHookId(null);
@@ -1130,6 +1698,107 @@ export function ClipEditorDialog({
     const insertedSpan = nextComputed.spans.find((sp) => sp.segment.id === segWithTrans.id);
     if (insertedSpan) {
       seekToPlayhead(insertedSpan.timelineStart + 0.02, nextComputed.spans);
+    }
+
+    // Automatically generate Whisper word-by-word captions for the added clip in the background
+    // so every added clip behaves just like a generated video!
+    if (captionEnabled && layoutMode !== "uncropped") {
+      void handleAutoCaptionSegment(segWithTrans, next);
+    }
+  }
+
+  async function handleAutoCaptionSegment(
+    targetSeg: TimelineSegment,
+    segListOverride?: TimelineSegment[]
+  ) {
+    if (!clip) return;
+    setTranscribingSegId(targetSeg.id);
+    setCaptionStatusMsg(`Transcribing "${targetSeg.label}"...`);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/transcribe-segment`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            segment_id: targetSeg.id,
+            segment_kind: targetSeg.kind,
+            segment_source_filename: targetSeg.source_filename ?? null,
+            segment_source_video_slug: targetSeg.source_video_slug ?? null,
+            segment_source_clip_index: targetSeg.source_clip_index ?? null,
+            trim_start: targetSeg.trim_start ?? 0,
+            trim_end: targetSeg.trim_end ?? targetSeg.duration,
+            language: captionLanguage,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Auto-captions failed (${res.status})`);
+      }
+      const data = await res.json();
+      const segWords: WordCue[] = Array.isArray(data.words) ? data.words : [];
+
+      const liveSegs = segListOverride ?? segmentsRef.current;
+      const computed = computeTimelineSpans(liveSegs);
+      const currentSpan = computed.spans.find((sp) => sp.segment.id === targetSeg.id);
+      if (!currentSpan) return;
+
+      const newBlocks = buildCaptionItemsFromSegmentWords(
+        segWords,
+        currentSpan.actualStart,
+        currentSpan.effectiveDuration,
+        targetSeg.id
+      );
+
+      // Preserve existing captions on all OTHER clips; replace only captions inside this clip's span
+      const baseExisting = displayedCaptionsRef.current.map((c) => ({
+        ...c,
+        words: c.words ? [...c.words] : undefined,
+      }));
+      const keptOther = baseExisting.filter((c) => {
+        const mid = 0.5 * (c.start_seconds + c.end_seconds);
+        return mid < currentSpan.timelineStart - 0.04 || mid > currentSpan.timelineEnd + 0.04;
+      });
+      const merged = [...keptOther, ...newBlocks].sort((a, b) => a.start_seconds - b.start_seconds);
+
+      setCaptionItems(merged);
+      setCaptionsCustomized(true);
+      setCaptionEnabled(true);
+      if (targetSeg.kind === "main" && words.length === 0 && segWords.length > 0) {
+        setWords(segWords);
+      }
+
+      const secStr = ((Number(data.elapsed_ms) || 0) / 1000).toFixed(1);
+      setCaptionStatusMsg(
+        segWords.length > 0
+          ? `Added ${segWords.length} captioned words (${secStr}s)`
+          : "No spoken words detected in this clip"
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Auto-captions failed.");
+      setCaptionStatusMsg(null);
+    } finally {
+      setTranscribingSegId((cur) => (cur === targetSeg.id ? null : cur));
+    }
+  }
+
+  async function handleAutoCaptionAllClips(onlyMissing = false) {
+    if (!clip || segments.length === 0) return;
+    const computed = computeTimelineSpans(segmentsRef.current);
+    const currentCaps = displayedCaptionsRef.current;
+    const targets = computed.spans.filter((sp) => {
+      if (!onlyMissing) return true;
+      const hasAny = currentCaps.some((c) => {
+        const mid = 0.5 * (c.start_seconds + c.end_seconds);
+        return mid >= sp.timelineStart - 0.04 && mid <= sp.timelineEnd + 0.04;
+      });
+      return !hasAny;
+    });
+    const listToRun = targets.length > 0 ? targets : computed.spans;
+    for (const sp of listToRun) {
+      await handleAutoCaptionSegment(sp.segment);
     }
   }
 
@@ -1178,13 +1847,18 @@ export function ClipEditorDialog({
       thumb_url: rightThumbUrl,
     };
 
-    setSegments((prev) => {
-      const idx = prev.findIndex((s) => s.id === seg.id);
-      if (idx < 0) return prev;
+    const prev = segmentsRef.current;
+    const idx = prev.findIndex((s) => s.id === seg.id);
+    if (idx >= 0) {
       const next = [...prev];
       next.splice(idx, 1, leftHalf, rightHalf);
-      return next;
-    });
+      applySegmentsWithStickyCaptions(next, {
+        oldId: seg.id,
+        leftId: leftHalf.id,
+        rightId: rightHalf.id,
+        splitTimelineT: playhead,
+      });
+    }
     setSelectedSegId(rightId);
     setSelectedTransitionSegId(null);
     setIsPlaying(false);
@@ -1194,17 +1868,18 @@ export function ClipEditorDialog({
     segId: string,
     patch: { transition_type?: TransitionType; transition_duration?: number }
   ) {
-    setSegments((prev) => prev.map((s) => (s.id === segId ? { ...s, ...patch } : s)));
+    const next = segmentsRef.current.map((s) => (s.id === segId ? { ...s, ...patch } : s));
+    applySegmentsWithStickyCaptions(next);
   }
 
   function applyTransitionToAllCuts(tType: TransitionType, tDur: number) {
-    setSegments((prev) =>
-      prev.map((s, idx) =>
-        idx < prev.length - 1
-          ? { ...s, transition_type: tType, transition_duration: tDur }
-          : s
-      )
+    const prev = segmentsRef.current;
+    const next = prev.map((s, idx) =>
+      idx < prev.length - 1
+        ? { ...s, transition_type: tType, transition_duration: tDur }
+        : s
     );
+    applySegmentsWithStickyCaptions(next);
   }
 
   function triggerUpload(position: "before" | "after") {
@@ -1340,9 +2015,14 @@ export function ClipEditorDialog({
   }
 
   function updateSegmentById(segId: string, patch: Partial<TimelineSegment>) {
-    setSegments((prev) =>
-      prev.map((seg) => (seg.id === segId ? { ...seg, ...patch } : seg))
-    );
+    const prev = segmentsRef.current;
+    const next = prev.map((seg) => (seg.id === segId ? { ...seg, ...patch } : seg));
+    if (patch.trim_start !== undefined || patch.trim_end !== undefined) {
+      applySegmentsWithStickyCaptions(next);
+    } else {
+      segmentsRef.current = next;
+      setSegments(next);
+    }
   }
 
   function updateSelectedSegment(patch: Partial<TimelineSegment>) {
@@ -1350,27 +2030,24 @@ export function ClipEditorDialog({
   }
 
   function moveSegment(segId: string, dir: -1 | 1) {
-    setSegments((prev) => {
-      const idx = prev.findIndex((s) => s.id === segId);
-      const target = idx + dir;
-      if (idx < 0 || target < 0 || target >= prev.length) return prev;
-      const next = [...prev];
-      const [moved] = next.splice(idx, 1);
-      next.splice(target, 0, moved);
-      return next;
-    });
+    const prev = segmentsRef.current;
+    const idx = prev.findIndex((s) => s.id === segId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= prev.length) return;
+    const next = [...prev];
+    const [moved] = next.splice(idx, 1);
+    next.splice(target, 0, moved);
+    applySegmentsWithStickyCaptions(next);
   }
 
   function removeSegment(segId: string) {
-    if (segments.length <= 1) return;
-    setSegments((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.filter((s) => s.id !== segId);
-      if (selectedSegId === segId) {
-        setSelectedSegId(next[0]?.id || "main");
-      }
-      return next;
-    });
+    const prev = segmentsRef.current;
+    if (prev.length <= 1) return;
+    const next = prev.filter((s) => s.id !== segId);
+    if (selectedSegId === segId) {
+      setSelectedSegId(next[0]?.id || "main");
+    }
+    applySegmentsWithStickyCaptions(next);
     if (selectedTransitionSegId === segId) setSelectedTransitionSegId(null);
     setPlayhead(0);
     setIsPlaying(false);
@@ -1381,10 +2058,13 @@ export function ClipEditorDialog({
   // -------------------------------------------------------------------------
   function snapTime(rawSec: number, pxPerSec: number, ignoreAlt: boolean, extraTargets: number[] = []): number {
     if (ignoreAlt || pxPerSec <= 0) return rawSec;
-    const thresholdSec = 6 / pxPerSec;
+    const thresholdSec = 7 / pxPerSec;
     const targets: number[] = [0, totalDuration, playhead, ...extraTargets];
     for (const sp of spans) {
       targets.push(sp.timelineStart, sp.timelineEnd);
+    }
+    for (const bt of timelineBeats) {
+      targets.push(bt.timelineTime);
     }
     let best = rawSec;
     let bestDist = thresholdSec;
@@ -1447,6 +2127,10 @@ export function ClipEditorDialog({
     const origTrimS = origSeg.trim_start ?? 0;
     const origTrimE = origSeg.trim_end ?? origSeg.duration;
     const maxDur = origSeg.duration;
+    const origSegsSnapshot = segments.map((s) => ({ ...s }));
+    const origCapsSnapshot = captionsCustomized
+      ? captionItems.map((c) => ({ ...c, words: c.words ? [...c.words] : undefined }))
+      : null;
 
     setIsPlaying(false);
     setSelectedSegId(segId);
@@ -1471,10 +2155,16 @@ export function ClipEditorDialog({
       lastTrimS = nextS;
       lastTrimE = nextE;
 
-      const updatedSegs = segments.map((s) =>
+      const updatedSegs = origSegsSnapshot.map((s) =>
         s.id === segId ? { ...s, trim_start: nextS, trim_end: nextE } : s
       );
+      segmentsRef.current = updatedSegs;
       setSegments(updatedSegs);
+      if (origCapsSnapshot) {
+        setCaptionItems(
+          realignCaptionsForSegmentChange(origSegsSnapshot, updatedSegs, origCapsSnapshot)
+        );
+      }
 
       // Live frame-accurate monitor scrub right to the trimmed edge!
       const nextComputed = computeTimelineSpans(updatedSegs);
@@ -1528,49 +2218,148 @@ export function ClipEditorDialog({
     const canvas = timelineCanvasRef.current;
     if (!canvas) return;
 
+    const origRect = canvas.getBoundingClientRect();
+    const origTotalDur = Math.max(0.5, totalDuration);
+    const origPxPerSec = Math.max(1, origRect.width / origTotalDur);
+    const origSpans = spans;
+    const origGap = Math.max(0, sp.segment.gap_before ?? 0);
+    const origPrevEnd = sp.index > 0 ? origSpans[sp.index - 1].timelineEnd : 0;
+    const origSegsSnapshot = segmentsRef.current.map((s) => ({ ...s }));
+    const origCapsSnapshot = captionsCustomized
+      ? captionItems.map((c) => ({ ...c, words: c.words ? [...c.words] : undefined }))
+      : null;
+
     const startX = e.clientX;
-    let dragging = false;
+    let mode: "idle" | "gap" | "reorder" = "idle";
     let currentDropIdx = sp.index;
 
     const computeDropIndex = (clientX: number): number => {
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0) return sp.index;
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      const t = ratio * totalDuration;
-      for (let i = 0; i < spans.length; i++) {
-        const mid = 0.5 * (spans[i].timelineStart + spans[i].timelineEnd);
+      if (origRect.width <= 0) return sp.index;
+      const ratio = Math.max(0, Math.min(1, (clientX - origRect.left) / origRect.width));
+      const t = ratio * origTotalDur;
+      for (let i = 0; i < origSpans.length; i++) {
+        const mid = 0.5 * (origSpans[i].timelineStart + origSpans[i].timelineEnd);
         if (t < mid) return i;
       }
-      return spans.length;
+      return origSpans.length;
     };
 
     const onMove = (ev: PointerEvent) => {
-      if (!dragging && Math.abs(ev.clientX - startX) > 6 && segments.length > 1) {
-        dragging = true;
+      const dxPx = ev.clientX - startX;
+      if (mode === "idle" && Math.abs(dxPx) > 6) {
         setIsPlaying(false);
+        mode = "gap";
       }
-      if (dragging) {
-        currentDropIdx = computeDropIndex(ev.clientX);
-        setDragReorderState({ segId: sp.segment.id, dropIndex: currentDropIdx });
+      if (mode === "idle") return;
+
+      const deltaSec = dxPx / origPxPerSec;
+
+      // When multiple clips exist, check if the pointer crossed past a neighbor clip's midpoint to reorder
+      if (origSegsSnapshot.length > 1) {
+        const dropIdx = computeDropIndex(ev.clientX);
+        const crossedLeft = sp.index > 0 && origGap + deltaSec < -0.15 && dropIdx < sp.index;
+        const nextSp = sp.index < origSpans.length - 1 ? origSpans[sp.index + 1] : null;
+        const ptrSec = ((ev.clientX - origRect.left) / Math.max(1, origRect.width)) * origTotalDur;
+        const crossedRight =
+          nextSp !== null &&
+          ptrSec > nextSp.timelineStart + nextSp.effectiveDuration * 0.55 &&
+          dropIdx > sp.index + 1;
+
+        if (crossedLeft || crossedRight) {
+          if (mode !== "reorder") {
+            // Restore original gap layout cleanly while previewing reorder insertion bar
+            segmentsRef.current = origSegsSnapshot;
+            setSegments(origSegsSnapshot);
+            if (origCapsSnapshot) setCaptionItems(origCapsSnapshot);
+            setActiveTrimTip(null);
+          }
+          mode = "reorder";
+          currentDropIdx = dropIdx;
+          setDragReorderState({ segId: sp.segment.id, dropIndex: currentDropIdx });
+          return;
+        }
+      }
+
+      // Dead-Air Slide Mode: drag clip right to create empty black screen before it, or left to close the gap!
+      if (mode === "reorder") {
+        setDragReorderState(null);
+      }
+      mode = "gap";
+
+      const rawGap = Math.max(0, Math.min(120, origGap + deltaSec));
+      const rawStartT = origPrevEnd + rawGap;
+      // Snap magnetically onto 0, previous clip edge, playhead, and every beat point!
+      const beatAndEdgeTargets = [
+        origPrevEnd,
+        playhead,
+        ...timelineBeats.map((b) => b.timelineTime),
+      ];
+      let snappedStartT = rawStartT;
+      if (!ev.altKey) {
+        const thresh = 8 / origPxPerSec;
+        let bestDist = thresh;
+        for (const target of beatAndEdgeTargets) {
+          const d = Math.abs(rawStartT - target);
+          if (d < bestDist) {
+            bestDist = d;
+            snappedStartT = target;
+          }
+        }
+      }
+      const nextGap = Math.max(0, Number((snappedStartT - origPrevEnd).toFixed(2)));
+      const cleanGap = nextGap < 0.04 ? 0 : nextGap;
+
+      const updatedSegs = origSegsSnapshot.map((s) =>
+        s.id === sp.segment.id ? { ...s, gap_before: cleanGap } : s
+      );
+      segmentsRef.current = updatedSegs;
+      setSegments(updatedSegs);
+      if (origCapsSnapshot) {
+        setCaptionItems(
+          realignCaptionsForSegmentChange(origSegsSnapshot, updatedSegs, origCapsSnapshot)
+        );
+      }
+
+      const nextComputed = computeTimelineSpans(updatedSegs);
+      const updatedSpan = nextComputed.spans.find((x) => x.segment.id === sp.segment.id);
+      if (updatedSpan) {
+        const pct = Math.max(
+          2,
+          Math.min(98, (updatedSpan.timelineStart / nextComputed.totalDuration) * 100)
+        );
+        setActiveTrimTip({
+          label:
+            cleanGap > 0
+              ? `Dead Air ${cleanGap.toFixed(1)}s · Starts @ ${formatTimecode(updatedSpan.timelineStart)}`
+              : `No Dead Air · Starts @ ${formatTimecode(updatedSpan.timelineStart)}`,
+          pct,
+        });
       }
     };
 
     const onUp = (ev: PointerEvent) => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      setActiveTrimTip(null);
 
-      if (dragging) {
+      if (mode === "reorder") {
         setDragReorderState(null);
-        const fromIdx = segments.findIndex((s) => s.id === sp.segment.id);
+        const prev = segmentsRef.current;
+        const fromIdx = prev.findIndex((s) => s.id === sp.segment.id);
         if (fromIdx >= 0 && currentDropIdx !== fromIdx && currentDropIdx !== fromIdx + 1) {
-          setSegments((prev) => {
-            const next = [...prev];
-            const [moved] = next.splice(fromIdx, 1);
-            const insertAt = currentDropIdx > fromIdx ? currentDropIdx - 1 : currentDropIdx;
-            next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
-            return next;
-          });
+          const next = [...prev];
+          const [moved] = next.splice(fromIdx, 1);
+          const insertAt = currentDropIdx > fromIdx ? currentDropIdx - 1 : currentDropIdx;
+          next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
+          applySegmentsWithStickyCaptions(next);
         }
+        setSelectedSegId(sp.segment.id);
+        setSelectedTransitionSegId(null);
+        setSelectedHookId(null);
+        setSelectedCaptionId(null);
+        setSelectedShapeId(null);
+        setSelectedAudioId(null);
+      } else if (mode === "gap") {
         setSelectedSegId(sp.segment.id);
         setSelectedTransitionSegId(null);
         setSelectedHookId(null);
@@ -1726,11 +2515,17 @@ export function ClipEditorDialog({
     const base = ensureCustomCaptions();
     const startT = Math.max(0, Math.min(Math.max(0, totalDuration - 0.4), Number(atSec.toFixed(2))));
     const endT = Math.min(totalDuration, Number((startT + Math.min(2.5, Math.max(0.8, totalDuration - startT))).toFixed(2)));
+    const midT = 0.5 * (startT + endT);
+    const ownerSpan =
+      spans.find((sp) => midT >= sp.timelineStart - 0.04 && midT <= sp.timelineEnd + 0.04) ??
+      activeSpan ??
+      spans[0];
     const newItem: CaptionTrackItem = {
       id: `cap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       text: "New Caption",
       start_seconds: startT,
       end_seconds: Math.max(startT + 0.3, endT),
+      segment_id: ownerSpan?.segment.id ?? null,
     };
     setCaptionItems([...base, newItem].sort((a, b) => a.start_seconds - b.start_seconds));
     setCaptionEnabled(true);
@@ -1825,8 +2620,19 @@ export function ClipEditorDialog({
       nextS = Number(nextS.toFixed(2));
       nextE = Number(nextE.toFixed(2));
 
+      const midT = 0.5 * (nextS + nextE);
+      const dropSpan =
+        spans.find((sp) => midT >= sp.timelineStart - 0.04 && midT <= sp.timelineEnd + 0.04) ??
+        spans[0];
       setCaptionItems(
-        baseList.map((c) => (c.id === item.id ? remapCaptionItemWords(item, nextS, nextE) : c))
+        baseList.map((c) =>
+          c.id === item.id
+            ? {
+                ...remapCaptionItemWords(item, nextS, nextE),
+                segment_id: dropSpan?.segment.id ?? item.segment_id ?? null,
+              }
+            : c
+        )
       );
       const tipTime = mode === "right" ? nextE : nextS;
       setActiveTrimTip({
@@ -1903,6 +2709,80 @@ export function ClipEditorDialog({
   function deleteAudioItem(id: string) {
     setAudioItems((prev) => prev.filter((a) => a.id !== id));
     if (selectedAudioId === id) setSelectedAudioId(null);
+  }
+
+  // Beat Point Markers (stored in audio-local seconds so beats stay glued to the waveform!)
+  function toggleBeatAtPlayhead(targetAudioId?: string) {
+    const ph = playheadRef.current;
+    const target =
+      (targetAudioId ? audioItems.find((a) => a.id === targetAudioId) : null) ??
+      (selectedAudioId ? audioItems.find((a) => a.id === selectedAudioId) : null) ??
+      audioItems.find((a) => ph >= a.start_seconds - 0.05 && ph <= a.end_seconds + 0.05) ??
+      audioItems[0] ??
+      null;
+    if (!target) return;
+
+    const audioLocalT = Number(
+      Math.max(
+        0,
+        Math.min(target.duration, target.trim_start + (ph - target.start_seconds))
+      ).toFixed(3)
+    );
+    setAudioItems((prev) =>
+      prev.map((a) => {
+        if (a.id !== target.id) return a;
+        const cur = Array.isArray(a.beats) ? [...a.beats] : [];
+        const existingIdx = cur.findIndex((b) => Math.abs(b - audioLocalT) <= 0.12);
+        if (existingIdx >= 0) {
+          cur.splice(existingIdx, 1);
+        } else {
+          cur.push(audioLocalT);
+          cur.sort((x, y) => x - y);
+        }
+        return { ...a, beats: cur };
+      })
+    );
+  }
+
+  function removeBeatPoint(audioId: string, audioTime: number) {
+    setAudioItems((prev) =>
+      prev.map((a) => {
+        if (a.id !== audioId) return a;
+        return {
+          ...a,
+          beats: (a.beats || []).filter((b) => Math.abs(b - audioTime) > 0.04),
+        };
+      })
+    );
+  }
+
+  function clearBeatsForAudio(audioId: string) {
+    setAudioItems((prev) =>
+      prev.map((a) => (a.id === audioId ? { ...a, beats: [] } : a))
+    );
+  }
+
+  async function autoDetectBeatsForAudio(audioId: string) {
+    const target = audioItems.find((a) => a.id === audioId);
+    if (!target || !target.media_url) return;
+    setDetectingBeatsId(audioId);
+    try {
+      let wf: AudioWaveformData | null = waveformsByUrl[target.media_url] ?? null;
+      if (!wf) {
+        wf = await loadAudioWaveform(target.media_url);
+        if (wf) {
+          const url = target.media_url;
+          setWaveformsByUrl((prev) => (prev[url] ? prev : { ...prev, [url]: wf! }));
+        }
+      }
+      if (!wf) return;
+      const detected = detectBeatPoints(wf, 0.42, 1.28);
+      setAudioItems((prev) =>
+        prev.map((a) => (a.id === audioId ? { ...a, beats: detected } : a))
+      );
+    } finally {
+      setDetectingBeatsId((cur) => (cur === audioId ? null : cur));
+    }
   }
 
   function startAudioItemDrag(
@@ -2223,7 +3103,11 @@ export function ClipEditorDialog({
     window.addEventListener("pointerup", onUp);
   }
 
-  async function handleTrackSelectedShape(item: ShapeTrackItem) {
+  async function handleTrackSelectedShape(
+    item: ShapeTrackItem,
+    trackMode: TrackMode = "object",
+    anchorOffset: TrackAnchorOffset = "center"
+  ) {
     if (!clip || !activeSpan) return;
     setIsPlaying(false);
     setTrackingShapeId(item.id);
@@ -2277,12 +3161,15 @@ export function ClipEditorDialog({
             game_x: gameX,
             game_y: gameY,
             game_zoom: gameZoom,
+            track_mode: trackMode,
+            auto_detect_head: trackMode === "head",
+            anchor_offset: trackMode === "head" ? anchorOffset : "center",
           }),
         }
       );
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Object tracking failed (${res.status})`);
+        throw new Error(err.detail || `Tracking failed (${res.status})`);
       }
       const data = await res.json();
       const kfs: ShapeKeyframe[] = Array.isArray(data.keyframes) ? data.keyframes : [];
@@ -2290,49 +3177,463 @@ export function ClipEditorDialog({
         updateShapeItem(item.id, { keyframes: kfs });
         const pct = Math.round((Number(data.confidence) || 0) * 100);
         const secLabel = ((Number(data.elapsed_ms) || 0) / 1000).toFixed(2);
-        setTrackStatusMsg(`Tracked ${kfs.length} keyframes (${pct}% lock · ${secLabel}s)`);
+        setTrackStatusMsg(
+          `${trackMode === "head" ? "Head" : "Area"} tracked · ${kfs.length} keyframes (${pct}% lock · ${secLabel}s)`
+        );
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Object tracking failed.");
+      setError(err instanceof Error ? err.message : "Tracking failed.");
     } finally {
       setTrackingShapeId(null);
     }
   }
 
-  // Direct Vertical Drag on the 9:16 Video Preview for Hook Banners & Captions!
+  // Universal Keyframe CRUD for Hook Banners & Caption Blocks
+  function addHookKeyframeAtPlayhead(hookId: string) {
+    setHookItems((prev) =>
+      prev.map((h) => {
+        if (h.id !== hookId) return h;
+        const clampedT = Math.max(h.start_seconds, Math.min(h.end_seconds, playhead));
+        const cur = interpolateOverlayAtTime(
+          h.start_seconds,
+          h.end_seconds,
+          h.x ?? 0.5,
+          h.y,
+          h.scale,
+          h.keyframes,
+          clampedT
+        ) ?? { x: h.x ?? 0.5, y: h.y, scale: h.scale };
+        return {
+          ...h,
+          x: cur.x,
+          y: cur.y,
+          scale: cur.scale,
+          keyframes: upsertOverlayKeyframe(h.keyframes, { t: clampedT, ...cur }),
+        };
+      })
+    );
+  }
+
+  function removeHookKeyframeAtPlayhead(hookId: string) {
+    setHookItems((prev) =>
+      prev.map((h) =>
+        h.id === hookId
+          ? { ...h, keyframes: (h.keyframes || []).filter((k) => Math.abs(k.t - playhead) > 0.12) }
+          : h
+      )
+    );
+  }
+
+  function jumpToHookKeyframe(item: HookTrackItem, dir: -1 | 1) {
+    const kfs = item.keyframes || [];
+    if (!kfs.length) return;
+    const sorted = [...kfs].sort((a, b) => a.t - b.t);
+    if (dir < 0) {
+      const prevKf = [...sorted].reverse().find((k) => k.t < playhead - 0.06);
+      if (prevKf) seekToPlayhead(prevKf.t);
+    } else {
+      const nextKf = sorted.find((k) => k.t > playhead + 0.06);
+      if (nextKf) seekToPlayhead(nextKf.t);
+    }
+  }
+
+  function addCaptionKeyframeAtPlayhead(capId: string) {
+    const base = ensureCustomCaptions();
+    const defX = activeCaptionStyle.position_x;
+    setCaptionItems(
+      base.map((c) => {
+        if (c.id !== capId) return c;
+        const clampedT = Math.max(c.start_seconds, Math.min(c.end_seconds, playhead));
+        const cur = interpolateOverlayAtTime(
+          c.start_seconds,
+          c.end_seconds,
+          c.x ?? defX,
+          c.y ?? captionY,
+          c.scale ?? captionScale,
+          c.keyframes,
+          clampedT
+        ) ?? { x: c.x ?? defX, y: c.y ?? captionY, scale: c.scale ?? captionScale };
+        return {
+          ...c,
+          x: cur.x,
+          y: cur.y,
+          scale: cur.scale,
+          keyframes: upsertOverlayKeyframe(c.keyframes, { t: clampedT, ...cur }),
+        };
+      })
+    );
+  }
+
+  function removeCaptionKeyframeAtPlayhead(capId: string) {
+    const base = ensureCustomCaptions();
+    setCaptionItems(
+      base.map((c) =>
+        c.id === capId
+          ? { ...c, keyframes: (c.keyframes || []).filter((k) => Math.abs(k.t - playhead) > 0.12) }
+          : c
+      )
+    );
+  }
+
+  function jumpToCaptionKeyframe(item: CaptionTrackItem, dir: -1 | 1) {
+    const kfs = item.keyframes || [];
+    if (!kfs.length) return;
+    const sorted = [...kfs].sort((a, b) => a.t - b.t);
+    if (dir < 0) {
+      const prevKf = [...sorted].reverse().find((k) => k.t < playhead - 0.06);
+      if (prevKf) seekToPlayhead(prevKf.t);
+    } else {
+      const nextKf = sorted.find((k) => k.t > playhead + 0.06);
+      if (nextKf) seekToPlayhead(nextKf.t);
+    }
+  }
+
+  // Unified Object & Head Tracker for Hook Banners, Captions, and All-Captions Head Tracking!
+  async function handleTrackOverlayElement(
+    kind: "hook" | "caption",
+    itemId: string,
+    trackMode: TrackMode,
+    anchorOffset: TrackAnchorOffset
+  ) {
+    if (!clip) return;
+    const hookTarget = kind === "hook" ? hookItems.find((h) => h.id === itemId) ?? null : null;
+    const capTarget =
+      kind === "caption" ? displayedCaptionItems.find((c) => c.id === itemId) ?? null : null;
+    const targetStart = hookTarget?.start_seconds ?? capTarget?.start_seconds ?? 0;
+    const targetEnd = hookTarget?.end_seconds ?? capTarget?.end_seconds ?? totalDuration;
+    const midT = 0.5 * (targetStart + targetEnd);
+    const spanForItem =
+      (activeSpan && playhead >= targetStart - 0.1 && playhead <= targetEnd + 0.1
+        ? activeSpan
+        : spans.find((sp) => midT >= sp.timelineStart - 0.05 && midT <= sp.timelineEnd + 0.05)) ??
+      activeSpan ??
+      spans[0];
+    if (!spanForItem) return;
+
+    setIsPlaying(false);
+    setTrackingOverlayKey(`${kind}:${itemId}`);
+    setOverlayTrackStatusMsg(null);
+    setError(null);
+
+    const anchorT = Math.max(
+      spanForItem.timelineStart,
+      Math.min(
+        spanForItem.timelineEnd,
+        Math.max(targetStart, Math.min(targetEnd, playhead >= targetStart && playhead <= targetEnd ? playhead : targetStart))
+      )
+    );
+    const defX = kind === "hook" ? (hookTarget?.x ?? 0.5) : (capTarget?.x ?? activeCaptionStyle.position_x);
+    const defY = kind === "hook" ? (hookTarget?.y ?? hookY) : (capTarget?.y ?? captionY);
+    const defScale = kind === "hook" ? (hookTarget?.scale ?? hookScale) : (capTarget?.scale ?? captionScale);
+    const curPos = interpolateOverlayAtTime(
+      targetStart,
+      targetEnd,
+      defX,
+      defY,
+      defScale,
+      kind === "hook" ? hookTarget?.keyframes : capTarget?.keyframes,
+      anchorT
+    ) ?? { x: defX, y: defY, scale: defScale };
+
+    const seg = spanForItem.segment;
+    const isMain = seg.kind === "main";
+
+    try {
+      const res = await fetch(
+        `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/track-shape`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            anchor_time: anchorT,
+            start_seconds: targetStart,
+            end_seconds: targetEnd,
+            x: curPos.x,
+            y: curPos.y,
+            width: 0.28,
+            height: 0.16,
+            segment_kind: seg.kind,
+            segment_source_filename: seg.source_filename ?? null,
+            segment_source_video_slug: seg.source_video_slug ?? null,
+            segment_source_clip_index: seg.source_clip_index ?? null,
+            segment_trim_start: seg.trim_start ?? 0,
+            segment_trim_end: seg.trim_end ?? seg.duration,
+            segment_timeline_start: spanForItem.timelineStart,
+            segment_timeline_end: spanForItem.timelineEnd,
+            segment_fit_mode: seg.fit_mode || "cover",
+            layout_mode: layoutMode,
+            crop_zoom: isMain ? cropZoom : (seg.crop_zoom ?? (seg.fit_mode === "contain" ? 0.32 : 1.0)),
+            crop_x: isMain ? cropX : (seg.crop_x ?? 0),
+            crop_y: isMain ? cropY : (seg.crop_y ?? 0),
+            split_ratio: splitRatio,
+            face_x: faceX,
+            face_y: faceY,
+            face_zoom: faceZoom,
+            game_x: gameX,
+            game_y: gameY,
+            game_zoom: gameZoom,
+            track_mode: trackMode,
+            auto_detect_head: trackMode === "head",
+            anchor_offset: trackMode === "head" ? anchorOffset : "center",
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Tracking failed (${res.status})`);
+      }
+      const data = await res.json();
+      const rawKfs: ShapeKeyframe[] = Array.isArray(data.keyframes) ? data.keyframes : [];
+      if (rawKfs.length > 0) {
+        const overlayKfs: OverlayKeyframe[] = rawKfs.map((k) => ({
+          t: k.t,
+          x: k.x,
+          y: k.y,
+          scale: curPos.scale,
+        }));
+        if (kind === "hook") {
+          updateHookBanner(itemId, {
+            x: overlayKfs[0].x,
+            y: overlayKfs[0].y,
+            keyframes: overlayKfs,
+          });
+        } else {
+          const base = ensureCustomCaptions();
+          setCaptionItems(
+            base.map((c) =>
+              c.id === itemId
+                ? { ...c, x: overlayKfs[0].x, y: overlayKfs[0].y, keyframes: overlayKfs }
+                : c
+            )
+          );
+        }
+        const pct = Math.round((Number(data.confidence) || 0) * 100);
+        const secLabel = ((Number(data.elapsed_ms) || 0) / 1000).toFixed(2);
+        setOverlayTrackStatusMsg(
+          `${trackMode === "head" ? "Head" : "Object"} tracked · ${overlayKfs.length} kf (${pct}% lock · ${secLabel}s)`
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Tracking failed.");
+    } finally {
+      setTrackingOverlayKey(null);
+    }
+  }
+
+  async function handleTrackAllCaptionsToHead(anchorOffset: TrackAnchorOffset = headTrackAnchor) {
+    if (!clip || !activeSpan) return;
+    const baseCaps = ensureCustomCaptions();
+    if (baseCaps.length === 0) return;
+
+    setIsPlaying(false);
+    setTrackingOverlayKey("caption:all");
+    setOverlayTrackStatusMsg(null);
+    setError(null);
+
+    const seg = activeSpan.segment;
+    const isMain = seg.kind === "main";
+    try {
+      const res = await fetch(
+        `/api/clips/${encodeURIComponent(clip.video_slug)}/${clip.index}/track-shape`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            anchor_time: Math.max(activeSpan.timelineStart, Math.min(activeSpan.timelineEnd, playhead)),
+            start_seconds: activeSpan.timelineStart,
+            end_seconds: activeSpan.timelineEnd,
+            x: 0.5,
+            y: 0.3,
+            width: 0.28,
+            height: 0.18,
+            segment_kind: seg.kind,
+            segment_source_filename: seg.source_filename ?? null,
+            segment_source_video_slug: seg.source_video_slug ?? null,
+            segment_source_clip_index: seg.source_clip_index ?? null,
+            segment_trim_start: seg.trim_start ?? 0,
+            segment_trim_end: seg.trim_end ?? seg.duration,
+            segment_timeline_start: activeSpan.timelineStart,
+            segment_timeline_end: activeSpan.timelineEnd,
+            segment_fit_mode: seg.fit_mode || "cover",
+            layout_mode: layoutMode,
+            crop_zoom: isMain ? cropZoom : (seg.crop_zoom ?? (seg.fit_mode === "contain" ? 0.32 : 1.0)),
+            crop_x: isMain ? cropX : (seg.crop_x ?? 0),
+            crop_y: isMain ? cropY : (seg.crop_y ?? 0),
+            split_ratio: splitRatio,
+            face_x: faceX,
+            face_y: faceY,
+            face_zoom: faceZoom,
+            game_x: gameX,
+            game_y: gameY,
+            game_zoom: gameZoom,
+            track_mode: "head",
+            auto_detect_head: true,
+            anchor_offset: anchorOffset,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Head tracking failed (${res.status})`);
+      }
+      const data = await res.json();
+      const rawKfs: ShapeKeyframe[] = Array.isArray(data.keyframes) ? data.keyframes : [];
+      if (rawKfs.length === 0) return;
+
+      const sampleHead = (t: number) =>
+        interpolateOverlayAtTime(
+          activeSpan.timelineStart - 0.5,
+          activeSpan.timelineEnd + 0.5,
+          rawKfs[0].x,
+          rawKfs[0].y,
+          captionScale,
+          rawKfs.map((k) => ({ t: k.t, x: k.x, y: k.y, scale: captionScale })),
+          t
+        ) ?? { x: rawKfs[0].x, y: rawKfs[0].y, scale: captionScale };
+
+      let updatedCount = 0;
+      setCaptionItems(
+        baseCaps.map((c) => {
+          const mid = 0.5 * (c.start_seconds + c.end_seconds);
+          if (mid < activeSpan.timelineStart - 0.08 || mid > activeSpan.timelineEnd + 0.08) {
+            return c;
+          }
+          updatedCount += 1;
+          const sc = c.scale ?? captionScale;
+          const inner = rawKfs
+            .filter((k) => k.t >= c.start_seconds - 0.05 && k.t <= c.end_seconds + 0.05)
+            .map((k) => ({ t: k.t, x: k.x, y: k.y, scale: sc }));
+          const startPos = sampleHead(c.start_seconds);
+          const endPos = sampleHead(c.end_seconds);
+          const merged: OverlayKeyframe[] = [
+            { t: Number(c.start_seconds.toFixed(3)), x: Number(startPos.x.toFixed(4)), y: Number(startPos.y.toFixed(4)), scale: sc },
+            ...inner,
+            { t: Number(c.end_seconds.toFixed(3)), x: Number(endPos.x.toFixed(4)), y: Number(endPos.y.toFixed(4)), scale: sc },
+          ].sort((a, b) => a.t - b.t);
+          return {
+            ...c,
+            x: startPos.x,
+            y: startPos.y,
+            keyframes: merged,
+          };
+        })
+      );
+      const secLabel = ((Number(data.elapsed_ms) || 0) / 1000).toFixed(2);
+      setOverlayTrackStatusMsg(`Head-tracked ${updatedCount} captions (${secLabel}s)`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Head tracking failed.");
+    } finally {
+      setTrackingOverlayKey(null);
+    }
+  }
+
+  // Direct 2D (X + Y) Drag on the 9:16 Video Preview for Hook Banners & Captions (auto-updates keyframes!)
   function startPreviewOverlayDrag(
     e: React.PointerEvent,
     kind: "hook" | "caption",
-    hookItemId?: string
+    itemId?: string
   ) {
     e.preventDefault();
     e.stopPropagation();
     const box = previewContainerRef.current;
     if (!box) return;
 
-    if (kind === "hook" && hookItemId) {
-      setSelectedHookId(hookItemId);
+    if (kind === "hook" && itemId) {
+      setSelectedHookId(itemId);
       setSelectedCaptionId(null);
+      setSelectedShapeId(null);
+      setSelectedAudioId(null);
+      setSelectedTransitionSegId(null);
+    } else if (kind === "caption" && itemId) {
+      setSelectedCaptionId(itemId);
+      setSelectedHookId(null);
+      setSelectedShapeId(null);
+      setSelectedAudioId(null);
       setSelectedTransitionSegId(null);
     }
 
-    const updateY = (clientY: number) => {
+    const hookSnap = kind === "hook" && itemId ? hookItems.find((h) => h.id === itemId) ?? null : null;
+    const capSnap =
+      kind === "caption" && itemId
+        ? displayedCaptionItems.find((c) => c.id === itemId) ?? null
+        : null;
+    const hasKfs =
+      kind === "hook"
+        ? Boolean(hookSnap?.keyframes && hookSnap.keyframes.length > 0)
+        : Boolean(capSnap?.keyframes && capSnap.keyframes.length > 0);
+    const anchorT =
+      kind === "hook" && hookSnap
+        ? Math.max(hookSnap.start_seconds, Math.min(hookSnap.end_seconds, playhead))
+        : capSnap
+          ? Math.max(capSnap.start_seconds, Math.min(capSnap.end_seconds, playhead))
+          : playhead;
+
+    const updatePos = (clientX: number, clientY: number) => {
       const rect = box.getBoundingClientRect();
-      if (rect.height <= 0) return;
-      const ratio = (clientY - rect.top) / rect.height;
-      if (kind === "hook" && hookItemId) {
-        const nextY = Number(Math.max(0.06, Math.min(0.88, ratio)).toFixed(2));
-        updateHookBanner(hookItemId, { y: nextY });
+      if (rect.height <= 0 || rect.width <= 0) return;
+      const rx = (clientX - rect.left) / rect.width;
+      const ry = (clientY - rect.top) / rect.height;
+      // Gently snap X to center (0.50) within 3% so centering stays effortless
+      const snappedX = Math.abs(rx - 0.5) < 0.03 ? 0.5 : rx;
+      const nextX = Number(Math.max(0.08, Math.min(0.92, snappedX)).toFixed(3));
+
+      if (kind === "hook" && itemId) {
+        const nextY = Number(Math.max(0.06, Math.min(0.88, ry)).toFixed(3));
+        setHookItems((prev) =>
+          prev.map((h) => {
+            if (h.id !== itemId) return h;
+            if (hasKfs) {
+              return {
+                ...h,
+                x: nextX,
+                y: nextY,
+                keyframes: upsertOverlayKeyframe(h.keyframes, {
+                  t: anchorT,
+                  x: nextX,
+                  y: nextY,
+                  scale: h.scale,
+                }),
+              };
+            }
+            return { ...h, x: nextX, y: nextY };
+          })
+        );
+        setHookY(nextY);
       } else if (kind === "caption") {
-        const nextY = Number(Math.max(0.12, Math.min(0.92, ratio)).toFixed(2));
-        setCaptionY(nextY);
-        if (selectedCaptionId) {
-          updateCaptionBlock(selectedCaptionId, { y: nextY });
+        const nextY = Number(Math.max(0.08, Math.min(0.92, ry)).toFixed(3));
+        const targetId = itemId || selectedCaptionId;
+        if (targetId && (hasKfs || Math.abs(nextX - 0.5) > 0.01)) {
+          const base = ensureCustomCaptions();
+          setCaptionItems(
+            base.map((c) => {
+              if (c.id !== targetId) return c;
+              const sc = c.scale ?? captionScale;
+              if (hasKfs) {
+                return {
+                  ...c,
+                  x: nextX,
+                  y: nextY,
+                  keyframes: upsertOverlayKeyframe(c.keyframes, {
+                    t: anchorT,
+                    x: nextX,
+                    y: nextY,
+                    scale: sc,
+                  }),
+                };
+              }
+              return { ...c, x: nextX, y: nextY };
+            })
+          );
+        } else {
+          setCaptionY(nextY);
+          if (targetId) {
+            updateCaptionBlock(targetId, { x: nextX, y: nextY });
+          }
         }
       }
     };
 
-    const onMove = (ev: PointerEvent) => updateY(ev.clientY);
+    const onMove = (ev: PointerEvent) => updatePos(ev.clientX, ev.clientY);
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
@@ -2404,7 +3705,34 @@ export function ClipEditorDialog({
       } else if (panel === "right") {
         setRightPaneWidth(Math.max(240, Math.min(560, Math.round(origW - (ev.clientX - startX)))));
       } else {
-        setBottomPaneHeight(Math.max(176, Math.min(520, Math.round(origH - (ev.clientY - startY)))));
+        setBottomPaneHeight(Math.max(176, Math.min(540, Math.round(origH - (ev.clientY - startY)))));
+      }
+    };
+    const onUp = () => {
+      setResizingPanel(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function startMusicTrackResize(e: React.PointerEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const origMusicH = musicTrackHeight;
+    const origBottomH = bottomPaneHeight;
+    setResizingPanel("music");
+
+    const onMove = (ev: PointerEvent) => {
+      const dy = startY - ev.clientY;
+      const nextMusicH = Math.max(36, Math.min(144, Math.round(origMusicH + dy)));
+      setMusicTrackHeight(nextMusicH);
+      // Keep the Video track comfortably visible when dragging the waveform taller
+      const minBottomForVideo = nextMusicH + 196;
+      if (origBottomH < minBottomForVideo) {
+        setBottomPaneHeight(Math.min(540, minBottomForVideo));
       }
     };
     const onUp = () => {
@@ -2464,6 +3792,9 @@ export function ClipEditorDialog({
         crop_zoom: thumbZoom,
         crop_x: thumbCropX,
         crop_y: thumbCropY,
+        bg_mode: bgMode,
+        bg_color: bgColor,
+        bg_blur: bgBlur,
         split_ratio: splitRatio,
         face_x: faceX,
         face_y: faceY,
@@ -2521,6 +3852,9 @@ export function ClipEditorDialog({
         crop_zoom: layoutMode === "wide" ? Math.min(cropZoom, 0.98) : cropZoom,
         crop_x: cropX,
         crop_y: cropY,
+        bg_mode: bgMode,
+        bg_color: bgColor,
+        bg_blur: bgBlur,
         split_ratio: splitRatio,
         face_x: faceX,
         face_y: faceY,
@@ -2537,6 +3871,9 @@ export function ClipEditorDialog({
         caption_preset: captionPreset,
         caption_position_y: captionY,
         caption_scale: captionScale,
+        ...(Object.keys(captionStyleOverride).length > 0
+          ? { caption_style: captionStyleOverride }
+          : { clear_caption_style: true }),
         timeline_segments: serializeSegmentsForCompare(segments),
         hook_items: serializeHookItemsForCompare(hookItems),
         audio_items: serializeAudioItemsForCompare(audioItems),
@@ -2616,13 +3953,26 @@ export function ClipEditorDialog({
 
   const sampleCaptionWords = activeCaptionState
     ? activeCaptionState.words.map((w, wi) => ({
-        text: activeCaptionStyle.uppercase ? w.word.toUpperCase() : w.word,
+        text: applyCaptionTextCase(w.word, activeCaptionStyle.text_case),
         isActive:
           activeCaptionStyle.active_word_highlight && wi === activeCaptionState.activeWordIndex,
       }))
     : null;
-  const activeCaptionEffectiveY = activeCaptionState?.item.y ?? captionY;
-  const activeCaptionEffectiveScale = activeCaptionState?.item.scale ?? captionScale;
+  const activeCaptionInterp = activeCaptionState
+    ? interpolateOverlayAtTime(
+        activeCaptionState.item.start_seconds,
+        activeCaptionState.item.end_seconds,
+        activeCaptionState.item.x ?? activeCaptionStyle.position_x,
+        activeCaptionState.item.y ?? captionY,
+        activeCaptionState.item.scale ?? captionScale,
+        activeCaptionState.item.keyframes,
+        playhead
+      )
+    : null;
+  const activeCaptionEffectiveX = activeCaptionInterp?.x ?? activeCaptionStyle.position_x;
+  const activeCaptionEffectiveY = activeCaptionInterp?.y ?? activeCaptionState?.item.y ?? captionY;
+  const activeCaptionEffectiveScale =
+    activeCaptionInterp?.scale ?? activeCaptionState?.item.scale ?? captionScale;
   const activeCaptionPreviewPx = Math.round(14 * activeCaptionEffectiveScale * 10) / 10;
 
   const studioWorkspace = (
@@ -2684,13 +4034,45 @@ export function ClipEditorDialog({
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             {error && (
-              <span className="hidden xl:inline-flex items-center gap-1.5 text-[11px] text-destructive bg-destructive/10 border border-destructive/25 rounded-lg px-2.5 py-1 max-w-[320px] truncate">
+              <span className="hidden xl:inline-flex items-center gap-1.5 text-[11px] text-destructive bg-destructive/10 border border-destructive/25 rounded-lg px-2.5 py-1 max-w-[260px] truncate">
                 <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                 {error}
               </span>
             )}
+
+            {/* Undo / Redo / Revert All History Controls */}
+            <div className="flex items-center gap-0.5 rounded-xl border border-border bg-secondary/45 p-0.5 mr-1">
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={!historyMeta.canUndo || saving}
+                title="Undo last edit (Ctrl+Z)"
+                className="h-7 w-7 rounded-lg flex items-center justify-center text-foreground/85 hover:bg-card hover:text-foreground disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleRedo}
+                disabled={!historyMeta.canRedo || saving}
+                title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+                className="h-7 w-7 rounded-lg flex items-center justify-center text-foreground/85 hover:bg-card hover:text-foreground disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleRevertAll}
+                disabled={!historyMeta.canRevert || saving}
+                title="Revert all unsaved edits back to the last saved state"
+                className="h-7 px-2 rounded-lg flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:bg-card hover:text-foreground disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span className="hidden md:inline">Revert</span>
+              </button>
+            </div>
 
             {saving && !instantSaveReady ? (
               <Button
@@ -3286,12 +4668,24 @@ export function ClipEditorDialog({
                       </div>
                     </div>
                   ) : thumbFrameSrc && thumbIsWideMode ? (
-                    <div className="relative h-full w-full overflow-hidden">
-                      <img
-                        src={thumbFrameSrc}
-                        alt="Cover blur bg"
-                        className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl opacity-75"
-                      />
+                    <div
+                      className="relative h-full w-full overflow-hidden"
+                      style={bgMode === "color" ? { backgroundColor: bgColor } : undefined}
+                    >
+                      {bgMode === "blur" && (
+                        <img
+                          src={thumbFrameSrc}
+                          alt="Cover blur bg"
+                          style={{
+                            filter:
+                              bgBlur >= 0.5
+                                ? `blur(${bgBlur}px) brightness(0.84)`
+                                : "brightness(0.92)",
+                            transform: bgBlur >= 0.5 ? "scale(1.18)" : "scale(1)",
+                          }}
+                          className="absolute inset-0 h-full w-full object-cover"
+                        />
+                      )}
                       <img
                         src={thumbFrameSrc}
                         alt="Cover wide fg"
@@ -3323,6 +4717,12 @@ export function ClipEditorDialog({
                     </div>
                   )}
                 </div>
+              ) : !activeSpan ? (
+                /* DEAD AIR / EMPTY BLACK SCREEN (plays pure black while music, hooks & captions continue!) */
+                <div
+                  onClick={togglePlayPause}
+                  className="h-full w-full bg-black cursor-pointer flex items-center justify-center"
+                />
               ) : isOnMainSegment ? (
                 /* LIVE PLAYABLE MAIN CLIP MONITOR (with Split / Wide / Fill + Hook + Live Word Captions) */
                 layoutMode === "split" ? (
@@ -3388,16 +4788,28 @@ export function ClipEditorDialog({
                     </div>
                   </div>
                 ) : isWideMode ? (
-                  <div className="relative h-full w-full overflow-hidden">
-                    <video
-                      key={`aux_wide_${activeMediaUrl}`}
-                      ref={auxVideoRef}
-                      src={activeMediaUrl}
-                      muted
-                      playsInline
-                      preload="auto"
-                      className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl brightness-75 pointer-events-none"
-                    />
+                  <div
+                    className="relative h-full w-full overflow-hidden"
+                    style={bgMode === "color" ? { backgroundColor: bgColor } : undefined}
+                  >
+                    {bgMode === "blur" && (
+                      <video
+                        key={`aux_wide_${activeMediaUrl}`}
+                        ref={auxVideoRef}
+                        src={activeMediaUrl}
+                        muted
+                        playsInline
+                        preload="auto"
+                        style={{
+                          filter:
+                            bgBlur >= 0.5
+                              ? `blur(${bgBlur}px) brightness(0.84)`
+                              : "brightness(0.92)",
+                          transform: bgBlur >= 0.5 ? "scale(1.18)" : "scale(1)",
+                        }}
+                        className="absolute inset-0 h-full w-full object-cover pointer-events-none"
+                      />
+                    )}
                     <video
                       key={`main_wide_${activeMediaUrl}`}
                       ref={mainVideoRef}
@@ -3485,16 +4897,28 @@ export function ClipEditorDialog({
                 const insObjPosY = `${Math.round((0.5 + 0.5 * insY) * 100)}%`;
 
                 return insUseBlur ? (
-                  <div className="relative h-full w-full overflow-hidden">
-                    <video
-                      key={`aux_ins_${activeMediaUrl}`}
-                      ref={auxVideoRef}
-                      src={activeMediaUrl}
-                      muted
-                      playsInline
-                      preload="auto"
-                      className="absolute inset-0 h-full w-full object-cover scale-125 blur-xl brightness-75 pointer-events-none"
-                    />
+                  <div
+                    className="relative h-full w-full overflow-hidden"
+                    style={bgMode === "color" ? { backgroundColor: bgColor } : undefined}
+                  >
+                    {bgMode === "blur" && (
+                      <video
+                        key={`aux_ins_${activeMediaUrl}`}
+                        ref={auxVideoRef}
+                        src={activeMediaUrl}
+                        muted
+                        playsInline
+                        preload="auto"
+                        style={{
+                          filter:
+                            bgBlur >= 0.5
+                              ? `blur(${bgBlur}px) brightness(0.84)`
+                              : "brightness(0.92)",
+                          transform: bgBlur >= 0.5 ? "scale(1.18)" : "scale(1)",
+                        }}
+                        className="absolute inset-0 h-full w-full object-cover pointer-events-none"
+                      />
+                    )}
                     <video
                       key={`ins_contain_${activeSegId}_${activeMediaUrl}`}
                       ref={mainVideoRef}
@@ -3625,22 +5049,34 @@ export function ClipEditorDialog({
                   );
                 })}
 
-              {/* LIVE TIMED HOOK BANNERS OVERLAY (visible on ANY clip & directly draggable up/down!) */}
+              {/* LIVE TIMED & KEYFRAMED HOOK BANNERS OVERLAY (2D draggable + object/head trackable!) */}
               {activeTab !== "thumbnail" &&
                 layoutMode !== "uncropped" &&
                 activeHookItems.map((hItem) => {
-                  const hVis = getHookBannerStyle(hItem.style, hItem.scale, 12.5);
+                  const interp = interpolateOverlayAtTime(
+                    hItem.start_seconds,
+                    hItem.end_seconds,
+                    hItem.x ?? 0.5,
+                    hItem.y,
+                    hItem.scale,
+                    hItem.keyframes,
+                    playhead
+                  ) ?? { x: hItem.x ?? 0.5, y: hItem.y, scale: hItem.scale };
+                  const hVis = getHookBannerStyle(hItem.style, interp.scale, 12.5);
                   const isHookSel = selectedHookId === hItem.id;
                   return (
                     <div
                       key={hItem.id}
-                      style={{ top: `${Math.round(hItem.y * 100)}%` }}
+                      style={{
+                        left: `${(interp.x * 100).toFixed(2)}%`,
+                        top: `${(interp.y * 100).toFixed(2)}%`,
+                      }}
                       onPointerDown={(e) => startPreviewOverlayDrag(e, "hook", hItem.id)}
-                      title="Drag up or down to reposition banner · click to edit"
-                      className="absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center cursor-ns-resize select-none group"
+                      title="Drag anywhere (X & Y) to reposition or keyframe banner · click to edit or track"
+                      className="absolute -translate-x-1/2 -translate-y-1/2 max-w-[90%] z-20 flex justify-center cursor-move select-none group"
                     >
                       <div
-                        className={`max-w-[94%] transition-shadow ${hVis.className} ${
+                        className={`transition-shadow ${hVis.className} ${
                           isHookSel
                             ? "ring-2 ring-amber-400 shadow-[0_0_0_4px_rgba(245,158,11,0.25)]"
                             : "group-hover:ring-2 group-hover:ring-amber-400/75"
@@ -3653,33 +5089,57 @@ export function ClipEditorDialog({
                   );
                 })}
 
-              {/* LIVE WORD-BY-WORD CAPTIONS OVERLAY (visible on ANY clip & directly draggable up/down!) */}
+              {/* LIVE WORD-BY-WORD KEYFRAMED & RICHLY STYLED CAPTIONS OVERLAY (2D draggable + object/head trackable!) */}
               {activeTab !== "thumbnail" &&
                 layoutMode !== "uncropped" &&
                 sampleCaptionWords && (
                   <div
-                    style={{ top: `${Math.round(activeCaptionEffectiveY * 100)}%` }}
+                    style={{
+                      left: `${(activeCaptionEffectiveX * 100).toFixed(2)}%`,
+                      top: `${(activeCaptionEffectiveY * 100).toFixed(2)}%`,
+                    }}
                     onPointerDown={(e) => {
-                      if (activeCaptionState) {
-                        setSelectedCaptionId(activeCaptionState.item.id);
+                      const targetCapId = activeCaptionState?.item.id;
+                      if (targetCapId) {
+                        setSelectedCaptionId(targetCapId);
                         setSelectedHookId(null);
+                        setSelectedShapeId(null);
                         setSelectedTransitionSegId(null);
                       }
-                      startPreviewOverlayDrag(e, "caption");
+                      startPreviewOverlayDrag(e, "caption", targetCapId);
                     }}
-                    title="Drag up or down to reposition captions · click to edit"
-                    className="absolute inset-x-3 -translate-y-1/2 z-20 flex justify-center cursor-ns-resize select-none group"
+                    title="Drag anywhere (X & Y) to reposition or keyframe captions · click to edit or track"
+                    className="absolute -translate-x-1/2 -translate-y-1/2 max-w-[92%] z-20 flex justify-center cursor-move select-none group"
                   >
                     <div
-                      className={`flex flex-wrap items-center justify-center gap-1 font-black tracking-tight text-center leading-tight px-2 py-0.5 rounded-lg transition-all ${
+                      className={`flex flex-wrap items-center justify-center gap-x-1 gap-y-0.5 text-center leading-tight transition-all ${
                         activeCaptionState && selectedCaptionId === activeCaptionState.item.id
-                          ? "ring-2 ring-sky-400 bg-black/20"
+                          ? "ring-2 ring-sky-400"
                           : "group-hover:ring-1 group-hover:ring-white/50"
                       }`}
                       style={{
+                        fontFamily: captionFontFamilyCss(activeCaptionStyle.font_name),
                         fontSize: `${activeCaptionPreviewPx}px`,
-                        textShadow:
-                          "0 2px 5px rgba(0,0,0,0.92), -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
+                        fontWeight: activeCaptionStyle.bold ? 900 : 500,
+                        fontStyle: activeCaptionStyle.italic ? "italic" : "normal",
+                        letterSpacing: `${(activeCaptionStyle.letter_spacing * 0.45).toFixed(2)}px`,
+                        backgroundColor:
+                          activeCaptionStyle.box_enabled && activeCaptionStyle.box_opacity > 0.01
+                            ? hexToRgbaCss(
+                                activeCaptionStyle.box_color_hex,
+                                activeCaptionStyle.box_opacity
+                              )
+                            : undefined,
+                        borderRadius: activeCaptionStyle.box_enabled
+                          ? `${Math.round(activeCaptionStyle.box_radius * 0.45)}px`
+                          : "8px",
+                        padding: activeCaptionStyle.box_enabled ? "4px 9px" : "2px 6px",
+                        textShadow: buildCaptionTextShadowCss(
+                          activeCaptionStyle.outline_width,
+                          activeCaptionStyle.outline_color_hex,
+                          activeCaptionStyle.shadow_depth,
+                          activeCaptionStyle.shadow_color_hex
+                        ),
                       }}
                     >
                       {sampleCaptionWords.map((w, idx) => (
@@ -3690,6 +5150,7 @@ export function ClipEditorDialog({
                               ? activeCaptionStyle.highlight_color_hex
                               : activeCaptionStyle.primary_color_hex,
                             transform: w.isActive ? "scale(1.08)" : undefined,
+                            display: "inline-block",
                           }}
                         >
                           {w.text}
@@ -3704,7 +5165,9 @@ export function ClipEditorDialog({
                 <span className="rounded-full bg-black/55 backdrop-blur-md px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-white/95 max-w-[82%] truncate">
                   {activeTab === "thumbnail"
                     ? `Cover · ${thumbTime.toFixed(1)}s`
-                    : activeSpan?.segment.label || title || "Clip"}
+                    : !activeSpan
+                      ? "Dead Air · Black"
+                      : activeSpan.segment.label || title || "Clip"}
                 </span>
                 {activeTab === "thumbnail" && (
                   <span className="rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] text-white/90 tabular-nums">
@@ -3886,20 +5349,37 @@ export function ClipEditorDialog({
                 </div>
 
                 <div className="surface-tray rounded-2xl p-3.5 space-y-3">
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <Label>Vertical Position (Y)</Label>
-                      <span className="tabular-nums text-muted-foreground">
-                        {Math.round(selectedHookItem.y * 100)}%
-                      </span>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <Label>Pos X</Label>
+                        <span className="tabular-nums text-muted-foreground">
+                          {Math.round((selectedHookItem.x ?? 0.5) * 100)}%
+                        </span>
+                      </div>
+                      <Slider
+                        min={0.08}
+                        max={0.92}
+                        step={0.01}
+                        value={[selectedHookItem.x ?? 0.5]}
+                        onValueChange={(v) => updateHookBanner(selectedHookItem.id, { x: v[0] })}
+                      />
                     </div>
-                    <Slider
-                      min={0.06}
-                      max={0.88}
-                      step={0.01}
-                      value={[selectedHookItem.y]}
-                      onValueChange={(v) => updateHookBanner(selectedHookItem.id, { y: v[0] })}
-                    />
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <Label>Pos Y</Label>
+                        <span className="tabular-nums text-muted-foreground">
+                          {Math.round(selectedHookItem.y * 100)}%
+                        </span>
+                      </div>
+                      <Slider
+                        min={0.06}
+                        max={0.88}
+                        step={0.01}
+                        value={[selectedHookItem.y]}
+                        onValueChange={(v) => updateHookBanner(selectedHookItem.id, { y: v[0] })}
+                      />
+                    </div>
                   </div>
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px]">
@@ -3917,6 +5397,153 @@ export function ClipEditorDialog({
                     />
                   </div>
                 </div>
+
+                {/* KEYFRAMES, OBJECT TRACKING & HEAD TRACKING FOR HOOK BANNER */}
+                {(() => {
+                  const hkfs = selectedHookItem.keyframes || [];
+                  const hasKfAtPh = hkfs.some((k) => Math.abs(k.t - playhead) <= 0.12);
+                  const isTrackingHook = trackingOverlayKey === `hook:${selectedHookItem.id}`;
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2.5 border border-amber-500/25">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <ScanFace className="h-3.5 w-3.5 text-amber-500" />
+                          <span className="text-xs font-semibold text-foreground">
+                            Keyframes &amp; Tracking
+                          </span>
+                        </div>
+                        <Badge variant="secondary" className="text-[9.5px] font-mono px-1.5 py-0">
+                          {hkfs.length} kf
+                        </Badge>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1">
+                        {(
+                          [
+                            { id: "above", label: "Above Head" },
+                            { id: "below", label: "Below" },
+                            { id: "center", label: "On Head" },
+                            { id: "keep", label: "Offset" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setHeadTrackAnchor(opt.id)}
+                            className={`rounded-lg py-1 px-1 text-[9.5px] font-medium border cursor-pointer transition-all ${
+                              headTrackAnchor === opt.id
+                                ? "bg-primary text-primary-foreground border-primary"
+                                : "bg-card/80 text-muted-foreground border-border hover:text-foreground"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-8 rounded-xl text-[11px] bg-amber-500 hover:bg-amber-400 text-[#181715] font-semibold"
+                          disabled={trackingOverlayKey !== null || saving}
+                          onClick={() =>
+                            void handleTrackOverlayElement(
+                              "hook",
+                              selectedHookItem.id,
+                              "head",
+                              headTrackAnchor
+                            )
+                          }
+                        >
+                          {isTrackingHook ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <ScanFace className="h-3.5 w-3.5" />
+                          )}
+                          Track Head
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 rounded-xl text-[11px]"
+                          disabled={trackingOverlayKey !== null || saving}
+                          onClick={() =>
+                            void handleTrackOverlayElement(
+                              "hook",
+                              selectedHookItem.id,
+                              "object",
+                              "center"
+                            )
+                          }
+                        >
+                          <Crosshair className="h-3.5 w-3.5" />
+                          Track Area
+                        </Button>
+                      </div>
+
+                      {overlayTrackStatusMsg && (
+                        <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                          {overlayTrackStatusMsg}
+                        </p>
+                      )}
+
+                      <div className="grid grid-cols-4 gap-1 pt-1 border-t border-border">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={hasKfAtPh ? "default" : "outline"}
+                          className="col-span-2 h-7 text-[10.5px] rounded-lg px-2"
+                          onClick={() =>
+                            hasKfAtPh
+                              ? removeHookKeyframeAtPlayhead(selectedHookItem.id)
+                              : addHookKeyframeAtPlayhead(selectedHookItem.id)
+                          }
+                        >
+                          <Diamond className="h-3 w-3" />
+                          {hasKfAtPh ? "Remove ◆" : "+ Keyframe"}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[10.5px] rounded-lg px-1"
+                          onClick={() => jumpToHookKeyframe(selectedHookItem, -1)}
+                          disabled={hkfs.length === 0}
+                        >
+                          <ArrowLeft className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[10.5px] rounded-lg px-1"
+                          onClick={() => jumpToHookKeyframe(selectedHookItem, 1)}
+                          disabled={hkfs.length === 0}
+                        >
+                          <ArrowRight className="h-3 w-3" />
+                        </Button>
+                      </div>
+
+                      {hkfs.length > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="w-full h-6 text-[10px] text-muted-foreground hover:text-foreground"
+                          onClick={() => {
+                            updateHookBanner(selectedHookItem.id, { keyframes: [] });
+                            setOverlayTrackStatusMsg(null);
+                          }}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Clear Keyframes
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="grid grid-cols-2 gap-2">
                   <Button
@@ -4022,23 +5649,40 @@ export function ClipEditorDialog({
                 </div>
 
                 <div className="surface-tray rounded-2xl p-3.5 space-y-3">
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <Label>Vertical Position (Y)</Label>
-                      <span className="tabular-nums text-muted-foreground">
-                        {Math.round((selectedCaptionItem.y ?? captionY) * 100)}%
-                      </span>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <Label>Pos X</Label>
+                        <span className="tabular-nums text-muted-foreground">
+                          {Math.round((selectedCaptionItem.x ?? activeCaptionStyle.position_x) * 100)}%
+                        </span>
+                      </div>
+                      <Slider
+                        min={0.08}
+                        max={0.92}
+                        step={0.01}
+                        value={[selectedCaptionItem.x ?? activeCaptionStyle.position_x]}
+                        onValueChange={(v) => updateCaptionBlock(selectedCaptionItem.id, { x: v[0] })}
+                      />
                     </div>
-                    <Slider
-                      min={0.12}
-                      max={0.92}
-                      step={0.01}
-                      value={[selectedCaptionItem.y ?? captionY]}
-                      onValueChange={(v) => {
-                        setCaptionY(v[0]);
-                        updateCaptionBlock(selectedCaptionItem.id, { y: v[0] });
-                      }}
-                    />
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <Label>Pos Y</Label>
+                        <span className="tabular-nums text-muted-foreground">
+                          {Math.round((selectedCaptionItem.y ?? captionY) * 100)}%
+                        </span>
+                      </div>
+                      <Slider
+                        min={0.08}
+                        max={0.92}
+                        step={0.01}
+                        value={[selectedCaptionItem.y ?? captionY]}
+                        onValueChange={(v) => {
+                          setCaptionY(v[0]);
+                          updateCaptionBlock(selectedCaptionItem.id, { y: v[0] });
+                        }}
+                      />
+                    </div>
                   </div>
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px]">
@@ -4056,6 +5700,167 @@ export function ClipEditorDialog({
                     />
                   </div>
                 </div>
+
+                {/* KEYFRAMES, OBJECT TRACKING & HEAD TRACKING FOR CAPTIONS */}
+                {(() => {
+                  const ckfs = selectedCaptionItem.keyframes || [];
+                  const hasKfAtPh = ckfs.some((k) => Math.abs(k.t - playhead) <= 0.12);
+                  const isTrackingCap =
+                    trackingOverlayKey === `caption:${selectedCaptionItem.id}` ||
+                    trackingOverlayKey === "caption:all";
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2.5 border border-sky-500/25">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <ScanFace className="h-3.5 w-3.5 text-sky-500" />
+                          <span className="text-xs font-semibold text-foreground">
+                            Keyframes &amp; Tracking
+                          </span>
+                        </div>
+                        <Badge variant="secondary" className="text-[9.5px] font-mono px-1.5 py-0">
+                          {ckfs.length} kf
+                        </Badge>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1">
+                        {(
+                          [
+                            { id: "above", label: "Above Head" },
+                            { id: "below", label: "Below" },
+                            { id: "center", label: "On Head" },
+                            { id: "keep", label: "Offset" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setHeadTrackAnchor(opt.id)}
+                            className={`rounded-lg py-1 px-1 text-[9.5px] font-medium border cursor-pointer transition-all ${
+                              headTrackAnchor === opt.id
+                                ? "bg-primary text-primary-foreground border-primary"
+                                : "bg-card/80 text-muted-foreground border-border hover:text-foreground"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-8 rounded-xl text-[11px] bg-sky-600 hover:bg-sky-500 text-white"
+                          disabled={trackingOverlayKey !== null || saving}
+                          onClick={() =>
+                            void handleTrackOverlayElement(
+                              "caption",
+                              selectedCaptionItem.id,
+                              "head",
+                              headTrackAnchor
+                            )
+                          }
+                        >
+                          {isTrackingCap ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <ScanFace className="h-3.5 w-3.5" />
+                          )}
+                          Track Head
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 rounded-xl text-[11px]"
+                          disabled={trackingOverlayKey !== null || saving}
+                          onClick={() =>
+                            void handleTrackOverlayElement(
+                              "caption",
+                              selectedCaptionItem.id,
+                              "object",
+                              "center"
+                            )
+                          }
+                        >
+                          <Crosshair className="h-3.5 w-3.5" />
+                          Track Area
+                        </Button>
+                      </div>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="w-full h-7 text-[10.5px] rounded-xl border-sky-500/35 text-sky-600 dark:text-sky-400"
+                        disabled={trackingOverlayKey !== null || saving}
+                        onClick={() => void handleTrackAllCaptionsToHead(headTrackAnchor)}
+                      >
+                        <ScanFace className="h-3 w-3" />
+                        Head-Track All Captions in Clip
+                      </Button>
+
+                      {overlayTrackStatusMsg && (
+                        <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                          {overlayTrackStatusMsg}
+                        </p>
+                      )}
+
+                      <div className="grid grid-cols-4 gap-1 pt-1 border-t border-border">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={hasKfAtPh ? "default" : "outline"}
+                          className="col-span-2 h-7 text-[10.5px] rounded-lg px-2"
+                          onClick={() =>
+                            hasKfAtPh
+                              ? removeCaptionKeyframeAtPlayhead(selectedCaptionItem.id)
+                              : addCaptionKeyframeAtPlayhead(selectedCaptionItem.id)
+                          }
+                        >
+                          <Diamond className="h-3 w-3" />
+                          {hasKfAtPh ? "Remove ◆" : "+ Keyframe"}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[10.5px] rounded-lg px-1"
+                          onClick={() => jumpToCaptionKeyframe(selectedCaptionItem, -1)}
+                          disabled={ckfs.length === 0}
+                        >
+                          <ArrowLeft className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[10.5px] rounded-lg px-1"
+                          onClick={() => jumpToCaptionKeyframe(selectedCaptionItem, 1)}
+                          disabled={ckfs.length === 0}
+                        >
+                          <ArrowRight className="h-3 w-3" />
+                        </Button>
+                      </div>
+
+                      {ckfs.length > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="w-full h-6 text-[10px] text-muted-foreground hover:text-foreground"
+                          onClick={() => {
+                            updateCaptionBlock(selectedCaptionItem.id, { keyframes: [] });
+                            setOverlayTrackStatusMsg(null);
+                          }}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Clear Keyframes
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="grid grid-cols-2 gap-2">
                   <Button
@@ -4122,6 +5927,63 @@ export function ClipEditorDialog({
                     maxLength={120}
                     className="h-9 text-xs"
                   />
+                </div>
+
+                {/* BEAT POINTS & WAVEFORM ALIGNMENT */}
+                <div className="surface-tray rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
+                      <Label className="text-[11.5px]">Beat Points</Label>
+                    </div>
+                    <span className="text-[10px] font-mono tabular-nums text-muted-foreground">
+                      {(selectedAudioItem.beats || []).length} marked
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7.5 text-[11px] rounded-xl border-amber-500/40 text-amber-600 dark:text-amber-300"
+                      onClick={() => toggleBeatAtPlayhead(selectedAudioItem.id)}
+                    >
+                      <Plus className="h-3 w-3" />
+                      Beat at Playhead (M)
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7.5 text-[11px] rounded-xl"
+                      disabled={detectingBeatsId === selectedAudioItem.id}
+                      onClick={() => void autoDetectBeatsForAudio(selectedAudioItem.id)}
+                    >
+                      {detectingBeatsId === selectedAudioItem.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 text-amber-400" />
+                      )}
+                      Auto-Detect
+                    </Button>
+                  </div>
+                  {(selectedAudioItem.beats || []).length > 0 && (
+                    <div className="flex items-center justify-between pt-1 border-t border-border/60">
+                      <span className="text-[9.5px] text-muted-foreground">
+                        Click a dot to seek · Right-click to delete
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => clearBeatsForAudio(selectedAudioItem.id)}
+                        className="text-[10px] text-muted-foreground hover:text-destructive cursor-pointer"
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                  )}
+                  <p className="text-[9.5px] text-muted-foreground leading-relaxed">
+                    Tap <span className="font-mono font-semibold text-foreground">M</span> while playing to drop beats. Drag video clips forward to create black dead air and snap cleanly onto any beat.
+                  </p>
                 </div>
 
                 <div className="surface-tray rounded-2xl p-3.5 space-y-3">
@@ -4326,29 +6188,38 @@ export function ClipEditorDialog({
                       </div>
 
                       <p className="text-[10.5px] text-muted-foreground leading-relaxed">
-                        Place the shape over any area (license plate, face, logo) and click{" "}
-                        <span className="font-semibold text-foreground">Track Area</span> to auto-follow it with keyframes.
+                        Place the shape over any area and click{" "}
+                        <span className="font-semibold text-foreground">Track Area</span>, or click{" "}
+                        <span className="font-semibold text-foreground">Track Head</span> to auto-lock onto a moving face/head.
                       </p>
 
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="w-full h-8 rounded-xl text-xs bg-violet-600 hover:bg-violet-500 text-white"
-                        onClick={() => handleTrackSelectedShape(selectedShapeItem)}
-                        disabled={isTrackingThis || saving}
-                      >
-                        {isTrackingThis ? (
-                          <>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-8 rounded-xl text-[11px] bg-violet-600 hover:bg-violet-500 text-white"
+                          onClick={() => handleTrackSelectedShape(selectedShapeItem, "object", "center")}
+                          disabled={isTrackingThis || saving}
+                        >
+                          {isTrackingThis ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            Tracking area...
-                          </>
-                        ) : (
-                          <>
+                          ) : (
                             <Crosshair className="h-3.5 w-3.5" />
-                            Track Selected Area
-                          </>
-                        )}
-                      </Button>
+                          )}
+                          Track Area
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 rounded-xl text-[11px] border-violet-500/40 text-violet-600 dark:text-violet-300"
+                          onClick={() => handleTrackSelectedShape(selectedShapeItem, "head", "center")}
+                          disabled={isTrackingThis || saving}
+                        >
+                          <ScanFace className="h-3.5 w-3.5" />
+                          Track Head
+                        </Button>
+                      </div>
 
                       {trackStatusMsg && (
                         <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
@@ -4838,6 +6709,56 @@ export function ClipEditorDialog({
                   );
                 })()}
 
+                {/* 1-Click Whisper Auto-Captions for This Added Clip */}
+                {(() => {
+                  const selSpan = spans.find((sp) => sp.segment.id === selectedSegment.id);
+                  const existingCapCount = selSpan
+                    ? displayedCaptionItems.filter((c) => {
+                        const mid = 0.5 * (c.start_seconds + c.end_seconds);
+                        return mid >= selSpan.timelineStart - 0.04 && mid <= selSpan.timelineEnd + 0.04;
+                      }).length
+                    : 0;
+                  const isBusy = transcribingSegId === selectedSegment.id;
+                  return (
+                    <div className="surface-tray rounded-2xl p-3.5 space-y-2 border border-sky-500/20">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Captions className="h-3.5 w-3.5 text-sky-500" />
+                          <span className="text-xs font-semibold text-foreground">Auto-Captions</span>
+                        </div>
+                        <Badge variant="secondary" className="text-[9.5px] font-mono px-1.5 py-0">
+                          {existingCapCount} blocks
+                        </Badge>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={existingCapCount > 0 ? "outline" : "default"}
+                        className="w-full h-8 rounded-xl text-xs"
+                        onClick={() => handleAutoCaptionSegment(selectedSegment)}
+                        disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                      >
+                        {isBusy ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Transcribing clip...
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="h-3.5 w-3.5" />
+                            {existingCapCount > 0 ? "Re-run Auto-Captions" : "Generate Auto-Captions"}
+                          </>
+                        )}
+                      </Button>
+                      {captionStatusMsg && (
+                        <p className="text-[10px] text-sky-600 dark:text-sky-400 font-medium">
+                          {captionStatusMsg}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <div className="space-y-1.5">
                   <Label className="text-[11px]">Timeline Order</Label>
                   <div className="grid grid-cols-2 gap-2">
@@ -5005,6 +6926,81 @@ export function ClipEditorDialog({
                       >
                         Apply Zoom &amp; Pan to All Clips
                       </Button>
+
+                      {/* Canvas Background Color & Blur Strength */}
+                      <div className="pt-2.5 border-t border-border space-y-2">
+                        <div className="flex items-center justify-between">
+                          <Label className="text-[11px] flex items-center gap-1.5">
+                            <Palette className="h-3.5 w-3.5 text-amber-500" />
+                            Background
+                          </Label>
+                          <div className="flex rounded-lg border border-border bg-card p-0.5 gap-0.5">
+                            {(
+                              [
+                                { id: "blur", label: "Blur" },
+                                { id: "color", label: "Color" },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setBgMode(opt.id)}
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-medium cursor-pointer ${
+                                  bgMode === opt.id
+                                    ? "bg-primary text-primary-foreground"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        {bgMode === "blur" ? (
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[10.5px]">
+                              <Label>Blur Strength</Label>
+                              <span className="font-mono tabular-nums text-muted-foreground">
+                                {bgBlur.toFixed(0)}px
+                              </span>
+                            </div>
+                            <Slider
+                              min={0}
+                              max={40}
+                              step={1}
+                              value={[bgBlur]}
+                              onValueChange={(v) => setBgBlur(v[0])}
+                            />
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[10.5px]">
+                              <Label>Color</Label>
+                              <input
+                                type="color"
+                                value={bgColor}
+                                onChange={(e) => setBgColor(e.target.value)}
+                                className="h-4.5 w-6 rounded border border-border bg-transparent cursor-pointer p-0"
+                              />
+                            </div>
+                            <div className="grid grid-cols-8 gap-1">
+                              {BG_COLOR_SWATCHES.map((hex) => (
+                                <button
+                                  key={`ibg_${hex}`}
+                                  type="button"
+                                  onClick={() => setBgColor(hex)}
+                                  style={{ backgroundColor: hex }}
+                                  className={`h-4.5 rounded-md border cursor-pointer ${
+                                    bgColor.toLowerCase() === hex.toLowerCase()
+                                      ? "ring-2 ring-amber-400 border-white"
+                                      : "border-border"
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   );
                 })()}
@@ -5264,12 +7260,72 @@ export function ClipEditorDialog({
                           <span className="text-xs font-semibold text-foreground">
                             Word Captions ({displayedCaptionItems.length})
                           </span>
-                          <Switch
-                            checked={captionEnabled}
-                            onCheckedChange={setCaptionEnabled}
-                            disabled={saving || layoutMode === "uncropped"}
-                          />
+                          <div className="flex items-center gap-2">
+                            <select
+                              aria-label="Auto-Caption Language"
+                              value={captionLanguage}
+                              onChange={(e) => setCaptionLanguage(e.target.value)}
+                              disabled={transcribingSegId !== null || saving}
+                              title="Whisper transcription language (English prevents foreign hallucinations on noise/music)"
+                              className="h-6 rounded-lg border border-border bg-card px-1.5 text-[10px] text-foreground focus:outline-none cursor-pointer"
+                            >
+                              <option value="en">English</option>
+                              <option value="auto">Auto-Detect</option>
+                              <option value="es">Spanish</option>
+                              <option value="fr">French</option>
+                              <option value="de">German</option>
+                              <option value="pt">Portuguese</option>
+                              <option value="tl">Tagalog</option>
+                              <option value="ja">Japanese</option>
+                              <option value="ko">Korean</option>
+                            </select>
+                            <Switch
+                              checked={captionEnabled}
+                              onCheckedChange={setCaptionEnabled}
+                              disabled={saving || layoutMode === "uncropped"}
+                            />
+                          </div>
                         </div>
+
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="default"
+                            className="h-7 px-2 text-[10px] rounded-lg"
+                            onClick={() => {
+                              const target = activeSpan?.segment ?? selectedSegment;
+                              if (target) void handleAutoCaptionSegment(target);
+                            }}
+                            disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                            title="Run local Whisper auto-captions on the clip under the playhead"
+                          >
+                            {transcribingSegId !== null ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            Auto-Caption Clip
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-[10px] rounded-lg"
+                            onClick={() => void handleAutoCaptionAllClips(true)}
+                            disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                            title="Auto-caption every clip on the timeline that doesn't have captions yet"
+                          >
+                            <Captions className="h-3 w-3 text-sky-500" />
+                            Caption All Clips
+                          </Button>
+                        </div>
+
+                        {captionStatusMsg && (
+                          <p className="text-[10px] text-sky-600 dark:text-sky-400 font-medium">
+                            {captionStatusMsg}
+                          </p>
+                        )}
 
                         <div className="flex items-center justify-between gap-1.5">
                           <Button
@@ -5349,8 +7405,8 @@ export function ClipEditorDialog({
                                   </span>
                                 </div>
                                 <Slider
-                                  min={0.18}
-                                  max={0.9}
+                                  min={0.1}
+                                  max={0.92}
                                   step={0.01}
                                   value={[captionY]}
                                   onValueChange={(v) => setCaptionY(v[0])}
@@ -5371,6 +7427,325 @@ export function ClipEditorDialog({
                                   onValueChange={(v) => setCaptionScale(v[0])}
                                 />
                               </div>
+                            </div>
+
+                            {/* CUSTOM CAPTION STYLE STUDIO & HEAD TRACKING */}
+                            <div className="pt-2.5 border-t border-border space-y-3">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-semibold text-foreground flex items-center gap-1.5">
+                                  <Palette className="h-3.5 w-3.5 text-sky-500" />
+                                  Custom Style Studio
+                                </span>
+                                {Object.keys(captionStyleOverride).length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setCaptionStyleOverride({})}
+                                    className="text-[10px] text-muted-foreground hover:text-foreground cursor-pointer inline-flex items-center gap-1"
+                                  >
+                                    <RotateCcw className="h-2.5 w-2.5" />
+                                    Reset
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* Font Family + Bold / Italic / Case */}
+                              <div className="space-y-2">
+                                <div className="flex items-center gap-1.5">
+                                  <select
+                                    aria-label="Caption Font"
+                                    value={activeCaptionStyle.font_name}
+                                    onChange={(e) => updateCaptionStyleField({ font_name: e.target.value })}
+                                    className="flex-1 h-7 rounded-lg border border-border bg-card px-2 text-[11px] text-foreground focus:outline-none cursor-pointer"
+                                  >
+                                    {captionFontChoices.map((fn) => (
+                                      <option key={fn} value={fn}>
+                                        {fn}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateCaptionStyleField({ bold: !activeCaptionStyle.bold })}
+                                    title="Bold"
+                                    className={`h-7 w-7 rounded-lg border text-[11px] font-black cursor-pointer ${
+                                      activeCaptionStyle.bold
+                                        ? "bg-primary text-primary-foreground border-primary"
+                                        : "bg-card text-muted-foreground border-border"
+                                    }`}
+                                  >
+                                    B
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateCaptionStyleField({ italic: !activeCaptionStyle.italic })}
+                                    title="Italic"
+                                    className={`h-7 w-7 rounded-lg border text-[11px] italic font-serif cursor-pointer ${
+                                      activeCaptionStyle.italic
+                                        ? "bg-primary text-primary-foreground border-primary"
+                                        : "bg-card text-muted-foreground border-border"
+                                    }`}
+                                  >
+                                    I
+                                  </button>
+                                </div>
+
+                                <div className="grid grid-cols-4 gap-1">
+                                  {(
+                                    [
+                                      { id: "upper", label: "UPPER" },
+                                      { id: "normal", label: "Normal" },
+                                      { id: "lower", label: "lower" },
+                                    ] as { id: TextCase; label: string }[]
+                                  ).map((tc) => (
+                                    <button
+                                      key={tc.id}
+                                      type="button"
+                                      onClick={() => updateCaptionStyleField({ text_case: tc.id })}
+                                      className={`rounded-lg py-1 text-[9.5px] font-medium border cursor-pointer ${
+                                        activeCaptionStyle.text_case === tc.id
+                                          ? "bg-primary text-primary-foreground border-primary"
+                                          : "bg-card/80 text-muted-foreground border-border"
+                                      }`}
+                                    >
+                                      {tc.label}
+                                    </button>
+                                  ))}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateCaptionStyleField({
+                                        active_word_highlight: !activeCaptionStyle.active_word_highlight,
+                                      })
+                                    }
+                                    title="Highlight active spoken word"
+                                    className={`rounded-lg py-1 text-[9.5px] font-medium border cursor-pointer ${
+                                      activeCaptionStyle.active_word_highlight
+                                        ? "bg-amber-500 text-[#181715] border-amber-400 font-semibold"
+                                        : "bg-card/80 text-muted-foreground border-border"
+                                    }`}
+                                  >
+                                    Word Pop
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Text Color + Highlight Color */}
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between text-[10.5px]">
+                                  <Label>Text Color</Label>
+                                  <input
+                                    type="color"
+                                    value={activeCaptionStyle.primary_color_hex}
+                                    onChange={(e) =>
+                                      updateCaptionStyleField({ primary_color_hex: e.target.value })
+                                    }
+                                    className="h-4.5 w-6 rounded border border-border bg-transparent cursor-pointer p-0"
+                                  />
+                                </div>
+                                <div className="grid grid-cols-8 gap-1">
+                                  {CAPTION_COLOR_SWATCHES.map((hex) => (
+                                    <button
+                                      key={`txt_${hex}`}
+                                      type="button"
+                                      onClick={() => updateCaptionStyleField({ primary_color_hex: hex })}
+                                      style={{ backgroundColor: hex }}
+                                      className={`h-4.5 rounded-md border cursor-pointer ${
+                                        activeCaptionStyle.primary_color_hex.toLowerCase() === hex.toLowerCase()
+                                          ? "ring-2 ring-sky-500 border-white"
+                                          : "border-border"
+                                      }`}
+                                    />
+                                  ))}
+                                </div>
+
+                                <div className="flex items-center justify-between text-[10.5px] pt-1">
+                                  <Label>Active Word Highlight</Label>
+                                  <input
+                                    type="color"
+                                    value={activeCaptionStyle.highlight_color_hex}
+                                    onChange={(e) =>
+                                      updateCaptionStyleField({ highlight_color_hex: e.target.value })
+                                    }
+                                    className="h-4.5 w-6 rounded border border-border bg-transparent cursor-pointer p-0"
+                                  />
+                                </div>
+                                <div className="grid grid-cols-8 gap-1">
+                                  {CAPTION_COLOR_SWATCHES.map((hex) => (
+                                    <button
+                                      key={`hi_${hex}`}
+                                      type="button"
+                                      onClick={() => updateCaptionStyleField({ highlight_color_hex: hex })}
+                                      style={{ backgroundColor: hex }}
+                                      className={`h-4.5 rounded-md border cursor-pointer ${
+                                        activeCaptionStyle.highlight_color_hex.toLowerCase() === hex.toLowerCase()
+                                          ? "ring-2 ring-amber-400 border-white"
+                                          : "border-border"
+                                      }`}
+                                    />
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Outline, Shadow & Letter Spacing */}
+                              <div className="grid grid-cols-2 gap-2.5">
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[10px]">
+                                    <Label>Outline ({activeCaptionStyle.outline_width.toFixed(0)})</Label>
+                                    <input
+                                      type="color"
+                                      value={activeCaptionStyle.outline_color_hex}
+                                      onChange={(e) =>
+                                        updateCaptionStyleField({ outline_color_hex: e.target.value })
+                                      }
+                                      className="h-3.5 w-4 rounded border border-border bg-transparent cursor-pointer p-0"
+                                    />
+                                  </div>
+                                  <Slider
+                                    min={0}
+                                    max={12}
+                                    step={1}
+                                    value={[activeCaptionStyle.outline_width]}
+                                    onValueChange={(v) => updateCaptionStyleField({ outline_width: v[0] })}
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[10px]">
+                                    <Label>Shadow ({activeCaptionStyle.shadow_depth.toFixed(0)})</Label>
+                                    <input
+                                      type="color"
+                                      value={activeCaptionStyle.shadow_color_hex}
+                                      onChange={(e) =>
+                                        updateCaptionStyleField({ shadow_color_hex: e.target.value })
+                                      }
+                                      className="h-3.5 w-4 rounded border border-border bg-transparent cursor-pointer p-0"
+                                    />
+                                  </div>
+                                  <Slider
+                                    min={0}
+                                    max={8}
+                                    step={1}
+                                    value={[activeCaptionStyle.shadow_depth]}
+                                    onValueChange={(v) => updateCaptionStyleField({ shadow_depth: v[0] })}
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2.5">
+                                <div className="space-y-1">
+                                  <div className="flex justify-between text-[10px]">
+                                    <Label>Letter Spacing</Label>
+                                    <span className="tabular-nums text-muted-foreground">
+                                      {activeCaptionStyle.letter_spacing.toFixed(1)}
+                                    </span>
+                                  </div>
+                                  <Slider
+                                    min={0}
+                                    max={6}
+                                    step={0.5}
+                                    value={[activeCaptionStyle.letter_spacing]}
+                                    onValueChange={(v) => updateCaptionStyleField({ letter_spacing: v[0] })}
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="flex justify-between text-[10px]">
+                                    <Label>Default X</Label>
+                                    <span className="tabular-nums text-muted-foreground">
+                                      {Math.round(activeCaptionStyle.position_x * 100)}%
+                                    </span>
+                                  </div>
+                                  <Slider
+                                    min={0.12}
+                                    max={0.88}
+                                    step={0.01}
+                                    value={[activeCaptionStyle.position_x]}
+                                    onValueChange={(v) => updateCaptionStyleField({ position_x: v[0] })}
+                                  />
+                                </div>
+                              </div>
+
+                              {/* Background Pill / Box Backdrop */}
+                              <div className="rounded-xl bg-card/70 border border-border/70 p-2.5 space-y-2">
+                                <div className="flex items-center justify-between">
+                                  <Label className="text-[10.5px]">Background Pill / Box</Label>
+                                  <div className="flex items-center gap-2">
+                                    {activeCaptionStyle.box_enabled && (
+                                      <input
+                                        type="color"
+                                        value={activeCaptionStyle.box_color_hex}
+                                        onChange={(e) =>
+                                          updateCaptionStyleField({ box_color_hex: e.target.value })
+                                        }
+                                        className="h-4 w-5 rounded border border-border bg-transparent cursor-pointer p-0"
+                                      />
+                                    )}
+                                    <Switch
+                                      checked={activeCaptionStyle.box_enabled}
+                                      onCheckedChange={(checked) =>
+                                        updateCaptionStyleField({
+                                          box_enabled: checked,
+                                          box_opacity:
+                                            checked && activeCaptionStyle.box_opacity < 0.1
+                                              ? 0.8
+                                              : activeCaptionStyle.box_opacity,
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                </div>
+                                {activeCaptionStyle.box_enabled && (
+                                  <div className="grid grid-cols-2 gap-2.5 pt-1">
+                                    <div className="space-y-1">
+                                      <div className="flex justify-between text-[10px]">
+                                        <Label>Opacity</Label>
+                                        <span className="tabular-nums text-muted-foreground">
+                                          {Math.round(activeCaptionStyle.box_opacity * 100)}%
+                                        </span>
+                                      </div>
+                                      <Slider
+                                        min={0.1}
+                                        max={1}
+                                        step={0.05}
+                                        value={[activeCaptionStyle.box_opacity]}
+                                        onValueChange={(v) => updateCaptionStyleField({ box_opacity: v[0] })}
+                                      />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <div className="flex justify-between text-[10px]">
+                                        <Label>Roundness</Label>
+                                        <span className="tabular-nums text-muted-foreground">
+                                          {activeCaptionStyle.box_radius}px
+                                        </span>
+                                      </div>
+                                      <Slider
+                                        min={0}
+                                        max={40}
+                                        step={2}
+                                        value={[activeCaptionStyle.box_radius]}
+                                        onValueChange={(v) => updateCaptionStyleField({ box_radius: v[0] })}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* 1-Click Head Track All Captions */}
+                              {displayedCaptionItems.length > 0 && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="w-full h-7.5 text-[10.5px] rounded-xl border-sky-500/35 text-sky-600 dark:text-sky-400"
+                                  disabled={trackingOverlayKey !== null || saving}
+                                  onClick={() => void handleTrackAllCaptionsToHead("below")}
+                                >
+                                  {trackingOverlayKey === "caption:all" ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <ScanFace className="h-3.5 w-3.5" />
+                                  )}
+                                  Head-Track All Captions
+                                </Button>
+                              )}
                             </div>
                           </div>
                         )}
@@ -5595,6 +7970,91 @@ export function ClipEditorDialog({
                               Apply Zoom &amp; Pan to All Clips
                             </Button>
                           )}
+
+                          {/* CANVAS BACKGROUND: ADJUSTABLE BLUR OR SOLID COLOR */}
+                          <div className="pt-2.5 border-t border-border space-y-2.5">
+                            <div className="flex items-center justify-between">
+                              <Label className="text-[11px] flex items-center gap-1.5">
+                                <Palette className="h-3.5 w-3.5 text-amber-500" />
+                                Canvas Background
+                              </Label>
+                              <div className="flex rounded-lg border border-border bg-card p-0.5 gap-0.5">
+                                {(
+                                  [
+                                    { id: "blur", label: "Blur" },
+                                    { id: "color", label: "Color" },
+                                  ] as const
+                                ).map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => setBgMode(opt.id)}
+                                    className={`px-2 py-0.5 rounded-md text-[10px] font-medium cursor-pointer transition-colors ${
+                                      bgMode === opt.id
+                                        ? "bg-primary text-primary-foreground"
+                                        : "text-muted-foreground hover:text-foreground"
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {bgMode === "blur" ? (
+                              <div className="space-y-1">
+                                <div className="flex justify-between text-[10.5px]">
+                                  <Label>Blur Strength</Label>
+                                  <span className="font-mono tabular-nums text-muted-foreground">
+                                    {bgBlur.toFixed(0)}px
+                                  </span>
+                                </div>
+                                <Slider
+                                  min={0}
+                                  max={40}
+                                  step={1}
+                                  value={[bgBlur]}
+                                  onValueChange={(v) => setBgBlur(v[0])}
+                                />
+                              </div>
+                            ) : (
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between text-[10.5px]">
+                                  <Label>Background Color</Label>
+                                  <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground cursor-pointer">
+                                    <span>{bgColor.toUpperCase()}</span>
+                                    <input
+                                      type="color"
+                                      value={bgColor}
+                                      onChange={(e) => setBgColor(e.target.value)}
+                                      className="h-4.5 w-6 rounded border border-border bg-transparent cursor-pointer p-0"
+                                    />
+                                  </label>
+                                </div>
+                                <div className="grid grid-cols-8 gap-1">
+                                  {BG_COLOR_SWATCHES.map((hex) => (
+                                    <button
+                                      key={`bg_${hex}`}
+                                      type="button"
+                                      onClick={() => setBgColor(hex)}
+                                      style={{ backgroundColor: hex }}
+                                      title={hex}
+                                      className={`h-5 rounded-md border cursor-pointer transition-transform ${
+                                        bgColor.toLowerCase() === hex.toLowerCase()
+                                          ? "ring-2 ring-amber-400 scale-105 border-white"
+                                          : "border-border hover:scale-105"
+                                      }`}
+                                    />
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                            {cropZoom >= 0.995 && layoutMode === "fill" && (
+                              <p className="text-[9.5px] text-muted-foreground">
+                                Zoom out below 1.0x (or pick Wide Blur) to see the background behind your video.
+                              </p>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -6108,6 +8568,25 @@ export function ClipEditorDialog({
                 type="button"
                 size="sm"
                 variant="outline"
+                className="h-6 px-2 text-[10.5px] rounded-lg gap-1 border-sky-500/35 text-sky-600 dark:text-sky-400"
+                onClick={() => {
+                  const target = activeSpan?.segment ?? selectedSegment;
+                  if (target) void handleAutoCaptionSegment(target);
+                }}
+                disabled={transcribingSegId !== null || saving || layoutMode === "uncropped"}
+                title="Generate Whisper word-by-word auto-captions for the current clip under the playhead"
+              >
+                {transcribingSegId !== null ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Captions className="h-3 w-3" />
+                )}
+                {transcribingSegId !== null ? "Captioning..." : "Auto-Caps"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
                 className="h-6 px-2 text-[10.5px] rounded-lg gap-1"
                 onClick={() => addShapeAt(playhead, "rounded")}
                 disabled={saving || layoutMode === "uncropped"}
@@ -6132,6 +8611,20 @@ export function ClipEditorDialog({
                 )}
                 Music
               </Button>
+              {audioItems.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[10.5px] rounded-lg gap-1 border-amber-500/40 text-amber-600 dark:text-amber-300"
+                  onClick={() => toggleBeatAtPlayhead()}
+                  disabled={saving}
+                  title="Add or remove a Beat Point at the orange playhead (Shortcut: M)"
+                >
+                  <span className="h-2 w-2 rounded-full bg-amber-400" />
+                  Beat (M)
+                </Button>
+              )}
 
               {insertedCount > 0 && (
                 <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
@@ -6241,7 +8734,7 @@ export function ClipEditorDialog({
                   <Plus className="h-3 w-3" />
                 </button>
               </div>
-              <div className="flex-1 px-1.5 flex items-center justify-between gap-1 font-medium text-foreground/85 border-b border-border/60">
+              <div className="flex-1 min-h-[54px] px-1.5 flex items-center justify-between gap-1 font-medium text-foreground/85">
                 <span className="inline-flex items-center gap-1">
                   <Film className="h-3 w-3" />
                   Video
@@ -6250,24 +8743,45 @@ export function ClipEditorDialog({
                   {segments.length}
                 </span>
               </div>
-              <div className="h-8 px-1.5 flex items-center justify-between gap-1">
-                <span className="inline-flex items-center gap-1 font-medium">
-                  <Music className="h-3 w-3 text-emerald-500/90" />
-                  Music
-                </span>
-                <button
-                  type="button"
-                  onClick={() => audioUploadInputRef.current?.click()}
-                  disabled={uploadingAudio || saving}
-                  title="Upload external music track"
-                  className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
-                >
-                  {uploadingAudio ? (
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  ) : (
-                    <Plus className="h-3 w-3" />
-                  )}
-                </button>
+              {/* Vertical Drag Handle to Extend / Shrink Music Waveform Track Height */}
+              <div
+                onPointerDown={startMusicTrackResize}
+                onDoubleClick={() => setMusicTrackHeight(56)}
+                title="Drag up/down to expand audio waveform height · double-click to reset"
+                className={`h-1.5 shrink-0 cursor-row-resize flex items-center justify-center border-y border-border/70 transition-colors ${
+                  resizingPanel === "music" ? "bg-emerald-500/45" : "hover:bg-emerald-500/30"
+                }`}
+              >
+                <div className="h-[2px] w-6 rounded-full bg-border" />
+              </div>
+              <div
+                style={{ height: `${musicTrackHeight}px` }}
+                className="shrink-0 px-1.5 flex flex-col justify-center gap-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="inline-flex items-center gap-1 font-medium">
+                    <Music className="h-3 w-3 text-emerald-500/90" />
+                    Music
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => audioUploadInputRef.current?.click()}
+                    disabled={uploadingAudio || saving}
+                    title="Upload external music track"
+                    className="h-4 w-4 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
+                  >
+                    {uploadingAudio ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3 w-3" />
+                    )}
+                  </button>
+                </div>
+                {timelineBeats.length > 0 && (
+                  <span className="text-[8.5px] font-mono text-amber-500 dark:text-amber-400 truncate">
+                    ● {timelineBeats.length} beat{timelineBeats.length === 1 ? "" : "s"}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -6290,8 +8804,8 @@ export function ClipEditorDialog({
                 style={{ width: `${timelineZoom * 100}%`, minWidth: "100%" }}
                 className="h-full flex flex-col relative"
               >
-                {/* Background Subtle Vertical Grid Lines aligned to Ruler Marks */}
-                <div className="pointer-events-none absolute inset-0 z-0">
+                {/* Background Subtle Vertical Grid Lines aligned to Ruler Marks + Golden Beat Guide Lines */}
+                <div className="pointer-events-none absolute inset-0 z-[5]">
                   {rulerMarks.map((m) => (
                     <div
                       key={`grid_${m.sec}`}
@@ -6299,6 +8813,16 @@ export function ClipEditorDialog({
                       className="absolute top-6 bottom-0 w-px bg-border/35"
                     />
                   ))}
+                  {timelineBeats.map((bt, bi) => {
+                    const bPct = Math.max(0, Math.min(100, (bt.timelineTime / totalDuration) * 100));
+                    return (
+                      <div
+                        key={`beat_guide_${bt.audioId}_${bi}`}
+                        style={{ left: `${bPct}%` }}
+                        className="absolute top-6 bottom-0 w-px border-l border-dashed border-amber-400/45"
+                      />
+                    );
+                  })}
                 </div>
 
                 {/* Click-and-Drag Time Ruler */}
@@ -6407,7 +8931,28 @@ export function ClipEditorDialog({
 
                         <span className="px-2.5 text-[10px] font-medium text-foreground truncate flex-1 pointer-events-none">
                           {hItem.text || "Hook Banner"}
+                          {(hItem.keyframes?.length ?? 0) > 0 ? ` · ${hItem.keyframes!.length}◆` : ""}
                         </span>
+
+                        {(hItem.keyframes || []).map((kf, ki) => {
+                          const hSpanDur = Math.max(0.1, hItem.end_seconds - hItem.start_seconds);
+                          const kfFrac = (kf.t - hItem.start_seconds) / hSpanDur;
+                          if (kfFrac < -0.02 || kfFrac > 1.02) return null;
+                          return (
+                            <span
+                              key={`${hItem.id}_hkf_${ki}`}
+                              style={{ left: `${Math.max(2, Math.min(98, kfFrac * 100))}%` }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedHookId(hItem.id);
+                                seekToPlayhead(kf.t);
+                              }}
+                              title={`Hook keyframe @ ${formatTimecode(kf.t)}`}
+                              className="absolute bottom-0.5 -translate-x-1/2 h-1.5 w-1.5 rotate-45 bg-amber-300 border border-black/50 cursor-pointer z-25"
+                            />
+                          );
+                        })}
 
                         <button
                           type="button"
@@ -6487,7 +9032,28 @@ export function ClipEditorDialog({
 
                           <span className="px-1.5 text-[9.5px] font-medium text-foreground truncate flex-1 pointer-events-none">
                             {cItem.text}
+                            {(cItem.keyframes?.length ?? 0) > 0 ? ` · ${cItem.keyframes!.length}◆` : ""}
                           </span>
+
+                          {(cItem.keyframes || []).map((kf, ki) => {
+                            const cSpanDur = Math.max(0.1, cItem.end_seconds - cItem.start_seconds);
+                            const kfFrac = (kf.t - cItem.start_seconds) / cSpanDur;
+                            if (kfFrac < -0.02 || kfFrac > 1.02) return null;
+                            return (
+                              <span
+                                key={`${cItem.id}_ckf_${ki}`}
+                                style={{ left: `${Math.max(2, Math.min(98, kfFrac * 100))}%` }}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedCaptionId(cItem.id);
+                                  seekToPlayhead(kf.t);
+                                }}
+                                title={`Caption keyframe @ ${formatTimecode(kf.t)}`}
+                                className="absolute bottom-0.5 -translate-x-1/2 h-1.5 w-1.5 rotate-45 bg-amber-300 border border-black/50 cursor-pointer z-25"
+                              />
+                            );
+                          })}
 
                           <button
                             type="button"
@@ -6617,8 +9183,8 @@ export function ClipEditorDialog({
                   })}
                 </div>
 
-                {/* TRACK 3: EXACT 1:1 VIDEO SEQUENCE TRACK WITH DRAGGABLE TRIM HANDLES, DRAG REORDER & FLOATING SEAMS */}
-                <div className="flex-1 py-1.5 relative z-10">
+                {/* TRACK 3: EXACT 1:1 VIDEO SEQUENCE TRACK WITH DEAD-AIR GAPS, DRAGGABLE TRIM HANDLES, DRAG REORDER & FLOATING SEAMS */}
+                <div className="flex-1 min-h-[54px] py-1.5 relative z-10">
                   <div className="relative h-full w-full">
                     {spans.map((sp, idx) => {
                       const leftP = (sp.timelineStart / totalDuration) * 100;
@@ -6626,6 +9192,10 @@ export function ClipEditorDialog({
                         0.6,
                         ((sp.timelineEnd - sp.timelineStart) / totalDuration) * 100
                       );
+                      const gapBefore = Math.max(0, sp.segment.gap_before ?? 0);
+                      const gapStart = Math.max(0, sp.timelineStart - gapBefore);
+                      const gapLeftP = (gapStart / totalDuration) * 100;
+                      const gapWidthP = ((sp.timelineStart - gapStart) / totalDuration) * 100;
                       const isSel =
                         sp.segment.id === selectedSegId &&
                         !selectedTransitionSegId &&
@@ -6634,7 +9204,9 @@ export function ClipEditorDialog({
                         !selectedShapeId &&
                         !selectedAudioId;
                       const isBeingDragged = dragReorderState?.segId === sp.segment.id;
-                      const hasNext = idx < spans.length - 1;
+                      const nextSpan = idx < spans.length - 1 ? spans[idx + 1] : null;
+                      const hasTouchingNext =
+                        nextSpan !== null && (nextSpan.segment.gap_before ?? 0) <= 0.04;
                       const tType = sp.segment.transition_type || "none";
                       const hasActiveTrans = tType !== "none";
                       const isTransSel = selectedTransitionSegId === sp.segment.id;
@@ -6644,6 +9216,48 @@ export function ClipEditorDialog({
 
                       return (
                         <React.Fragment key={sp.segment.id}>
+                          {/* Dead Air (Empty Black Screen) Indicator when clip is dragged forward */}
+                          {gapBefore > 0.08 && gapWidthP > 0.4 && (
+                            <div
+                              style={{ left: `${gapLeftP}%`, width: `${gapWidthP}%` }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = timelineCanvasRef.current?.getBoundingClientRect();
+                                if (rect && rect.width > 0) {
+                                  const t = Math.max(
+                                    0,
+                                    Math.min(
+                                      totalDuration,
+                                      ((e.clientX - rect.left) / rect.width) * totalDuration
+                                    )
+                                  );
+                                  seekToPlayhead(t);
+                                }
+                              }}
+                              title={`Dead Air (Empty Black Screen · ${gapBefore.toFixed(1)}s) · Drag clip left or click × to close`}
+                              className="group/gap absolute top-0 bottom-0 rounded-xl border border-dashed border-border/80 bg-black/45 hover:bg-black/60 flex items-center justify-center overflow-hidden cursor-pointer z-[5] transition-colors"
+                            >
+                              <span className="text-[9px] font-mono text-muted-foreground/85 truncate px-1.5 pointer-events-none">
+                                Black · {gapBefore.toFixed(1)}s
+                              </span>
+                              <button
+                                type="button"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const next = segmentsRef.current.map((s) =>
+                                    s.id === sp.segment.id ? { ...s, gap_before: 0 } : s
+                                  );
+                                  applySegmentsWithStickyCaptions(next);
+                                }}
+                                title="Close dead-air gap"
+                                className="opacity-0 group-hover/gap:opacity-100 absolute top-1 right-1 h-4 w-4 rounded bg-black/75 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer transition-opacity"
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                            </div>
+                          )}
+
                           {/* Exact-coordinate Video Clip Block */}
                           <div
                             style={{ left: `${leftP}%`, width: `${widthP}%` }}
@@ -6753,8 +9367,8 @@ export function ClipEditorDialog({
                             </div>
                           </div>
 
-                          {/* 0px-OFFSET FLOATING TRANSITION SEAM BUTTON RIGHT AT THE EXACT CUT BOUNDARY */}
-                          {hasNext && (
+                          {/* 0px-OFFSET FLOATING TRANSITION SEAM BUTTON RIGHT AT THE EXACT CUT BOUNDARY (hidden across dead-air gaps) */}
+                          {hasTouchingNext && (
                             <button
                               type="button"
                               style={{ left: `${(sp.timelineEnd / totalDuration) * 100}%` }}
@@ -6807,11 +9421,24 @@ export function ClipEditorDialog({
                   </div>
                 </div>
 
-                {/* TRACK 4: DRAGGABLE / TRIMMABLE EXTERNAL MUSIC TRACK */}
+                {/* VERTICAL RESIZE DIVIDER ABOVE MUSIC TRACK (Drag up/down to inspect audio wavelength clearly!) */}
                 <div
+                  onPointerDown={startMusicTrackResize}
+                  onDoubleClick={() => setMusicTrackHeight(56)}
+                  title="Drag up or down to expand the audio waveform clearly · double-click to reset"
+                  className={`h-1.5 shrink-0 cursor-row-resize flex items-center justify-center border-y border-border/70 transition-colors z-20 group/mres ${
+                    resizingPanel === "music" ? "bg-emerald-500/45" : "hover:bg-emerald-500/30"
+                  }`}
+                >
+                  <div className="h-[2px] w-14 rounded-full bg-border group-hover/mres:bg-emerald-400 transition-colors" />
+                </div>
+
+                {/* TRACK 4: RESIZABLE VISUAL WAVEFORM EXTERNAL MUSIC TRACK + BEAT POINTS */}
+                <div
+                  style={{ height: `${musicTrackHeight}px` }}
                   onDoubleClick={() => audioUploadInputRef.current?.click()}
-                  title="Click + Music or double-click to add an external music track · drag bar or edges to position/trim"
-                  className="h-8 border-t border-border/60 relative flex items-center z-10"
+                  title="Click + Music or double-click to add music · drag bar or edges to position/trim · press M to mark beat points"
+                  className="shrink-0 relative flex items-center z-10 py-1"
                 >
                   {audioItems.length === 0 && (
                     <span className="pointer-events-none text-[9.5px] text-muted-foreground/50 pl-2">
@@ -6820,11 +9447,16 @@ export function ClipEditorDialog({
                   )}
                   {audioItems.map((aItem) => {
                     const leftP = Math.max(0, Math.min(100, (aItem.start_seconds / totalDuration) * 100));
+                    const spanDur = Math.max(0.1, aItem.end_seconds - aItem.start_seconds);
                     const widthP = Math.max(
                       1.4,
-                      Math.min(100 - leftP, ((aItem.end_seconds - aItem.start_seconds) / totalDuration) * 100)
+                      Math.min(100 - leftP, (spanDur / totalDuration) * 100)
                     );
                     const isSel = selectedAudioId === aItem.id;
+                    const wfData = aItem.media_url ? waveformsByUrl[aItem.media_url] : undefined;
+                    const visibleBeats = (aItem.beats || []).filter(
+                      (bt) => bt >= aItem.trim_start - 0.02 && bt <= aItem.trim_start + spanDur + 0.02
+                    );
                     return (
                       <div
                         key={aItem.id}
@@ -6835,29 +9467,86 @@ export function ClipEditorDialog({
                           setSelectedAudioId(aItem.id);
                           setSelectedHookId(null);
                           setSelectedCaptionId(null);
+                          setSelectedShapeId(null);
                           setSelectedTransitionSegId(null);
                         }}
-                        title={`${aItem.label} (${Math.round(aItem.volume * 100)}% vol · ${formatTimecode(aItem.start_seconds)}–${formatTimecode(aItem.end_seconds)}) · Drag to move or trim`}
-                        className={`group absolute h-6 rounded-md border flex items-center overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
+                        title={`${aItem.label} (${Math.round(aItem.volume * 100)}% vol · ${formatTimecode(aItem.start_seconds)}–${formatTimecode(aItem.end_seconds)}) · Drag to move or trim · Press M to mark beats`}
+                        className={`group absolute top-1 bottom-1 rounded-lg border overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
                           aItem.muted ? "opacity-50" : ""
                         } ${
                           isSel
-                            ? "bg-emerald-500/35 border-emerald-400 ring-1 ring-emerald-400/75 z-20"
-                            : "bg-emerald-500/20 border-emerald-500/45 hover:bg-emerald-500/30 z-10"
+                            ? "bg-emerald-950/65 border-emerald-400 ring-1 ring-emerald-400/75 z-20"
+                            : "bg-emerald-950/45 border-emerald-500/45 hover:bg-emerald-950/55 z-10"
                         }`}
                       >
+                        {/* High-DPI Live Audio Waveform Canvas */}
+                        <AudioWaveformCanvas
+                          waveform={wfData}
+                          trimStart={aItem.trim_start}
+                          spanDuration={spanDur}
+                          volume={aItem.volume}
+                          muted={aItem.muted}
+                          className="pointer-events-none absolute inset-0 h-full w-full"
+                        />
+
+                        {/* Beat Points on Waveform (Click to seek · Alt-click or right-click to delete) */}
+                        {visibleBeats.map((bt, bi) => {
+                          const frac = Math.max(
+                            0.005,
+                            Math.min(0.995, (bt - aItem.trim_start) / spanDur)
+                          );
+                          const timelineT = aItem.start_seconds + (bt - aItem.trim_start);
+                          return (
+                            <button
+                              key={`${aItem.id}_beat_${bi}`}
+                              type="button"
+                              style={{ left: `${frac * 100}%` }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (e.altKey) {
+                                  removeBeatPoint(aItem.id, bt);
+                                } else {
+                                  setSelectedAudioId(aItem.id);
+                                  seekToPlayhead(timelineT);
+                                }
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                removeBeatPoint(aItem.id, bt);
+                              }}
+                              title={`Beat @ ${formatTimecode(timelineT)} · Click to jump · Right-click or Alt+click to remove`}
+                              className="absolute top-0 bottom-0 -translate-x-1/2 w-3 flex flex-col items-center justify-start pt-0.5 cursor-pointer z-25 group/bt"
+                            >
+                              <span className="h-2.5 w-2.5 rounded-full bg-amber-400 border border-[#181715] shadow-[0_0_8px_rgba(251,191,36,0.95)] group-hover/bt:scale-125 transition-transform shrink-0" />
+                              <span className="w-[1.5px] flex-1 bg-amber-400/75 group-hover/bt:bg-amber-300" />
+                            </button>
+                          );
+                        })}
+
                         {/* Left Trim Handle */}
                         <div
                           onPointerDown={(e) => startAudioItemDrag(e, aItem, "left")}
-                          className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-20 flex items-center justify-center"
+                          className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-30 flex items-center justify-center"
                         >
-                          <div className="w-[2px] h-3 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
+                          <div className="w-[2px] h-4 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
                         </div>
 
-                        <Music className="h-2.5 w-2.5 text-emerald-400 ml-2 shrink-0 pointer-events-none" />
-                        <span className="px-1.5 text-[9.5px] font-medium text-foreground truncate flex-1 pointer-events-none">
-                          {aItem.label} · {Math.round(aItem.volume * 100)}%
-                        </span>
+                        {/* Compact Floating Top-Left Label Pill (keeps waveform clearly visible!) */}
+                        <div className="pointer-events-none absolute top-1 left-2.5 right-7 flex items-center gap-1.5 z-20">
+                          <span className="inline-flex items-center gap-1 rounded bg-black/60 backdrop-blur-[2px] px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-100 max-w-full truncate">
+                            <Music className="h-2.5 w-2.5 text-emerald-400 shrink-0" />
+                            <span className="truncate">
+                              {aItem.label} · {Math.round(aItem.volume * 100)}%
+                            </span>
+                            {visibleBeats.length > 0 && (
+                              <span className="text-amber-300 font-mono shrink-0">
+                                · {visibleBeats.length}●
+                              </span>
+                            )}
+                          </span>
+                        </div>
 
                         <button
                           type="button"
@@ -6867,7 +9556,7 @@ export function ClipEditorDialog({
                             deleteAudioItem(aItem.id);
                           }}
                           title="Remove music track"
-                          className="opacity-0 group-hover:opacity-100 mr-2 h-3.5 w-3.5 rounded bg-black/55 hover:bg-red-600 text-white flex items-center justify-center shrink-0 cursor-pointer z-30"
+                          className="opacity-0 group-hover:opacity-100 absolute top-1 right-2.5 h-4 w-4 rounded bg-black/65 hover:bg-red-600 text-white flex items-center justify-center shrink-0 cursor-pointer z-30"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -6875,9 +9564,9 @@ export function ClipEditorDialog({
                         {/* Right Trim Handle */}
                         <div
                           onPointerDown={(e) => startAudioItemDrag(e, aItem, "right")}
-                          className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-20 flex items-center justify-center"
+                          className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-emerald-400/80 z-30 flex items-center justify-center"
                         >
-                          <div className="w-[2px] h-3 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
+                          <div className="w-[2px] h-4 rounded-full bg-emerald-200/80 opacity-0 group-hover:opacity-100" />
                         </div>
                       </div>
                     );

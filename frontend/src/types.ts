@@ -16,10 +16,23 @@ export interface HardwareInfo {
 export interface CaptionPresetInfo {
   name: string;
   description: string;
+  font_name?: string;
   primary_color_hex: string;
   highlight_color_hex: string;
+  outline_color_hex?: string;
+  shadow_color_hex?: string;
+  outline_width?: number;
+  shadow_depth?: number;
   uppercase: boolean;
   active_word_highlight: boolean;
+  bold?: boolean;
+  italic?: boolean;
+  box_enabled?: boolean;
+  box_color_hex?: string;
+  box_opacity?: number;
+  box_radius?: number;
+  letter_spacing?: number;
+  text_case?: TextCase;
 }
 
 export interface PromptPresetInfo {
@@ -48,6 +61,10 @@ export interface EntitlementsInfo {
 export type AiProvider = "ollama" | "offline" | "gemini";
 export type SourceType = "youtube" | "local_file";
 export type LayoutMode = "fill" | "split" | "wide" | "uncropped";
+export type BgMode = "blur" | "color";
+export type TextCase = "upper" | "normal" | "lower";
+export type TrackMode = "object" | "head";
+export type TrackAnchorOffset = "center" | "above" | "below" | "keep";
 export type HookStyle = "pill" | "dark" | "highlight" | "bold";
 export type ShapeKind = "rect" | "rounded" | "ellipse";
 export type TransitionType =
@@ -67,14 +84,43 @@ export interface WordCue {
   end: number;
 }
 
+export interface OverlayKeyframe {
+  t: number;
+  x: number;
+  y: number;
+  scale: number;
+}
+
+export interface CaptionStyleOverride {
+  font_name?: string;
+  primary_color_hex?: string;
+  highlight_color_hex?: string;
+  outline_color_hex?: string;
+  shadow_color_hex?: string;
+  outline_width?: number;
+  shadow_depth?: number;
+  bold?: boolean;
+  italic?: boolean;
+  text_case?: TextCase;
+  active_word_highlight?: boolean;
+  box_enabled?: boolean;
+  box_color_hex?: string;
+  box_opacity?: number;
+  box_radius?: number;
+  letter_spacing?: number;
+  position_x?: number;
+}
+
 export interface HookTrackItem {
   id: string;
   text: string;
   start_seconds: number;
   end_seconds: number;
   style: HookStyle;
+  x?: number;
   y: number;
   scale: number;
+  keyframes?: OverlayKeyframe[];
 }
 
 export interface CaptionTrackItem {
@@ -83,8 +129,11 @@ export interface CaptionTrackItem {
   start_seconds: number;
   end_seconds: number;
   words?: WordCue[];
+  x?: number | null;
   y?: number | null;
   scale?: number | null;
+  segment_id?: string | null;
+  keyframes?: OverlayKeyframe[];
 }
 
 export interface AudioTrackItem {
@@ -100,6 +149,7 @@ export interface AudioTrackItem {
   fade_in: number;
   fade_out: number;
   muted: boolean;
+  beats?: number[];
 }
 
 export interface ShapeKeyframe {
@@ -146,6 +196,7 @@ export interface TimelineSegment {
   crop_y?: number;
   transition_type?: TransitionType;
   transition_duration?: number;
+  gap_before?: number;
   media_url?: string;
   thumb_url?: string;
 }
@@ -171,6 +222,7 @@ export interface AppConfig {
   whisper_models: string[];
   default_whisper_model: string;
   caption_presets: CaptionPresetInfo[];
+  caption_fonts?: string[];
   default_caption_preset: string;
   prompt_presets: PromptPresetInfo[];
   default_prompt_preset: string;
@@ -216,6 +268,9 @@ export interface RenderedClip {
   crop_zoom: number;
   crop_x: number;
   crop_y: number;
+  bg_mode?: BgMode;
+  bg_color?: string;
+  bg_blur?: number;
   split_ratio: number;
   face_x: number;
   face_y: number;
@@ -232,6 +287,7 @@ export interface RenderedClip {
   caption_preset: string;
   caption_position_y: number;
   caption_scale: number;
+  caption_style?: CaptionStyleOverride | null;
   thumbnail_url?: string | null;
   thumbnail_download_url?: string | null;
   thumbnail_filename?: string | null;

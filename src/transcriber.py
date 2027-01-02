@@ -28,8 +28,13 @@ _MODEL_CACHE: dict[tuple[str, str, str], WhisperModel] = {}
 _CUDA_RUNTIME_FAILED: bool = False
 
 
-def _decode_audio_ffmpeg(media_path: Path, sample_rate: int = 16000) -> np.ndarray:
-    """Decode any media file to 16kHz mono float32 PCM via native FFmpeg (avoids PyAV regressions)."""
+def _decode_audio_ffmpeg(
+    media_path: Path,
+    sample_rate: int = 16000,
+    start_seconds: float | None = None,
+    duration_seconds: float | None = None,
+) -> np.ndarray:
+    """Decode any media file (or trimmed slice) to 16kHz mono float32 PCM via native FFmpeg."""
     hw = detect_hardware()
     if not hw.ffmpeg_available or not hw.ffmpeg_path:
         raise RuntimeError(FFMPEG_INSTALL_HINT)
@@ -40,18 +45,26 @@ def _decode_audio_ffmpeg(media_path: Path, sample_rate: int = 16000) -> np.ndarr
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        str(media_path),
-        "-f",
-        "s16le",
-        "-ac",
-        "1",
-        "-acodec",
-        "pcm_s16le",
-        "-ar",
-        str(sample_rate),
-        "-",
     ]
+    if start_seconds is not None and start_seconds > 0.02:
+        cmd.extend(["-ss", f"{float(start_seconds):.3f}"])
+    if duration_seconds is not None and duration_seconds > 0.05:
+        cmd.extend(["-t", f"{float(duration_seconds):.3f}"])
+    cmd.extend(
+        [
+            "-i",
+            str(media_path),
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            str(sample_rate),
+            "-",
+        ]
+    )
     proc = subprocess.run(cmd, capture_output=True, check=False, creationflags=SUBPROCESS_FLAGS)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -88,6 +101,16 @@ def _select_device_and_compute() -> tuple[str, str]:
     return hw.whisper_device, hw.whisper_compute_type
 
 
+def _normalize_whisper_language(language: str | None) -> str | None:
+    """Normalize caption language code (`'auto'` / empty -> None for auto-detect; default `'en'`)."""
+    if language is None:
+        return None
+    cleaned = language.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    return cleaned
+
+
 def _run_word_transcription(
     audio_array: np.ndarray,
     model_size: str,
@@ -95,22 +118,35 @@ def _run_word_transcription(
     compute_type: str,
     vad_filter: bool = True,
     cancel_event: threading.Event | None = None,
+    language: str | None = "en",
 ) -> list[WordTimestamp]:
-    """Execute faster-whisper word-level transcription and materialize all segments."""
+    """Execute faster-whisper word-level transcription with anti-hallucination filtering."""
     if cancel_event is not None and cancel_event.is_set():
         raise JobCancelledError("Cancelled by user.")
     model = _get_whisper_model(model_size=model_size, device=device, compute_type=compute_type)
+    resolved_lang = _normalize_whisper_language(language)
     segments_iter, _info = model.transcribe(
         audio_array,
+        language=resolved_lang,
         word_timestamps=True,
         vad_filter=vad_filter,
         beam_size=5,
+        condition_on_previous_text=False,
+        no_speech_threshold=0.65,
+        log_prob_threshold=-1.6,
+        compression_ratio_threshold=2.4,
     )
 
     words: list[WordTimestamp] = []
     for segment in segments_iter:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Cancelled by user.")
+        # Filter out non-speech hallucinations (engine revs, music, silence) while preserving
+        # real accented speech over loud background music (which has low no_speech_prob ~0.05-0.25)
+        nsp = float(getattr(segment, "no_speech_prob", 0.0) or 0.0)
+        lp = float(getattr(segment, "avg_logprob", 0.0) or 0.0)
+        if nsp >= 0.65 or (nsp >= 0.40 and lp < -1.45):
+            continue
         if segment.words:
             for w in segment.words:
                 cleaned = (w.word or "").strip()
@@ -149,12 +185,16 @@ def transcribe_clip_words(
     clip_path: Path,
     model_size: str = DEFAULT_WHISPER_MODEL,
     cancel_event: threading.Event | None = None,
+    start_seconds: float | None = None,
+    duration_seconds: float | None = None,
+    language: str | None = "en",
 ) -> tuple[list[WordTimestamp], str]:
     """
-    Stage 4: Extract exact word-level timestamps on a single extracted 30-60s clip.
+    Stage 4: Extract exact word-level timestamps on a clip (or trimmed slice).
 
-    Returns (words, actual_device_used). Automatically falls back from CUDA to CPU int8
-    if CUDA/cuDNN initialization or inference fails.
+    Defaults to English (`language="en"`) with VAD + non-speech hallucination filtering
+    so music/B-roll clips never produce foreign gibberish. Pass `language="auto"` for
+    automatic language detection.
     """
     global _CUDA_RUNTIME_FAILED
 
@@ -164,7 +204,14 @@ def transcribe_clip_words(
         raise FileNotFoundError(f"Clip file not found for transcription: {clip_path}")
 
     device, compute_type = _select_device_and_compute()
-    audio_array = _decode_audio_ffmpeg(clip_path)
+    if start_seconds is not None or duration_seconds is not None:
+        audio_array = _decode_audio_ffmpeg(
+            clip_path,
+            start_seconds=start_seconds,
+            duration_seconds=duration_seconds,
+        )
+    else:
+        audio_array = _decode_audio_ffmpeg(clip_path)
     if cancel_event is not None and cancel_event.is_set():
         raise JobCancelledError("Cancelled by user.")
     if audio_array.size == 0:
@@ -172,25 +219,17 @@ def transcribe_clip_words(
         return [], device
 
     def _transcribe_on(target_device: str, target_compute: str) -> list[WordTimestamp]:
-        words = _run_word_transcription(
-            audio_array=audio_array,
-            model_size=model_size,
-            device=target_device,
-            compute_type=target_compute,
-            vad_filter=True,
-            cancel_event=cancel_event,
-        )
-        if not words:
-            logger.info("VAD filter produced 0 words on %s; retrying without VAD.", clip_path.name)
-            words = _run_word_transcription(
-                audio_array=audio_array,
-                model_size=model_size,
-                device=target_device,
-                compute_type=target_compute,
-                vad_filter=False,
-                cancel_event=cancel_event,
-            )
-        return words
+        kwargs: dict[str, object] = {
+            "audio_array": audio_array,
+            "model_size": model_size,
+            "device": target_device,
+            "compute_type": target_compute,
+            "vad_filter": True,
+            "cancel_event": cancel_event,
+        }
+        if language != "en":
+            kwargs["language"] = language
+        return _run_word_transcription(**kwargs)  # type: ignore[arg-type]
 
     try:
         words = _transcribe_on(device, compute_type)
@@ -214,6 +253,7 @@ def transcribe_audio_fallback(
     audio_path: Path,
     model_size: str = "base",
     cancel_event: threading.Event | None = None,
+    language: str | None = "en",
 ) -> tuple[list[TranscriptSegment], str, str]:
     """
     Stage 1 Fallback: Transcribe audio-only track when a YouTube video has zero captions.
@@ -235,18 +275,26 @@ def transcribe_audio_fallback(
     if audio_array.size == 0:
         return [], "", device
 
+    resolved_lang = _normalize_whisper_language(language)
+
     def _run_segments(target_device: str, target_compute: str) -> list[TranscriptSegment]:
         model = _get_whisper_model(model_size=model_size, device=target_device, compute_type=target_compute)
         seg_iter, _info = model.transcribe(
             audio_array,
+            language=resolved_lang,
             word_timestamps=False,
             vad_filter=True,
             beam_size=1,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
         )
         out: list[TranscriptSegment] = []
         for seg in seg_iter:
             if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelledError("Cancelled by user.")
+            if float(getattr(seg, "no_speech_prob", 0.0) or 0.0) >= 0.65:
+                continue
             text = (seg.text or "").strip()
             if text:
                 out.append(
